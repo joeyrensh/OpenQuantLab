@@ -36,18 +36,6 @@ providers:
       reasoning:
         effort: low
 
-  token_plan_deepseek_pro:
-    api_type: responses
-    base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
-    api_key_env: API_KEY
-    model: deepseek-v4-pro
-    tools:
-      - type: web_search
-      - type: web_extractor
-    request_params:
-      reasoning:
-        effort: high
-
   token_plan_qwen38_flash:
     api_type: responses
     base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
