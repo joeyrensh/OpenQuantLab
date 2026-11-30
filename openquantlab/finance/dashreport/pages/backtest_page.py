@@ -1543,7 +1543,6 @@ class BacktestPage:
                     id="ai_summary_container",
                     className="ai-analysis-panel",
                     style={
-                        "minHeight": "80px",
                         "height": "auto",  # 随内容垂直自动扩展高度
                         "whiteSpace": "pre-wrap",
                         "width": "100%",

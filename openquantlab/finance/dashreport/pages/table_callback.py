@@ -334,27 +334,23 @@ class TableCallback:
             is_secondary_page = page in ["cn_dynamic", "us_dynamic"]
 
             margin_bottom = (
-                "0px"
-                if (is_main_page and not is_trade_table) or is_secondary_page
+                "-20px"
+                if is_secondary_page
+                else "0px"
+                if is_main_page and not is_trade_table
                 else "20px"
             )
             margin_top = "-20px" if (is_secondary_page or is_trade_table) else "0px"
-            position_offset = (
-                {"marginTop": margin_top}
-                if is_secondary_page
-                else {"top": margin_top}
-            )
-
             hide_wrapper = {
                 "display": "none",
                 "marginBottom": margin_bottom,
-                **position_offset,
+                "top": margin_top,
             }
             show_wrapper = {
                 "position": "relative",
                 "display": "block",
                 "marginBottom": margin_bottom,
-                **position_offset,
+                "top": margin_top,
             }
 
             hide_btn = {"display": "none"}
@@ -701,3 +697,4 @@ class TableCallback:
             return "cn"
 
         self._callback_registered = True
+
