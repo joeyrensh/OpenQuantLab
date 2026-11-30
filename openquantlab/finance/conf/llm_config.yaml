@@ -66,6 +66,6 @@ features:
   market_report:
     prompt_file: market_report_analysis.md
     timeout_seconds: 180
-    max_output_tokens: 10000
+    max_output_tokens: 60000
     max_candidates: 20 
     retry_count: 1

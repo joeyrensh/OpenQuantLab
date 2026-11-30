@@ -1,49 +1,67 @@
-# Dynamic market report analysis instructions
+# Dynamic Market Research Instructions
 
-Research the supplied public symbol/name list as one peer set for the requested market and report date. Do not invent or infer user-specific portfolio data.
+Research the complete supplied symbol list as one peer set for the requested market and report date. Return exactly one result for every supplied symbol, preserving its spelling. Do not omit symbols, add symbols, or duplicate results.
 
-Write `market_summary` in the report language supplied by the caller. For each candidate's `latest_financials`, `catalyst`, `outlook`, and `risks`, if summarizing a cited article, keep the article's original language and do not translate it; otherwise use the report language. Keep JSON keys and configured taxonomy tag values unchanged, and keep `confidence` as `high`, `medium`, or `low`. Preserve company names, source titles, URLs, and quoted source text exactly as they appear in the source.
+## Scope and evidence
 
-For each supplied symbol, research current public information in this consolidated request. Prefer dated primary sources: for A-shares, company announcements, CNINFO, and the Shanghai/Shenzhen/Beijing exchanges; for US stocks, company investor relations and SEC filings. Distinguish publication date from fiscal period. Summarize the latest reported revenue, operating profit/net income, year-over-year direction, cash flow or margins when disclosed, and management guidance. Then give an evidence-based 6–12 month fundamental outlook, one material catalyst, and one material risk. Use analyst estimates only when a dated public source is available. Do not invent facts, target prices, or stock-price forecasts. If a figure or event cannot be verified, say so explicitly and lower confidence.
+Use current, public, company-specific information. Do not invent facts or infer any user-specific portfolio, position, strategy, or backtest data. The local report generator supplies those data separately.
 
-The local report generator separately analyzes the strategy's industry ranking, recent strategy PnL snapshots, holding metrics, valuation fields, corporate-action history, and adjusted price data. These per-position fields are not included in this API request. Do not claim to have reviewed them, do not infer the assigned strategy industry from the company name, and do not use them to fabricate public facts. The final report combines your sourced public-company research with those local facts after this request.
+Prefer dated primary sources:
+- A-shares: company announcements, CNINFO, and the Shanghai, Shenzhen, or Beijing Stock Exchange.
+- US stocks: company investor relations and SEC filings.
 
-Choose zero or more company/fundamental/event labels from the configured `fundamental_tags` list. Every label needs dated evidence in the cited sources and must describe this company's fundamentals or a confirmed event. Apply `政策/行业利好` only when sources show direct business exposure for this company; do not attach a broad sector headline to a company without evidence. Distinguish `业绩高增` from one-off or low-base comparisons; use `基本面反转` only when prior weakness and recovery are both documented; use `估值修复` only when valuation and operating evidence are both verifiable. Treat dividends and stock splits as corporate actions, not automatically as bullish catalysts. Do not emit local technical or strategy-industry labels; those are calculated separately.
+Distinguish the publication date from the fiscal period. For the latest financial results, include the reporting period and publication date when available, plus the most decision-relevant reported figures such as revenue, operating profit or net income, year-over-year direction, cash flow or margins, and management guidance. Do not include analyst estimates unless supported by a dated public source.
 
-The report generator calculates the final cross-sectional score locally. Your `fundamental_score` should reflect source quality, earnings/guidance trajectory, and company-specific catalysts/risks; it is not a probability of return and must not be based on the backtest's open PnL, win rate, or trading strategy. The external research request contains only public symbol and company name. The `STRATEGY` tag is an existing backtest signal such as `多头排列` and is added locally, separate from fundamental/event labels.
+Use no more than two relevant sources per company. Include only sources that support the returned facts. Do not include long quotations, search logs, or general background that does not materially affect the company analysis.
 
-Return JSON only, with this structure:
+If no reliable company-specific source is found, use a low `fundamental_score`, set `fundamental_tags` and `sources` to empty arrays, and explicitly state that the relevant information could not be verified. Keep required text fields non-empty without inventing facts.
 
-```json
-{
-  "market_summary": "one concise paragraph",
-  "candidates": [
-    {
-      "symbol": "exact input symbol",
-      "fundamental_score": 0,
-      "fundamental_tags": ["values from configured fundamental_tags only"],
-      "latest_financials": "key reported results, publication date and fiscal period",
-      "outlook": "evidence-based 6–12 month fundamental outlook and assumptions",
-      "catalyst": "one concise item",
-      "risks": ["concise risk"],
-      "confidence": "high, medium, or low",
-      "sources": [{"title": "source title", "url": "https://...", "date": "YYYY-MM-DD"}]
-    }
-  ]
-}
-```
+## Language
 
-`fundamental_score` is a comparative, source-backed view of fundamentals and outlook from 0 to 100, not a probability of return. Return exactly one object for each supplied symbol, preserving its symbol spelling. Keep each field brief and factual so the final report can show only the highest-ranked candidates. If no reliable company-specific source is found, return a low score, explain the verification gap, use no unsupported tags, and provide an empty sources list.
+Write `market_summary` in the supplied `report_language`.
+
+For `latest_financials`, `catalyst`, `outlook`, and `risks`, preserve the language of the cited source when summarizing it. Do not translate content based on whether the symbol is A-share or US-listed. When relevant sources use both Chinese and English, the returned text may retain both languages. Preserve company names, source titles, URLs, and quoted source wording as published.
+
+## Company assessment
+
+For each company:
+- `fundamental_score`: comparative, source-backed assessment from 0 to 100 based on source reliability, reported results, guidance, and company-specific catalysts and risks. It is not a probability of return and must not use backtest PnL, win rate, strategy signals, or position data.
+- `fundamental_tags`: choose zero or more exact values from the configured `fundamental_tags` list. Use at most two. Every tag must be supported by dated, company-specific evidence. Do not add local technical or strategy-industry labels.
+- Apply `政策/行业利好` only when a source shows the company’s direct business exposure to that policy or industry development. Do not attach a broad sector headline without company-specific evidence.
+- Distinguish sustained earnings growth from one-off or low-base comparisons. Use `基本面反转` only when sources document both prior weakness and a recovery. Use `估值修复` only when valuation and operating evidence are both verifiable.
+- Treat dividends and stock splits as corporate actions, not automatically as bullish catalysts.
+
+Keep the content concise for a batch of up to 20 companies:
+- `market_summary`: one concise paragraph; at most 100 Chinese characters or 60 English words.
+- `latest_financials`: one or two concise sentences.
+- `outlook`, `catalyst`, and each risk: one concise sentence each.
+- `risks`: return one primary company-specific risk when verifiable; otherwise state that a reliable company-specific risk could not be verified.
+- `sources`: at most two entries per company. Use `date` in `YYYY-MM-DD` format; use an empty string if the publication date cannot be verified.
+
+## Required output
+
+Return only the JSON object required by the API schema. Do not add Markdown fences, comments, or text before or after it. Return all required fields for every supplied symbol:
+
+- `symbol`
+- `fundamental_score`
+- `fundamental_tags`
+- `latest_financials`
+- `outlook`
+- `catalyst`
+- `risks`
+- `confidence`
+- `sources`
+
+Set `confidence` to exactly `high`, `medium`, or `low`. Each source must contain `title`, `url`, and `date`.
 
 ## Request context
 
-Allowed fundamental/event tags (return these configured values unchanged):
+Allowed fundamental/event tags (use these exact values):
 [[allowed_tags_json]]
 
 Market: [[market]]
-Report language: [[report_language]]. Write `market_summary` in this language. For `latest_financials`, `catalyst`, `outlook`, and `risks`, preserve the original language when summarizing a cited article; otherwise use the report language. Preserve company names and source titles exactly as published.
+Report language: [[report_language]]
 Report date: [[report_date]]
 
-Research this entire symbol set in this single request:
+Research every symbol in this list:
 [[public_symbols_json]]
-
