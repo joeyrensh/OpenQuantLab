@@ -1,10 +1,7 @@
-# Select a shared default provider here, or set provider per feature below.
-# Keep API secrets in the environment / .env file; only the environment variable
-# name belongs in this configuration.
-default_provider: qwen
+default_provider: token_plan_deepseek_flash
 
 providers:
-  qwen:
+  token_plan_qwen37:
     api_type: responses
     base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
     api_key_env: API_KEY
@@ -15,6 +12,43 @@ providers:
     extra_body:
       enable_thinking: true
 
+  token_plan_qwen4:
+    api_type: responses
+    base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+    api_key_env: API_KEY
+    model: qwen4-max
+    tools:
+      - type: web_search
+      - type: web_extractor
+    request_params:
+      reasoning:
+        effort: low
+
+  token_plan_deepseek_flash:
+    api_type: responses
+    base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+    api_key_env: API_KEY
+    model: deepseek-v4.1-flash
+    tools:
+      - type: web_search
+      - type: web_extractor
+    request_params:
+      reasoning:
+        effort: low
+
+  token_plan_deepseek_pro:
+    api_type: responses
+    base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+    api_key_env: API_KEY
+    model: deepseek-v4-pro
+    tools:
+      - type: web_search
+      - type: web_extractor
+    request_params:
+      reasoning:
+        effort: high
+
+  # 保留你原有的 openai 配置即可
   openai:
     api_type: responses
     base_url: "https://api.openai.com/v1"
@@ -22,17 +56,6 @@ providers:
     model: gpt-6.2-sol
     tools:
       - type: web_search
-
-  deepseek:
-    api_type: responses
-    base_url: "https://api.deepseek.com"
-    api_key_env: DEEPSEEK_API_KEY
-    model: deepseek-v4-pro
-    tools:
-      - type: web_search
-    request_params:
-      reasoning:
-        effort: low
 
 features:
   stock_analysis:
@@ -43,6 +66,6 @@ features:
   market_report:
     prompt_file: market_report_analysis.md
     timeout_seconds: 180
-    max_output_tokens: 6000
-    max_candidates: 12
+    max_output_tokens: 10000
+    max_candidates: 20 
     retry_count: 1
