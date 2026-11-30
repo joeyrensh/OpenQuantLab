@@ -1,4 +1,4 @@
-default_provider: token_plan_deepseek_flash
+default_provider: token_plan_qwen38_flash
 
 providers:
   token_plan_qwen37:
@@ -47,6 +47,18 @@ providers:
     request_params:
       reasoning:
         effort: high
+
+  token_plan_qwen38_flash:
+    api_type: responses
+    base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+    api_key_env: API_KEY
+    model: qwen3.8-flash
+    tools:
+      - type: web_search
+      - type: web_extractor
+    request_params:
+      reasoning:
+        effort: medium
 
   # 保留你原有的 openai 配置即可
   openai:
