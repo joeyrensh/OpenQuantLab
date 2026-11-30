@@ -2,6 +2,7 @@ from dash import html
 from dash import dcc
 import dash_bootstrap_components as dbc
 import pandas as pd
+from finance import FINANCE_ROOT
 from finance.dashreport.utils import Header
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.data_loader import ReportDataLoader
@@ -421,6 +422,147 @@ class PageLayout:
             ],
         )
 
+    def build_dynamic_report_panel(self):
+        if self.prefix not in ("cn_dynamic", "us_dynamic"):
+            return None
+
+        report_path = FINANCE_ROOT / "data" / f"{self.prefix}_market_report.html"
+        try:
+            report_html = report_path.read_text(encoding="utf-8")
+        except OSError:
+            report_html = ""
+        report_available = bool(report_html.strip())
+        if not report_available:
+            report_html = (
+                "<!doctype html><html><head>"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<style>html{font-size:62.5%;}"
+                "body{margin:0;padding:12px;"
+                "font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+                "font-size:1.2rem;font-weight:300;line-height:1;color:#6c757d;}"
+                "@media(max-width:550px){body{font-size:.95rem;}}"
+                "</style></head><body class=\"report-empty-state\">"
+                "No research summary is available yet. It will appear here "
+                "once the daily report has been generated.</body></html>"
+            )
+
+        dark_theme_styles = """<style>
+@media (prefers-color-scheme: dark) {
+  html, body { background: #12151a !important; color: #d1d5db !important; }
+  body.report-empty-state { color: #b8b8b8 !important; }
+  body > div { background: #1b2028 !important; color: #d1d5db !important; }
+  body > div > table[role="presentation"] {
+    background: #1b2028 !important;
+    border-color: #394352 !important;
+  }
+  body > div td {
+    border-color: #394352 !important;
+    color: #d1d5db !important;
+  }
+  body > div p, body > div h1, body > div h2, body > div h3,
+  body > div div, body > div b, body > div strong, body > div span {
+    color: #d1d5db !important;
+  }
+  body > div > div:first-child,
+  body > div > table[role="presentation"] > tbody > tr:first-child > td {
+    background-color: #20375d !important;
+  }
+  body > div > div:first-child *,
+  body > div > table[role="presentation"] > tbody > tr:first-child > td * {
+    color: #fff !important;
+  }
+  body > div div[style*="border-left"] {
+    background: #242c38 !important;
+    border-color: #5f769e !important;
+  }
+  body > div span[style*="border-radius"] {
+    background: #2a3442 !important;
+    border-color: #465365 !important;
+  }
+  body > div a { color: #8bb8ff !important; }
+  body > div > div:last-child {
+    border-color: #394352 !important;
+    color: #a8b3c2 !important;
+  }
+}
+</style>"""
+        head_end = report_html.lower().find("</head>")
+        if head_end >= 0:
+            report_html = (
+                report_html[:head_end]
+                + dark_theme_styles
+                + report_html[head_end:]
+            )
+        else:
+            body_start = report_html.lower().find("<body")
+            insert_at = body_start if body_start >= 0 else 0
+            report_html = (
+                report_html[:insert_at]
+                + dark_theme_styles
+                + report_html[insert_at:]
+            )
+
+        return html.Div(
+            className="row",
+            children=[
+                html.Div(
+                    html.Details(
+                        [
+                            html.Summary(
+                                [
+                                    html.H6(
+                                        "Summary Report",
+                                        className="subtitle padded summary-report-title",
+                                    ),
+                                    html.Span(
+                                        "Review daily picks through portfolio signals, industry trends, fundamentals, and key risks.",
+                                        className="page-sub-desc",
+                                        style={
+                                            "display": "block",
+                                            "color": "var(--text-color)",
+                                        },
+                                    ),
+                                ],
+                                className="summary-report-toggle",
+                                style={"cursor": "pointer"},
+                            ),
+                            html.Div(
+                                html.Iframe(
+                                    srcDoc=report_html,
+                                    title="Summary Report",
+                                    style={
+                                        "display": "block",
+                                        "width": "100%",
+                                        "height": (
+                                            "75vh" if report_available else "10vh"
+                                        ),
+                                        "minHeight": (
+                                            "360px" if report_available else "60px"
+                                        ),
+                                        "maxHeight": (
+                                            "900px" if report_available else "450px"
+                                        ),
+                                        "border": 0,
+                                        "background": "var(--background-color)",
+                                    },
+                                ),
+                                style={
+                                    "marginTop": "8px",
+                                    "border": "1px solid var(--gridcolor)",
+                                    "borderRadius": "8px",
+                                    "overflow": "hidden",
+                                },
+                            ),
+                        ],
+                        className="summary-report-details",
+                        style={"width": "100%"},
+                    ),
+                    className="twelve columns",
+                    style={"marginBottom": "20px"},
+                )
+            ],
+        )
+
     def get_layout(self):
         kpi_section = self.build_kpi_section()
 
@@ -514,7 +656,6 @@ class PageLayout:
                     id="ai_summary_container",
                     className="ai-analysis-panel",
                     style={
-                        "minHeight": "80px",
                         "height": "auto",  # 随内容垂直自动扩展高度
                         "whiteSpace": "pre-wrap",
                         "width": "100%",
@@ -525,7 +666,7 @@ class PageLayout:
                             id="ai_summary_box",
                             value="",
                             placeholder="Select a stock name to view its AI summary. Type a custom prompt to override it.",
-                            rows=2,
+                            rows=1,
                             className="ai-summary-editor",
                         ),
                     ],
@@ -539,7 +680,10 @@ class PageLayout:
 
         # 遍历原始 show_tables 列表，保证 category, detail 等完全按照你原定的顺序插入
         last_table_type = self.show_tables[-1] if self.show_tables else None
-        if last_table_type == "detail":
+        if last_table_type == "detail" and self.prefix not in (
+            "cn_dynamic",
+            "us_dynamic",
+        ):
             ai_summary_section.style.update({"marginBottom": "20px"})
         for t in self.show_tables:
             if t in table_cards_dict:
@@ -549,6 +693,10 @@ class PageLayout:
                 # 【核心逻辑】只要当前渲染的是 detail 表格，紧接着就把 AI 文本框插在它后面
                 if t == "detail":
                     sub_page_children.append(ai_summary_section)
+
+        report_panel = self.build_dynamic_report_panel()
+        if report_panel is not None:
+            sub_page_children.append(report_panel)
 
         # 5. 最终页面整体布局输出
         return html.Div(

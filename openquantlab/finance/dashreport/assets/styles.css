@@ -1404,6 +1404,7 @@ input[type="radio"]:checked::before {
 .ai-analysis-panel {
     border: 1px solid var(--dash-table-border-color);
     padding: 6px 2px;
+    min-height: 60px;
     background: transparent;
     color: var(--text-color);
     font-size: 1.3rem;
@@ -1414,7 +1415,7 @@ input[type="radio"]:checked::before {
     display: block;
     width: 100%;
     height: auto;
-    min-height: 50px;
+    min-height: 34px;
     overflow-y: auto;
     box-sizing: border-box;
     resize: none;
@@ -1428,6 +1429,14 @@ input[type="radio"]:checked::before {
     line-height: 1.6;
     margin-bottom: 0;
     outline: none;
+}
+
+#page-content .ai-summary-editor::placeholder {
+    color: #6c757d;
+    font-size: 1.2rem;
+    font-weight: 300;
+    line-height: 1;
+    opacity: 1;
 }
 
 .ai-analysis-btn {
@@ -1984,6 +1993,10 @@ input[type="radio"]:checked::before {
 
   #page-content .ai-summary-editor {
     font-size: 1.05rem;
+  }
+
+  #page-content .ai-summary-editor::placeholder {
+    font-size: 0.95rem;
   }
 
   input,

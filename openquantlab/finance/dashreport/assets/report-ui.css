@@ -47,6 +47,33 @@
   padding: 0;
 }
 
+#page-content .summary-report-toggle {
+  list-style: none;
+}
+
+#page-content .summary-report-toggle::-webkit-details-marker {
+  display: none;
+}
+
+#page-content .summary-report-toggle::marker {
+  content: "";
+}
+
+#page-content .summary-report-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.25em;
+  margin: 0 0 4px;
+}
+
+#page-content .summary-report-title::after {
+  content: "‹";
+}
+
+#page-content .summary-report-details:not([open]) .summary-report-title::after {
+  content: "›";
+}
+
 #page-content .product {
   height: auto;
   padding: 0;

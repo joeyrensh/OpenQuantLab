@@ -1250,6 +1250,13 @@ class DynamicMarketReport:
             research_retries=research.get("retries", 0),
             market_context=market_context,
         )
+        report_path = FINANCE_ROOT / "data" / f"{self.market}_market_report.html"
+        try:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(report_html, encoding="utf-8")
+            self._progress(f"报告网页版本已更新：{report_path.name}。")
+        except OSError as exc:
+            self._progress(f"报告网页版本保存失败，继续发送邮件：{exc}")
         self._progress("报告 HTML 已生成，正在发送邮件。")
         stage_started = time.perf_counter()
         MyEmail().send_email(subject, report_html)

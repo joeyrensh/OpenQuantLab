@@ -261,7 +261,7 @@ class TableCallback:
                         if (!editor) return;
 
                         editor.style.height = "auto";
-                        editor.style.height = Math.max(editor.scrollHeight, 50) + "px";
+                        editor.style.height = Math.max(editor.scrollHeight, 34) + "px";
                     };
                 }
 
@@ -330,20 +330,28 @@ class TableCallback:
             is_trade_table = table == "trade"
             is_secondary_page = page in ["cn_dynamic", "us_dynamic"]
 
-            # 只有当 page 为 cn/us 且 table 不是 trade 时，margin_bottom 才为 "0px"
-            margin_bottom = "0px" if (is_main_page and not is_trade_table) else "20px"
+            margin_bottom = (
+                "0px"
+                if (is_main_page and not is_trade_table) or is_secondary_page
+                else "20px"
+            )
             margin_top = "-20px" if (is_secondary_page or is_trade_table) else "0px"
+            position_offset = (
+                {"marginTop": margin_top}
+                if is_secondary_page
+                else {"top": margin_top}
+            )
 
             hide_wrapper = {
                 "display": "none",
                 "marginBottom": margin_bottom,
-                "top": margin_top,
+                **position_offset,
             }
             show_wrapper = {
                 "position": "relative",
                 "display": "block",
                 "marginBottom": margin_bottom,
-                "top": margin_top,
+                **position_offset,
             }
 
             hide_btn = {"display": "none"}
