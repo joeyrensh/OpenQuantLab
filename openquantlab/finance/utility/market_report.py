@@ -116,13 +116,6 @@ class DynamicMarketReport:
                         ),
                     }
                 )
-            for window in (5, 20):
-                recent = heatmap.tail(window)
-                pnl = recent["s_pnl"]
-                summary[f"strategy_pnl_{window}d"] = float(pnl.sum())
-                summary[f"strategy_positive_days_{window}d"] = int((pnl > 0).sum())
-                summary[f"strategy_days_{window}d"] = len(recent)
-
         trend = self._read_csv(f"{self.base_market}_pd_topn_industry_profit_trend.csv")
         if {"buy_date", "industry", "symbol", "pnl"}.issubset(trend.columns):
             trend["buy_date"] = pd.to_datetime(trend["buy_date"], errors="coerce")
@@ -206,14 +199,6 @@ class DynamicMarketReport:
                             "industry_snapshot_is_current": bool(current_snapshot),
                         }
                     )
-
-                latest_rows = trend[trend["buy_date"].eq(latest_date)]
-                summary["topn_latest_date"] = latest_date.strftime("%Y-%m-%d")
-                summary["topn_latest_pnl"] = float(latest_rows["pnl"].sum())
-                summary["topn_latest_positions"] = int(latest_rows["symbol"].nunique())
-                summary["topn_latest_positive_breadth"] = float(
-                    latest_rows["positive"].mean()
-                )
 
         self._progress(
             f"行业上下文读取完成：日历样本 {summary.get('heatmap_days', 0)} 天，"
@@ -1033,24 +1018,6 @@ class DynamicMarketReport:
                     )
             return "；".join(parts) or text["no_industry_context"]
 
-        def strategy_context_text():
-            context = market_context or {}
-            parts = []
-            for window in (5, 20):
-                days = context.get(f"strategy_days_{window}d", 0)
-                if days:
-                    parts.append(
-                        f"近{window}日策略净PnL {self._format_amount(context.get(f'strategy_pnl_{window}d'))}，"
-                        f"盈利日 {context.get(f'strategy_positive_days_{window}d', 0)}/{days}"
-                    )
-            if context.get("topn_latest_date"):
-                parts.append(
-                    f"TOP10行业持仓PnL快照截至 {context['topn_latest_date']}："
-                    f"{self._format_amount(context.get('topn_latest_pnl'))}，"
-                    f"持仓累计盈利占比 {self._format_pct(context.get('topn_latest_positive_breadth'))}"
-                )
-            return "；".join(parts)
-
         def source_links(sources):
             links = []
             for source in sources[:3]:
@@ -1187,12 +1154,6 @@ class DynamicMarketReport:
                 'background:#fff7e8;color:#7a4b12;">'
                 f'{self._esc(failure_message)}</div>'
             )
-        strategy_context = strategy_context_text()
-        strategy_context_html = (
-            f'<div style="margin:10px 0;padding:9px 12px;border-left:3px solid {style["accent"]};background:{style["tag_background"]};">'
-            f'<b>{self._esc(labels["strategy_context"])}：</b>{self._esc(strategy_context)}</div>'
-            if strategy_context else ""
-        )
         body = (
             f'<div style="max-width:900px;margin:0 auto;padding:16px;background:{style["surface"]};color:{style["text"]};font-family:Arial,\'Microsoft YaHei\',sans-serif;line-height:1.55;">'
             f'<div style="padding:16px 18px;background:{style["accent"]};color:#ffffff;">'
@@ -1200,7 +1161,6 @@ class DynamicMarketReport:
             f'<div style="font-size:13px;margin-top:4px;">{self._esc(market_name)} · {self._esc(self.trade_date)}</div>'
             f'<div style="font-size:12px;margin-top:6px;">{self._esc(subtitle)}</div></div>'
             + failure_notice
-            + strategy_context_html
             + f'<div style="padding:12px 2px 4px;">{self._esc(overall)}</div>'
             + f'<h3 style="margin:10px 0 8px;">{self._esc(email["recommendation_heading"])}</h3>'
             + "".join(card_html)

@@ -36,7 +36,6 @@ email:
     max_drawdown_1y: "近一年最大回撤"
     max_drawdown_available: "可用区间最大回撤"
     industry_context: "策略行业表现"
-    strategy_context: "策略组合环境"
     score: "综合评分"
     category: "研判类型"
     latest_financials: "最新财报与基本面"
