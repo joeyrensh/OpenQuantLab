@@ -13,11 +13,6 @@ recommendations:
   allow_quantitative_fallback_on_research_failure: true
 
 llm:
-  model: qwen3.7-max
-  # Research the highest locally scored candidates together in one request.
-  max_candidates: 12
-  max_output_tokens: 6000
-  retry_count: 1
   fundamental_weight: 0.20
 
 scoring:

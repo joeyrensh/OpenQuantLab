@@ -1,5 +1,9 @@
 # finance/dashreport/table_callback.py
 
+import re
+import threading
+
+import httpx
 from dash import (
     callback,
     Output,
@@ -12,15 +16,14 @@ from dash import (
     ALL,
     callback_context,
 )
+from flask import session
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
-import threading
-import os
-from openai import OpenAI
-from dotenv import load_dotenv
-import httpx
-from flask import session
-import re
+from finance.utility.llm_client import (
+    get_llm_settings,
+    load_llm_prompt,
+    request_llm,
+)
 
 AI_TASK_CACHE = {}
 cache_lock = threading.Lock()
@@ -442,23 +445,7 @@ class TableCallback:
             if is_manual_request:
                 prompt = edited_text
             else:
-                prompt = (
-                    f"总结【{symbol}】最新资讯，300字内单段纯文本，禁标题/序号/前缀/综上所述/市场名称(如A股/美股)。\n"
-                    f"包含字段：\n"
-                    f"1.最新财报：先联网检索公司IR或交易所公告，按公告发布日期选择最近发布的一份，不要仅按报告期判断；"
-                    f"必须以“YYYY.MM.DD财报：”标明发布日期，并注明报告期、营收/利润增幅、自由现金流；"
-                    f"若无法核实财报发布日期，明确写“发布日期未核实”，不得把旧财报说成刚发布；\n"
-                    f"2.估值与分位：执行两次独立检索PE/PB 百分位 A股检索亿牛网（eniu.com） 和 乌龟量化（wglh.com），美股检索GuruFocus或者Macrotrends；\n"
-                    f"  严格采用PE(TTM)与PB(MRQ)，严禁混用预期PE；排除同业排名百分位，是自身历史PE/PB百分位；"
-                    f"日期格式：YYYY.MM.DD，并且标记数据来源”；\n"
-                    f"3.业务与行业竞争；\n"
-                    f"4.最新利好利空；\n"
-                    f"5.大行评级：检索最近30天的投行/券商评级，最多列2家，按日期新到旧，格式为“日期 机构 评级/动作 目标价(币种)”；"
-                    f"无近期报告时列最近可查日期，无法核实则写“评级/目标价未核实”。单家评级不得表述为市场共识；"
-                    f"共识需单独标明并注明统计日期；\n"
-                    f"6.指数成分：仅列出所属主流指数名称(若无则填“无”)。\n"
-                    f"格式：数字用阿拉伯，日期统一用YYYY.MM.DD，价格留2位小数并注明币种，比例用%。"
-                )
+                prompt = load_llm_prompt("stock_analysis", symbol=symbol)
 
             # 使用线程锁安全地写入初始化状态
             with cache_lock:
@@ -468,33 +455,15 @@ class TableCallback:
                     "prompt_summary": summarize_prompt(prompt),
                 }
 
-            def async_openai_worker(sym, nm, key, request_prompt, include_stock_header):
-                load_dotenv()
+            def async_llm_worker(sym, nm, key, request_prompt, include_stock_header):
                 try:
-                    # 设定 20 秒超时
-                    http_client = httpx.Client(timeout=120)
-                    client = OpenAI(
-                        api_key=os.getenv("API_KEY"),
-                        # base_url="https://ws-uaeaan6mql1ieioa.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-                        base_url="https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
-                        http_client=http_client,
+                    ai_result = request_llm(
+                        get_llm_settings("stock_analysis"), request_prompt
                     )
-                    response = client.responses.create(
-                        model="qwen3.7-max",
-                        # model="qwen3.7-plus",
-                        input=request_prompt,
-                        tools=[{"type": "web_search"}, {"type": "web_extractor"}],
-                        max_output_tokens=300,
-                        extra_body={"enable_thinking": True},
-                    )
-                    ai_result = response.output_text.strip()
                 except httpx.TimeoutException:
                     ai_result = "web search timed out; please try again later."
                 except Exception as e:
                     ai_result = f"AI analysis call exception：{str(e)}"
-                finally:
-                    if "http_client" in locals():
-                        http_client.close()
 
                 # 计算完毕，使用线程锁安全地更新结果
                 response_text = (
@@ -514,7 +483,7 @@ class TableCallback:
 
             # 异步启动
             thread = threading.Thread(
-                target=async_openai_worker,
+                target=async_llm_worker,
                 args=(symbol, name, task_key, prompt, not is_manual_request),
             )
             thread.daemon = True

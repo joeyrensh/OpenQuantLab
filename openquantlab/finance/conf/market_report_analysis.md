@@ -35,3 +35,15 @@ Return JSON only, with this structure:
 
 `fundamental_score` is a comparative, source-backed view of fundamentals and outlook from 0 to 100, not a probability of return. Return exactly one object for each supplied symbol, preserving its symbol spelling. Keep each field brief and factual so the final report can show only the highest-ranked candidates. If no reliable company-specific source is found, return a low score, explain the verification gap, use no unsupported tags, and provide an empty sources list.
 
+## Request context
+
+Allowed fundamental/event tags (return these configured values unchanged):
+[[allowed_tags_json]]
+
+Market: [[market]]
+Report language: [[report_language]]. Write `market_summary` in this language. For `latest_financials`, `catalyst`, `outlook`, and `risks`, preserve the original language when summarizing a cited article; otherwise use the report language. Preserve company names and source titles exactly as published.
+Report date: [[report_date]]
+
+Research this entire symbol set in this single request:
+[[public_symbols_json]]
+

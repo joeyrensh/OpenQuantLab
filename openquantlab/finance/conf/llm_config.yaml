@@ -1,0 +1,48 @@
+# Select a shared default provider here, or set provider per feature below.
+# Keep API secrets in the environment / .env file; only the environment variable
+# name belongs in this configuration.
+default_provider: qwen
+
+providers:
+  qwen:
+    api_type: responses
+    base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+    api_key_env: API_KEY
+    model: qwen3.7-max
+    tools:
+      - type: web_search
+      - type: web_extractor
+    extra_body:
+      enable_thinking: true
+
+  openai:
+    api_type: responses
+    base_url: "https://api.openai.com/v1"
+    api_key_env: OPENAI_API_KEY
+    model: gpt-6.2-sol
+    tools:
+      - type: web_search
+
+  deepseek:
+    api_type: responses
+    base_url: "https://api.deepseek.com"
+    api_key_env: DEEPSEEK_API_KEY
+    model: deepseek-v4-pro
+    tools:
+      - type: web_search
+    request_params:
+      reasoning:
+        effort: high
+
+features:
+  stock_analysis:
+    prompt_file: stock_analysis_prompt.md
+    timeout_seconds: 120
+    max_output_tokens: 300
+
+  market_report:
+    prompt_file: market_report_analysis.md
+    timeout_seconds: 180
+    max_output_tokens: 6000
+    max_candidates: 12
+    retry_count: 1

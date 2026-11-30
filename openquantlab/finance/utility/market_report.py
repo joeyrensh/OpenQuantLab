@@ -5,7 +5,6 @@
 
 import html
 import json
-import os
 import re
 import time
 from urllib.parse import urlparse
@@ -15,6 +14,12 @@ from ruamel.yaml import YAML
 
 from finance import FINANCE_ROOT
 from finance.utility.email_uti import MyEmail
+from finance.utility.llm_client import (
+    get_llm_feature_settings,
+    get_llm_settings,
+    load_llm_prompt,
+    request_llm,
+)
 from finance.utility.tickerinfo import TickerInfo
 
 
@@ -636,8 +641,13 @@ class DynamicMarketReport:
         return candidates, industry_count, market_context
 
     def _research_candidates(self, candidates):
-        settings = self.analysis.get("llm", {})
-        max_candidates = int(settings.get("max_candidates", 20))
+        try:
+            feature_settings = get_llm_feature_settings("market_report")
+        except Exception as exc:
+            self._progress(f"LLM 配置读取失败：{exc}")
+            return self._research_failure(exc, retries=0)
+
+        max_candidates = int(feature_settings.get("max_candidates", 20))
         shortlist = sorted(
             candidates,
             key=lambda item: (
@@ -652,50 +662,30 @@ class DynamicMarketReport:
             return {}
 
         self._progress(
-            f"按本地量化评分选取前 {len(shortlist)} 只标的，准备一次性联网研判；模型 {settings.get('model', 'qwen3.7-max')}。"
+            f"按本地量化评分选取前 {len(shortlist)} 只标的，准备一次性联网研判；"
+            f"服务商 {feature_settings.get('provider_name')}，模型 {feature_settings.get('model')}。"
         )
 
         try:
-            from dotenv import load_dotenv
-            import httpx
-            from openai import OpenAI
+            settings = get_llm_settings("market_report", feature_settings)
         except Exception as exc:
-            self._progress(f"LLM 依赖初始化失败：{exc}")
+            self._progress(f"LLM API 配置失败：{exc}")
             return self._research_failure(exc, retries=0)
 
         try:
-            load_dotenv()
-        except Exception as exc:
-            self._progress(f"读取 LLM 环境配置失败：{exc}")
-            return self._research_failure(exc, retries=0)
-        api_key = os.getenv("API_KEY")
-        if not api_key:
-            self._progress("LLM 研判跳过：未配置 API_KEY。")
-            return self._research_failure(
-                RuntimeError("缺少环境变量 API_KEY"), retries=0
-            )
-
-        try:
-            prompt_path = FINANCE_ROOT / "conf" / "market_report_analysis.md"
-            analysis_guide = prompt_path.read_text(encoding="utf-8")
             public_symbols = [
                 {"symbol": item["symbol"], "name": item["name"]}
                 for item in shortlist
             ]
             allowed_tags = self.analysis.get("categories", {}).get("fundamental_tags", [])
             report_language = "简体中文" if self.base_market == "cn" else "English"
-            prompt = (
-                analysis_guide
-                + "\n\nAllowed fundamental/event tags:\n"
-                + json.dumps(allowed_tags, ensure_ascii=False)
-                + "\n\nMarket: "
-                + ("A-share" if self.base_market == "cn" else "US stocks")
-                + f"\nReport language: {report_language}. Write market_summary in this language."
-                + " For latest_financials, catalyst, outlook, and risks, preserve the original language when summarizing a cited article; otherwise use the report language."
-                + " Preserve company names and source titles exactly as published."
-                + f"\nReport date: {self.trade_date}\n"
-                + "Research this entire symbol set in this single request.\n"
-                + json.dumps(public_symbols, ensure_ascii=False)
+            prompt = load_llm_prompt(
+                "market_report",
+                allowed_tags_json=json.dumps(allowed_tags, ensure_ascii=False),
+                market="A-share" if self.base_market == "cn" else "US stocks",
+                report_language=report_language,
+                report_date=self.trade_date,
+                public_symbols_json=json.dumps(public_symbols, ensure_ascii=False),
             )
         except Exception as exc:
             self._progress(f"LLM 提示词准备失败：{exc}")
@@ -706,26 +696,13 @@ class DynamicMarketReport:
         retry_count = min(1, max(0, int(settings.get("retry_count", 1))))
         last_error = None
         for attempt in range(retry_count + 1):
-            http_client = None
             request_started = time.perf_counter()
             self._progress(
-                f"LLM 请求中（第 {attempt + 1}/{retry_count + 1} 次，最长等待 180 秒）。"
+                f"LLM 请求中（第 {attempt + 1}/{retry_count + 1} 次，"
+                f"最长等待 {settings.get('timeout_seconds', 180)} 秒）。"
             )
             try:
-                http_client = httpx.Client(timeout=180)
-                client = OpenAI(
-                    api_key=api_key,
-                    base_url="https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
-                    http_client=http_client,
-                )
-                response = client.responses.create(
-                    model=settings.get("model", "qwen3.7-max"),
-                    input=prompt,
-                    tools=[{"type": "web_search"}, {"type": "web_extractor"}],
-                    max_output_tokens=int(settings.get("max_output_tokens", 6000)),
-                    extra_body={"enable_thinking": True},
-                )
-                response_text = (response.output_text or "").strip()
+                response_text = request_llm(settings, prompt)
                 self._progress(
                     f"LLM 已返回内容：{len(response_text)} 个字符，耗时 {time.perf_counter() - request_started:.1f}s；正在校验结果。"
                 )
@@ -799,14 +776,10 @@ class DynamicMarketReport:
                 )
                 if attempt < retry_count:
                     self._progress("即将自动重试一次。")
-            finally:
-                if http_client:
-                    try:
-                        http_client.close()
-                    except Exception as exc:
-                        print(f"关闭 LLM HTTP 连接失败: {exc}")
 
-        return self._research_failure(last_error, retries=retry_count, api_key=api_key)
+        return self._research_failure(
+            last_error, retries=retry_count, api_key=settings.get("api_key")
+        )
 
     @staticmethod
     def _research_failure(exc, retries, api_key=None):
