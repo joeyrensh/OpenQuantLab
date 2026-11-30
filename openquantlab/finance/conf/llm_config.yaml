@@ -58,7 +58,7 @@ providers:
       - type: web_extractor
     request_params:
       reasoning:
-        effort: medium
+        effort: low
 
   # 保留你原有的 openai 配置即可
   openai:
