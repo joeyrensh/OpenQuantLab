@@ -683,12 +683,16 @@ class DynamicMarketReport:
                 for item in shortlist
             ]
             allowed_tags = self.analysis.get("categories", {}).get("fundamental_tags", [])
+            report_language = "简体中文" if self.base_market == "cn" else "English"
             prompt = (
                 analysis_guide
                 + "\n\nAllowed fundamental/event tags:\n"
                 + json.dumps(allowed_tags, ensure_ascii=False)
                 + "\n\nMarket: "
                 + ("A-share" if self.base_market == "cn" else "US stocks")
+                + f"\nReport language: {report_language}. Write market_summary in this language."
+                + " For latest_financials, catalyst, outlook, and risks, preserve the original language when summarizing a cited article; otherwise use the report language."
+                + " Preserve company names and source titles exactly as published."
                 + f"\nReport date: {self.trade_date}\n"
                 + "Research this entire symbol set in this single request.\n"
                 + json.dumps(public_symbols, ensure_ascii=False)
