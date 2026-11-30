@@ -32,13 +32,13 @@ providers:
       - type: web_search
     request_params:
       reasoning:
-        effort: high
+        effort: low
 
 features:
   stock_analysis:
     prompt_file: stock_analysis_prompt.md
     timeout_seconds: 120
-    max_output_tokens: 300
+    max_output_tokens: 3000
 
   market_report:
     prompt_file: market_report_analysis.md

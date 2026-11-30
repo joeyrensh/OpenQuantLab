@@ -64,6 +64,108 @@ def load_llm_prompt(feature, **values):
     return prompt
 
 
+def _field(value, name, default=None):
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _empty_response_diagnostics(response, settings, api_type, request):
+    request_limit = request.get("max_output_tokens", request.get("max_tokens", "unknown"))
+    request_reasoning = _field(_field(request, "reasoning"), "effort")
+    details = [
+        f"provider={settings.get('provider_name', 'unknown')}",
+        f"model={settings.get('model', 'unknown')}",
+        f"api_type={api_type}",
+        f"request_output_limit={request_limit}",
+    ]
+    if request_reasoning:
+        details.append(f"request_reasoning_effort={request_reasoning}")
+
+    if api_type == "responses":
+        details.append(f"status={_field(response, 'status', 'unknown')}")
+        response_limit = _field(response, "max_output_tokens")
+        if response_limit is not None:
+            details.append(f"response_output_limit={response_limit}")
+        response_reasoning = _field(_field(response, "reasoning"), "effort")
+        if response_reasoning:
+            details.append(f"response_reasoning_effort={response_reasoning}")
+        incomplete = _field(response, "incomplete_details")
+        incomplete_reason = _field(incomplete, "reason")
+        if incomplete_reason:
+            details.append(f"incomplete_reason={incomplete_reason}")
+
+        output_items = _field(response, "output", []) or []
+        output_summary = []
+        for item in output_items:
+            item_type = _field(item, "type", "unknown")
+            item_status = _field(item, "status")
+            content = _field(item, "content", []) or []
+            content_types = [
+                str(_field(part, "type", "unknown")) for part in content
+            ]
+            item_summary = str(item_type)
+            if item_status:
+                item_summary += f"/{item_status}"
+            if content_types:
+                item_summary += f"[{','.join(content_types)}]"
+            output_summary.append(item_summary)
+        details.append(f"output_items={output_summary or 'none'}")
+
+        usage = _field(response, "usage")
+        if usage:
+            input_tokens = _field(usage, "input_tokens")
+            output_tokens = _field(usage, "output_tokens")
+            usage_details = _field(usage, "output_tokens_details")
+            reasoning_tokens = _field(usage_details, "reasoning_tokens")
+            usage_summary = [
+                f"input={input_tokens}",
+                f"output={output_tokens}",
+                f"reasoning={reasoning_tokens}",
+            ]
+            server_tool_use = _field(usage, "server_tool_use")
+            if server_tool_use:
+                usage_summary.append(f"server_tools={server_tool_use}")
+            details.append(f"usage=({', '.join(usage_summary)})")
+    else:
+        choices = _field(response, "choices", []) or []
+        choice_summary = []
+        for choice in choices:
+            finish_reason = _field(choice, "finish_reason", "unknown")
+            message = _field(choice, "message")
+            tool_calls = _field(message, "tool_calls", []) or []
+            tool_names = [
+                _field(_field(call, "function"), "name", _field(call, "type", "unknown"))
+                for call in tool_calls
+            ]
+            choice_summary.append(
+                f"finish_reason={finish_reason}, tool_calls={tool_names or 'none'}"
+            )
+        details.append(f"choices={choice_summary or 'none'}")
+
+        usage = _field(response, "usage")
+        if usage:
+            details.append(
+                "usage=(prompt={}, completion={}, total={})".format(
+                    _field(usage, "prompt_tokens"),
+                    _field(usage, "completion_tokens"),
+                    _field(usage, "total_tokens"),
+                )
+            )
+
+    error = _field(response, "error")
+    if error:
+        error_code = _field(error, "code")
+        error_message = _field(error, "message")
+        if error_code:
+            details.append(f"error_code={error_code}")
+        if error_message:
+            safe_message = " ".join(str(error_message).split())[:300]
+            details.append(f"error_message={safe_message}")
+
+    return "; ".join(details)
+
+
 def request_llm(settings, prompt):
     """Call the configured OpenAI-compatible Responses or Chat Completions API."""
     timeout = float(settings.get("timeout_seconds", 120))
@@ -89,7 +191,7 @@ def request_llm(settings, prompt):
                 request["extra_body"] = settings["extra_body"]
             request.update(request_params)
             response = client.responses.create(**request)
-            text = response.output_text
+            text = getattr(response, "output_text", None)
         elif api_type == "chat_completions":
             request = {
                 "model": settings["model"],
@@ -106,6 +208,9 @@ def request_llm(settings, prompt):
         else:
             raise ValueError(f"Unsupported LLM api_type: {api_type!r}")
 
-    if not text:
-        raise ValueError("LLM response did not contain text")
+    if not text or not text.strip():
+        raise ValueError(
+            "LLM response did not contain text ("
+            f"{_empty_response_diagnostics(response, settings, api_type, request)})"
+        )
     return text.strip()
