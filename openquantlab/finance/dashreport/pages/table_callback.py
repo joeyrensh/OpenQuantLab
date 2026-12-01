@@ -512,7 +512,7 @@ class TableCallback:
                         "status": "success",
                         "result": (
                             f"{response_text}\n\n"
-                            f"Submitted Prompt (summary):\n　{summarize_prompt(request_prompt)}"
+                            f"Submitted Prompt (summary):\n {summarize_prompt(request_prompt)}"
                         ),
                         "prompt_summary": summarize_prompt(request_prompt),
                     }
