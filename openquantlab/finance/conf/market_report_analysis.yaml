@@ -92,50 +92,106 @@ scoring:
   quantitative_weight: 0.80
   # The factor mix uses issuer backtest history plus industry strategy evidence.
   # Treat these as transparent initial weights, not walk-forward validated alpha.
+  methodology:
+    factor_groups:
+      industry: 行业因子
+      strategy: 个股与策略历史因子
+    direction_labels:
+      higher_is_better: 数值越高，因子分越高
+      lower_is_better: 数值越低，因子分越高
+    score_scale: "各因子按当前候选集合转换为0–100相对百分位分，因此分数取决于当日候选集合，不是绝对评级。"
+    missing_factor_policy: "缺失因子不按0分计入；量化分仅在可用因子之间按其权重重新归一。PE仅在同行业至少有3个样本时参与。"
+    calibration_note: "这些权重是透明的初始研究设定，尚未经过滚动回测校准，不代表已验证的超额收益。"
+    final_score_note: "基本面分缺失时不将其按0分处理，最终分沿用量化分。"
   factors:
     industry_rank_10d:
+      label: 行业10日排名
+      group: industry
+      description: 主策略行业10日排名，排名越靠前，行业因子分越高。
       weight: 0.20
       direction: lower_is_better
     industry_rank_improvement_5d:
+      label: 行业5日排名变化
+      group: industry
+      description: 从主策略IND箭头读取近5日排名变化；向上改善为正，改善越多分越高。
       weight: 0.10
       direction: higher_is_better
     industry_heatmap_top3_rate:
+      label: 行业盈利Top3出现率
+      group: industry
+      description: 最近最多25个有效日期中，该行业进入策略日盈利Top3的比例。
       weight: 0.05
       direction: higher_is_better
     industry_pnl_change_5d:
+      label: 行业日净PnL变化
+      group: industry
+      description: 行业最近5个快照日期的平均日净PnL，减去此前5个快照日期的平均日净PnL；正向变化得分更高。
       weight: 0.08
       direction: higher_is_better
     industry_pnl_breadth:
+      label: 行业持仓盈利面
+      group: industry
+      description: 最新行业持仓快照中，累计PnL为正的symbol占比。
       weight: 0.04
       direction: higher_is_better
     pe:
+      label: PE
+      group: strategy
+      description: 仅与同行业样本比较；同行业至少有3个有效PE时才参与评分，估值相对较低得分更高。
       weight: 0.05
       direction: lower_is_better
     return_since_entry:
+      label: 买入后收益
+      group: strategy
+      description: 当前动态持仓自开仓以来的收益表现。
       weight: 0.05
       direction: higher_is_better
     sortino_since_entry:
+      label: 持仓Sortino
+      group: strategy
+      description: 当前持仓的Sortino风险调整收益指标。
       weight: 0.06
       direction: higher_is_better
     max_drawdown_since_entry:
+      label: 持仓最大回撤
+      group: strategy
+      description: 当前持仓最大回撤；数值越接近0，回撤越小，分数越高。
       weight: 0.07
       direction: higher_is_better
     return_1y:
+      label: 近一年收益
+      group: strategy
+      description: 个股近一年复权行情收益；历史不足一年时按可用区间计算。
       weight: 0.04
       direction: higher_is_better
     win_rate:
+      label: 策略历史胜率
+      group: strategy
+      description: 动态持仓明细中的策略历史胜率。
       weight: 0.08
       direction: higher_is_better
     total_pnl_ratio:
+      label: 策略历史累计收益
+      group: strategy
+      description: 动态持仓明细中的策略历史累计PnL比例。
       weight: 0.07
       direction: higher_is_better
     avg_trans:
+      label: 策略平均交易次数
+      group: strategy
+      description: 策略历史平均交易次数；按当前启发式设定，较高频的交易次数得分较低。
       weight: 0.04
       direction: lower_is_better
     avg_days:
+      label: 策略平均持仓天数
+      group: strategy
+      description: 策略历史平均持仓天数；较长持仓作为趋势稳定性的辅助信号。
       weight: 0.04
       direction: higher_is_better
     strategy_count:
+      label: 当前命中策略数
+      group: strategy
+      description: 当前命中该symbol的策略数量，作为策略信号一致性的辅助指标。
       weight: 0.03
       direction: higher_is_better
 
@@ -161,51 +217,66 @@ categories:
     - 现金流承压
     - 高负债/流动性风险
     - 核心业务收缩
+  industry_rule_fields:
+    industry_rank_score: 行业10日排名对应的0–100相对百分位分，80表示约处于当前比较集合的前20%，不是行业名次第80。
+    industry_rank_improvement_5d: 主策略IND箭头表示的5日排名变化，正值为排名改善、负值为排名走弱，单位为名次位数。
+    industry_heatmap_top3_rate: 最近最多25个有效日期中，该行业进入策略日盈利Top3的日期占比。
+    industry_pnl_change_5d: 最近5个行业PnL快照日期与此前5个快照日期的平均日净PnL差值，单位为PnL金额。
+    industry_pnl_breadth: 最新行业PnL持仓快照中累计PnL为正的symbol占比。
+  industry_rules_note: "行业规则仅生成报告标签，不参与量化评分；未满足条件或相关数据缺失时不生成该标签。规则均使用下方当前配置的条件和值。"
   industry_rules:
     - id: industry_rank_leading
       label: 行业排名前20%
+      description: 依据行业10日排名的相对百分位分识别领先行业。
       conditions:
         - field: industry_rank_score
           operator: gte
           value: 80
     - id: industry_rank_improving
       label: 行业排名明显改善
+      description: 识别近5日行业排名至少改善指定名次的行业。
       conditions:
         - field: industry_rank_improvement_5d
           operator: gte
           value: 3
     - id: industry_rank_weakening
       label: 行业排名明显走弱
+      description: 识别近5日行业排名至少走弱指定名次的行业。
       conditions:
         - field: industry_rank_improvement_5d
           operator: lte
           value: -3
     - id: industry_strategy_contribution
       label: 近25日策略行业贡献较频繁
+      description: 识别在近25个有效日期中，较频繁进入策略日盈利Top3的行业。
       conditions:
         - field: industry_heatmap_top3_rate
           operator: gte
           value: 0.20
     - id: industry_position_pnl_improving
       label: 近5日行业日净PnL改善
+      description: 最近5个快照日期的平均行业日净PnL高于此前5个快照日期。
       conditions:
         - field: industry_pnl_change_5d
           operator: gt
           value: 0
     - id: industry_position_pnl_fading
       label: 近5日行业日净PnL走弱
+      description: 最近5个快照日期的平均行业日净PnL低于此前5个快照日期。
       conditions:
         - field: industry_pnl_change_5d
           operator: lt
           value: 0
     - id: industry_position_breadth_positive
       label: 行业当前持仓累计盈利面较广
+      description: 最新行业持仓快照中，累计PnL为正的symbol占比较高。
       conditions:
         - field: industry_pnl_breadth
           operator: gte
           value: 0.60
     - id: industry_position_breadth_negative
       label: 行业当前持仓累计亏损面较广
+      description: 最新行业持仓快照中，累计PnL为正的symbol占比较低。
       conditions:
         - field: industry_pnl_breadth
           operator: lte

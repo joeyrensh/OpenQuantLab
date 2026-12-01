@@ -1244,6 +1244,167 @@ class DynamicMarketReport:
         sign = "+" if value >= 0 else "−"
         return f"{sign}{currency}{abs(value):,.2f}"
 
+    def _render_scoring_methodology(self, style):
+        scoring = self.analysis.get("scoring", {})
+        methodology = scoring.get("methodology", {})
+        factors = scoring.get("factors", {})
+        categories = self.analysis.get("categories", {})
+        group_labels = methodology.get("factor_groups", {})
+        direction_labels = methodology.get("direction_labels", {})
+
+        def pct(value):
+            return f"{float(value):.0%}"
+
+        def cell(content, width=None, bold=False):
+            width_style = f"width:{width};" if width else ""
+            weight_style = "font-weight:bold;" if bold else ""
+            return (
+                f'<td style="padding:5px 7px;vertical-align:top;'
+                f'border-bottom:1px solid {style["border"]};{width_style}{weight_style}">'
+                f"{content}</td>"
+            )
+
+        grouped_factors = {}
+        for factor, settings in factors.items():
+            group = settings.get("group", "strategy")
+            grouped_factors.setdefault(group, []).append((factor, settings))
+
+        ordered_groups = list(group_labels)
+        ordered_groups.extend(
+            group for group in grouped_factors if group not in group_labels
+        )
+        factor_rows = []
+        for group in ordered_groups:
+            group_factors = grouped_factors.get(group, [])
+            if not group_factors:
+                continue
+            group_weight = sum(
+                float(settings.get("weight", 0)) for _, settings in group_factors
+            )
+            group_label = group_labels.get(group, group)
+            factor_rows.append(
+                '<tr>'
+                + cell(
+                    self._esc(
+                        f"{group_label} · 占量化因子权重 {pct(group_weight)}"
+                    ),
+                    bold=True,
+                )
+                + '<td colspan="2" style="padding:5px 7px;border-bottom:1px solid '
+                + style["border"]
+                + ';">&nbsp;</td></tr>'
+            )
+            for factor, settings in group_factors:
+                direction = direction_labels.get(
+                    settings.get("direction"), settings.get("direction", "")
+                )
+                description = settings.get("description", factor)
+                explanation = f"{direction}；{description}" if direction else description
+                factor_rows.append(
+                    "<tr>"
+                    + cell(self._esc(settings.get("label", factor)), "24%")
+                    + cell(self._esc(pct(settings.get("weight", 0))), "12%")
+                    + cell(self._esc(explanation))
+                    + "</tr>"
+                )
+
+        quant_weight = float(scoring.get("quantitative_weight", 0.8))
+        fundamental_weight = float(
+            self.analysis.get("llm", {}).get("fundamental_weight", 0.2)
+        )
+        combined_weight = quant_weight + fundamental_weight
+        formula = (
+            f"(量化分 × {pct(quant_weight)} + 基本面分 × "
+            f"{pct(fundamental_weight)}) ÷ {pct(combined_weight)}"
+            if combined_weight
+            else "未配置有效的量化/基本面权重"
+        )
+        score_notes = [
+            methodology.get("score_scale", ""),
+            methodology.get("missing_factor_policy", ""),
+            f"量化权重 {pct(quant_weight)}，基本面权重 {pct(fundamental_weight)}；"
+            f"有基本面评分时，综合分 = {formula}。"
+            f"{methodology.get('final_score_note', '')}",
+            methodology.get("calibration_note", ""),
+        ]
+        note_html = "".join(
+            f'<p style="margin:5px 0;">{self._esc(note)}</p>'
+            for note in score_notes
+            if note
+        )
+        factor_table = (
+            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+            'style="border-collapse:collapse;margin:8px 0 14px;font-size:12px;line-height:1.45;">'
+            "<tr>"
+            + cell("量化因子", "24%", bold=True)
+            + cell("权重", "12%", bold=True)
+            + cell("方向与口径", bold=True)
+            + "</tr>"
+            + "".join(factor_rows)
+            + "</table>"
+        )
+
+        operator_labels = {"gte": "≥", "lte": "≤", "gt": ">", "lt": "<", "eq": "="}
+        rate_fields = {"industry_heatmap_top3_rate", "industry_pnl_breadth"}
+        field_descriptions = categories.get("industry_rule_fields", {})
+
+        def condition_text(condition):
+            field = condition.get("field", "")
+            value = self._number(condition.get("value"))
+            if value is None:
+                value_text = str(condition.get("value", ""))
+            elif field in rate_fields:
+                value_text = pct(value)
+            elif field == "industry_rank_score":
+                value_text = f"{value:g}/100"
+            elif field == "industry_rank_improvement_5d":
+                value_text = f"{value:+g}位"
+            else:
+                value_text = f"{value:g}"
+            description = field_descriptions.get(field, field)
+            operator = operator_labels.get(condition.get("operator"), condition.get("operator", ""))
+            return f"{description} {operator} {value_text}".strip()
+
+        rules = categories.get("industry_rules", [])
+        rule_rows = []
+        for rule in rules:
+            conditions = "；".join(
+                condition_text(condition)
+                for condition in rule.get("conditions", [])
+            )
+            rule_rows.append(
+                "<tr>"
+                + cell(self._esc(rule.get("label", rule.get("id", ""))), "23%")
+                + cell(self._esc(conditions), "42%")
+                + cell(self._esc(rule.get("description", "")))
+                + "</tr>"
+            )
+        rules_table = (
+            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+            'style="border-collapse:collapse;margin:8px 0 10px;font-size:12px;line-height:1.45;">'
+            "<tr>"
+            + cell("行业标签", "23%", bold=True)
+            + cell("触发条件", "42%", bold=True)
+            + cell("含义", bold=True)
+            + "</tr>"
+            + "".join(rule_rows)
+            + "</table>"
+        )
+        rules_note = categories.get("industry_rules_note", "")
+        fallback_tag = categories.get("fallback_tag", "")
+        if fallback_tag:
+            rules_note = f"{rules_note} 无行业/基本面标签时显示兜底标签：{fallback_tag}。"
+
+        return (
+            '<div style="font-size:12px;line-height:1.5;">'
+            + note_html
+            + factor_table
+            + f'<p style="margin:8px 0 4px;font-weight:bold;">行业规则（仅生成标签）</p>'
+            + rules_table
+            + f'<p style="margin:4px 0;">{self._esc(rules_note)}</p>'
+            + "</div>"
+        )
+
     def _render(
         self, candidates, dynamic_count, research_count, industry_count,
         research_error=None, research_retries=0, market_context=None,
@@ -1458,7 +1619,9 @@ class DynamicMarketReport:
             + f'<h3 style="margin:10px 0 8px;">{self._esc(email["recommendation_heading"])}</h3>'
             + "".join(card_html)
             + f'<div style="padding-top:10px;border-top:1px solid {style["border"]};font-size:11px;color:{style["muted"]};">'
-            f'<b>{self._esc(labels["methodology"])}：</b>{self._esc(text["methodology"])}<br>{self._esc(text["source_note"])}'
+            f'<b>{self._esc(labels["methodology"])}：</b>{self._esc(text["methodology"])}'
+            + self._render_scoring_methodology(style)
+            + f'<p style="margin:8px 0 0;">{self._esc(text["source_note"])}</p>'
             '</div></div>'
         )
         return subject, '<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;padding:12px;background:' + style["background"] + ';">' + body + '</body></html>'
