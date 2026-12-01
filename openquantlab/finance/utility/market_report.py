@@ -1619,8 +1619,11 @@ class DynamicMarketReport:
             + f'<h3 style="margin:10px 0 8px;">{self._esc(email["recommendation_heading"])}</h3>'
             + "".join(card_html)
             + f'<div style="padding-top:10px;border-top:1px solid {style["border"]};font-size:11px;color:{style["muted"]};">'
-            f'<b>{self._esc(labels["methodology"])}：</b>{self._esc(text["methodology"])}'
+            + '<details style="margin:8px 0;">'
+            + f'<summary style="cursor:pointer;font-size:12px;font-weight:bold;">{self._esc(labels["methodology"])}</summary>'
+            + f'<p style="margin:5px 0;">{self._esc(text["methodology"])}</p>'
             + self._render_scoring_methodology(style)
+            + '</details>'
             + f'<p style="margin:8px 0 0;">{self._esc(text["source_note"])}</p>'
             '</div></div>'
         )
