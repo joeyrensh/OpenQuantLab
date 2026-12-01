@@ -3,6 +3,7 @@
 
 """Build and email a scored daily report for CN/US dynamic strategy holdings."""
 
+import copy
 import html
 import json
 import re
@@ -16,6 +17,7 @@ from finance import FINANCE_ROOT
 from finance.utility.email_uti import MyEmail
 from finance.utility.llm_client import (
     LLMResponseError,
+    configure_structured_output,
     get_llm_feature_settings,
     get_llm_settings,
     load_llm_prompt,
@@ -46,6 +48,63 @@ class DynamicMarketReport:
             return result if pd.notna(result) else None
         except (TypeError, ValueError):
             return None
+
+    @classmethod
+    def _json_schema_errors(cls, value, schema, path=()):
+        """Validate the JSON Schema subset used by market_report_analysis.yaml."""
+        errors = []
+        value_type = schema.get("type")
+        valid_types = {
+            "object": isinstance(value, dict),
+            "array": isinstance(value, list),
+            "string": isinstance(value, str),
+            "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+            "integer": isinstance(value, int) and not isinstance(value, bool),
+            "boolean": isinstance(value, bool),
+        }
+        expected_types = value_type if isinstance(value_type, list) else [value_type]
+        if value_type and not any(valid_types.get(kind, False) for kind in expected_types):
+            errors.append(".".join(map(str, path)) or "$type")
+            return errors
+
+        if "enum" in schema and value not in schema["enum"]:
+            errors.append(".".join(map(str, path)) or "$enum")
+        if isinstance(value, str):
+            if len(value) < schema.get("minLength", 0):
+                errors.append(".".join(map(str, path)) or "$minLength")
+            if "pattern" in schema and not re.search(schema["pattern"], value):
+                errors.append(".".join(map(str, path)) or "$pattern")
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            if "minimum" in schema and value < schema["minimum"]:
+                errors.append(".".join(map(str, path)) or "$minimum")
+            if "maximum" in schema and value > schema["maximum"]:
+                errors.append(".".join(map(str, path)) or "$maximum")
+        elif isinstance(value, list):
+            if len(value) < schema.get("minItems", 0):
+                errors.append(".".join(map(str, path)) or "$minItems")
+            if "maxItems" in schema and len(value) > schema["maxItems"]:
+                errors.append(".".join(map(str, path)) or "$maxItems")
+            item_schema = schema.get("items")
+            if isinstance(item_schema, dict):
+                for index, item in enumerate(value):
+                    errors.extend(
+                        cls._json_schema_errors(item, item_schema, (*path, index))
+                    )
+        elif isinstance(value, dict):
+            properties = schema.get("properties", {})
+            for field in schema.get("required", []):
+                if field not in value:
+                    errors.append(".".join(map(str, (*path, field))) + "(missing)")
+            for field, item in value.items():
+                if field in properties:
+                    errors.extend(
+                        cls._json_schema_errors(
+                            item, properties[field], (*path, field)
+                        )
+                    )
+                elif schema.get("additionalProperties") is False:
+                    errors.append(".".join(map(str, (*path, field))) + "(unexpected)")
+        return errors
 
     @staticmethod
     def _parse_industry(value):
@@ -641,8 +700,60 @@ class DynamicMarketReport:
         )
         return candidates, industry_count, market_context
 
+    def _market_report_schema(self, shortlist):
+        """Copy the configured schema and bind it to this request's symbols/tags."""
+        schema = copy.deepcopy(self.analysis.get("llm", {}).get("response_schema"))
+        if not isinstance(schema, dict):
+            raise ValueError(
+                "LLM response_schema must be an object in market_report_analysis.yaml"
+            )
+        properties = schema.get("properties", {})
+        if not isinstance(properties, dict):
+            raise ValueError(
+                "LLM response_schema properties must be an object in "
+                "market_report_analysis.yaml"
+            )
+        candidates_schema = properties.get("candidates", {})
+        if not isinstance(candidates_schema, dict):
+            raise ValueError(
+                "LLM response_schema candidates must be an object in "
+                "market_report_analysis.yaml"
+            )
+        items_schema = candidates_schema.get("items", {})
+        if not isinstance(items_schema, dict):
+            raise ValueError(
+                "LLM response_schema candidate items must be an object in "
+                "market_report_analysis.yaml"
+            )
+        item_properties = items_schema.get("properties", {})
+        if not isinstance(item_properties, dict):
+            raise ValueError(
+                "LLM response_schema candidate properties must be an object in "
+                "market_report_analysis.yaml"
+            )
+        symbols = [item["symbol"] for item in shortlist]
+        if symbols:
+            symbol_schema = item_properties.setdefault("symbol", {})
+            if not isinstance(symbol_schema, dict):
+                raise ValueError("LLM response_schema symbol must be an object")
+            symbol_schema["enum"] = symbols
+            candidates_schema["minItems"] = len(symbols)
+            candidates_schema["maxItems"] = len(symbols)
+
+        tags = self.analysis.get("categories", {}).get("fundamental_tags", [])
+        tag_items = item_properties.get("fundamental_tags", {}).get("items", {})
+        if tags and isinstance(tag_items, dict):
+            tag_items["enum"] = tags
+
+        if schema.get("type") != "object":
+            raise ValueError(
+                "Market report response_schema structure is invalid in "
+                "market_report_analysis.yaml"
+            )
+        return schema
+
     @classmethod
-    def _parse_research_response(cls, response_text, shortlist):
+    def _parse_research_response(cls, response_text, shortlist, response_schema=None):
         fence = chr(96) * 3
         response_text = response_text.strip()
         if response_text.startswith(fence):
@@ -694,50 +805,68 @@ class DynamicMarketReport:
             raw_candidates = list(recovered.values())
             salvaged_response = True
 
-        returned = {
-            str(item.get("symbol", "")).strip().upper(): item
-            for item in raw_candidates
-            if isinstance(item, dict) and str(item.get("symbol", "")).strip()
-        }
+        returned = {}
+        duplicate_symbols = set()
+        for item in raw_candidates:
+            if not isinstance(item, dict):
+                continue
+            symbol = str(item.get("symbol", "")).strip().upper()
+            if not symbol:
+                continue
+            if symbol in returned:
+                duplicate_symbols.add(symbol)
+            returned[symbol] = item
+
+        if response_schema is None:
+            response_schema = YAML(typ="safe").load(
+                (FINANCE_ROOT / "conf" / "market_report_analysis.yaml").read_text(
+                    encoding="utf-8"
+                )
+            ).get("llm", {}).get("response_schema")
+            if not isinstance(response_schema, dict):
+                raise ValueError(
+                    "LLM response_schema is missing from market_report_analysis.yaml"
+                )
+        candidate_schema = (
+            response_schema.get("properties", {})
+            .get("candidates", {})
+            .get("items", {})
+        )
         researched, incomplete = {}, {}
         for symbol, original_symbol in expected.items():
             item = returned.get(symbol)
             if item is None:
                 incomplete[original_symbol] = "missing_result"
                 continue
-            missing_fields = []
-            if cls._number(item.get("fundamental_score")) is None:
-                missing_fields.append("fundamental_score")
-            missing_fields.extend(
-                field
-                for field in ("latest_financials", "outlook", "catalyst")
-                if not isinstance(item.get(field), str) or not item[field].strip()
-            )
-            if not isinstance(item.get("risks"), list):
-                missing_fields.append("risks")
-            elif any(not isinstance(risk, str) or not risk.strip() for risk in item["risks"]):
-                missing_fields.append("risks[]")
-            if not isinstance(item.get("sources"), list):
-                missing_fields.append("sources")
-            elif any(
-                not isinstance(source, dict)
-                or not isinstance(source.get("title"), str)
-                or not source["title"].strip()
-                or not isinstance(source.get("url"), str)
-                or not source["url"].strip()
-                or not isinstance(source.get("date"), str)
-                for source in item["sources"]
-            ):
-                missing_fields.append("sources[]")
-            if not isinstance(item.get("fundamental_tags"), list):
-                missing_fields.append("fundamental_tags")
-            if item.get("confidence") not in ("high", "medium", "low"):
-                missing_fields.append("confidence")
+            missing_fields = set()
+            if symbol in duplicate_symbols:
+                missing_fields.add("duplicate_result")
+            missing_fields.update(cls._json_schema_errors(item, candidate_schema))
             if missing_fields:
-                incomplete[original_symbol] = ",".join(missing_fields)
+                incomplete[original_symbol] = ",".join(sorted(missing_fields))
             else:
                 researched[original_symbol] = item
-        summary = payload.get("market_summary", "") if isinstance(payload, dict) else ""
+
+        summary = ""
+        if isinstance(payload, dict):
+            summary_value = payload.get("market_summary", "")
+            summary_schema = response_schema.get("properties", {}).get(
+                "market_summary", {"type": "string", "minLength": 1}
+            )
+            expected_root_keys = set(response_schema.get("properties", {}))
+            actual_symbols = set(returned)
+            response_shape_matches = (
+                all(field in payload for field in response_schema.get("required", []))
+                and not (set(payload) - expected_root_keys)
+                and isinstance(payload.get("candidates"), list)
+                and len(raw_candidates) == len(expected)
+                and actual_symbols == set(expected)
+                and not duplicate_symbols
+            )
+            if response_shape_matches and not cls._json_schema_errors(
+                summary_value, summary_schema
+            ):
+                summary = summary_value.strip()
         return researched, incomplete, str(summary).strip(), salvaged_response
 
     def _research_candidates(self, candidates):
@@ -854,14 +983,29 @@ class DynamicMarketReport:
                     else ""
                 ),
             )
-            request_settings = dict(settings)
-            request_params = dict(settings.get("request_params", {}))
+            try:
+                response_schema = self._market_report_schema(pending_shortlist)
+                request_settings, output_mode = configure_structured_output(
+                    settings, response_schema
+                )
+            except Exception as exc:
+                self._progress(f"LLM 结构化输出配置失败：{exc}")
+                return self._research_failure(exc, retries=attempt)
+
+            request_params = dict(request_settings.get("request_params", {}))
             if request_params.get("max_tool_calls") is not None:
                 request_params["max_tool_calls"] = min(
                     int(request_params["max_tool_calls"]),
                     max(2, 2 * len(pending_shortlist)),
                 )
                 request_settings["request_params"] = request_params
+            if output_mode == "unsupported-by-provider":
+                self._progress(
+                    f"{settings.get('provider_name')} 的 {settings.get('api_type')} "
+                    "未声明 JSON Schema 支持；本次不发送结构化输出参数，仍按本地 Schema 校验。"
+                )
+            elif output_mode not in ("disabled", "explicit-config"):
+                self._progress(f"本次启用结构化输出：{output_mode}。")
             request_started = time.perf_counter()
             self._progress(
                 f"LLM 请求中（第 {attempt + 1}/{retry_count + 1} 次，"
@@ -876,7 +1020,7 @@ class DynamicMarketReport:
                 )
                 response_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", response_text)
                 found, unresolved, summary, salvaged_response = self._parse_research_response(
-                    response_text, pending_shortlist
+                    response_text, pending_shortlist, response_schema
                 )
                 if salvaged_response:
                     self._progress(

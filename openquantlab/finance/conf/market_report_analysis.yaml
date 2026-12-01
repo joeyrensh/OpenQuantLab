@@ -14,6 +14,79 @@ recommendations:
 
 llm:
   fundamental_weight: 0.20
+  response_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      market_summary:
+        type: string
+        minLength: 1
+      candidates:
+        type: array
+        minItems: 1
+        items:
+          type: object
+          additionalProperties: false
+          properties:
+            symbol:
+              type: string
+              minLength: 1
+            fundamental_score:
+              type: number
+              minimum: 0
+              maximum: 100
+            fundamental_tags:
+              type: array
+              maxItems: 2
+              items:
+                type: string
+            latest_financials:
+              type: string
+              minLength: 1
+            outlook:
+              type: string
+              minLength: 1
+            catalyst:
+              type: string
+              minLength: 1
+            risks:
+              type: array
+              minItems: 1
+              maxItems: 1
+              items:
+                type: string
+                minLength: 1
+            confidence:
+              type: string
+              enum: [high, medium, low]
+            sources:
+              type: array
+              maxItems: 2
+              items:
+                type: object
+                additionalProperties: false
+                properties:
+                  title:
+                    type: string
+                    minLength: 1
+                  url:
+                    type: string
+                    minLength: 1
+                  date:
+                    type: string
+                    pattern: '^(|[0-9]{4}-[0-9]{2}-[0-9]{2})$'
+                required: [title, url, date]
+          required:
+            - symbol
+            - fundamental_score
+            - fundamental_tags
+            - latest_financials
+            - outlook
+            - catalyst
+            - risks
+            - confidence
+            - sources
+    required: [market_summary, candidates]
 
 scoring:
   quantitative_weight: 0.80

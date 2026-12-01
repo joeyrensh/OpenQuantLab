@@ -1,5 +1,6 @@
 """Shared configuration and request helpers for LLM-backed features."""
 
+import copy
 import os
 
 import httpx
@@ -25,6 +26,21 @@ def _load_config():
     return YAML(typ="safe").load(LLM_CONFIG_PATH.read_text(encoding="utf-8"))
 
 
+def _deep_merge(base, override):
+    """Merge nested configuration maps while letting the feature override a provider."""
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if (
+            key not in {"format", "response_format"}
+            and isinstance(merged.get(key), dict)
+            and isinstance(value, dict)
+        ):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def get_llm_feature_settings(feature):
     """Resolve a feature's prompt/API/model settings without loading secrets."""
     config = _load_config()
@@ -37,7 +53,113 @@ def get_llm_feature_settings(feature):
     if not provider:
         raise KeyError(f"No LLM provider configuration found for {provider_name!r}")
 
-    return {**provider, **feature_settings, "provider_name": provider_name}
+    settings = _deep_merge(provider, feature_settings)
+    settings["provider_name"] = provider_name
+    return settings
+
+
+def configure_structured_output(settings, schema=None):
+    """Apply configured structured output only when the API route supports it.
+
+    A format explicitly placed in request_params always wins. Automatic mode is
+    conservative: absent capability metadata means no format parameter is sent.
+    """
+    configured = copy.deepcopy(settings)
+    api_type = configured.get("api_type", "responses")
+    request_params = configured.setdefault("request_params", {})
+
+    if api_type == "responses":
+        explicit_format = (
+            isinstance(request_params.get("text"), dict)
+            and "format" in request_params["text"]
+        )
+    elif api_type == "chat_completions":
+        explicit_format = "response_format" in request_params
+    else:
+        return configured, "unsupported-api"
+
+    if explicit_format:
+        return configured, "explicit-config"
+
+    output_config = configured.get("structured_output", {}) or {}
+    requested_mode = str(output_config.get("mode", "auto")).strip().lower()
+    mode = requested_mode
+    if mode == "off":
+        return configured, "disabled"
+    if mode not in {"auto", "json_schema", "json_object"}:
+        raise ValueError(f"Unsupported structured_output.mode: {mode!r}")
+
+    capabilities = (configured.get("capabilities") or {}).get(api_type, {}) or {}
+    model = configured.get("model")
+
+    def supports(format_mode):
+        model_allowlist = capabilities.get(f"{format_mode}_models")
+        if model_allowlist is not None:
+            return model in model_allowlist or "*" in model_allowlist
+        # A boolean is an explicit provider config override. Missing metadata
+        # remains unsupported so a newly selected model is safe by default.
+        return bool(capabilities.get(format_mode, False))
+
+    if mode == "auto":
+        if not supports("json_schema"):
+            return configured, "unsupported-by-provider"
+        mode = "json_schema"
+
+    if not supports(mode):
+        if requested_mode == "auto":
+            return configured, "unsupported-by-provider"
+        raise ValueError(
+            f"Provider {configured.get('provider_name')!r} does not declare "
+            f"{mode} support for api_type={api_type!r}"
+        )
+
+    if api_type == "responses":
+        if mode == "json_object":
+            response_format = {"type": "json_object"}
+        else:
+            if not isinstance(schema, dict):
+                raise ValueError("JSON Schema mode requires a market report schema")
+            schema_name = output_config.get("schema_name", "market_report")
+            schema_style = capabilities.get("schema_style", "openai")
+            if schema_style == "alibaba":
+                response_format = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": schema,
+                    },
+                }
+            elif schema_style == "openai":
+                response_format = {
+                    "type": "json_schema",
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": schema,
+                }
+            else:
+                raise ValueError(
+                    f"Unsupported Responses JSON Schema style: {schema_style!r}"
+                )
+
+        request_params.setdefault("text", {})["format"] = response_format
+    else:
+        if mode == "json_object":
+            response_format = {"type": "json_object"}
+        else:
+            if not isinstance(schema, dict):
+                raise ValueError("JSON Schema mode requires a market report schema")
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": output_config.get("schema_name", "market_report"),
+                    "strict": True,
+                    "schema": schema,
+                },
+            }
+        request_params["response_format"] = response_format
+
+    return configured, mode
 
 
 def get_llm_settings(feature, feature_settings=None):
