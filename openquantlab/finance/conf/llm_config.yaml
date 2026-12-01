@@ -66,6 +66,72 @@ features:
   market_report:
     prompt_file: market_report_analysis.md
     timeout_seconds: 180
-    max_output_tokens: 60000
+    max_output_tokens: 16000
     max_candidates: 20 
     retry_count: 1
+    request_params:
+      reasoning:
+        effort: low
+      text:
+        format:
+          type: json_schema
+          json_schema:
+            name: dynamic_market_report
+            strict: true
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                market_summary:
+                  type: string
+                candidates:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      symbol:
+                        type: string
+                      fundamental_score:
+                        type: number
+                      fundamental_tags:
+                        type: array
+                        items:
+                          type: string
+                      latest_financials:
+                        type: string
+                      outlook:
+                        type: string
+                      catalyst:
+                        type: string
+                      risks:
+                        type: array
+                        items:
+                          type: string
+                      confidence:
+                        type: string
+                        enum: [high, medium, low]
+                      sources:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: false
+                          properties:
+                            title:
+                              type: string
+                            url:
+                              type: string
+                            date:
+                              type: string
+                          required: [title, url, date]
+                    required:
+                      - symbol
+                      - fundamental_score
+                      - fundamental_tags
+                      - latest_financials
+                      - outlook
+                      - catalyst
+                      - risks
+                      - confidence
+                      - sources
+              required: [market_summary, candidates]

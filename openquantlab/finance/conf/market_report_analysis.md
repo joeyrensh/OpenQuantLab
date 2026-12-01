@@ -40,19 +40,14 @@ Keep the content concise for a batch of up to 20 companies:
 
 ## Required output
 
-Return only the JSON object required by the API schema. Do not add Markdown fences, comments, or text before or after it. Return all required fields for every supplied symbol:
+Return exactly one JSON object with these exact top-level keys: `market_summary` and `candidates`. The value of `candidates` must be an array containing exactly one object for every supplied symbol, with no omissions or duplicates. Preserve the input symbol spelling and order.
 
-- `symbol`
-- `fundamental_score`
-- `fundamental_tags`
-- `latest_financials`
-- `outlook`
-- `catalyst`
-- `risks`
-- `confidence`
-- `sources`
+Each candidate object must contain exactly these fields:
+`symbol`, `fundamental_score`, `fundamental_tags`, `latest_financials`, `outlook`, `catalyst`, `risks`, `confidence`, and `sources`.
 
-Set `confidence` to exactly `high`, `medium`, or `low`. Each source must contain `title`, `url`, and `date`.
+Use a numeric value for `fundamental_score`; do not quote it as a string. Use arrays for `fundamental_tags`, `risks`, and `sources`, including when an array is empty. Set `confidence` to exactly `high`, `medium`, or `low`. Each source object must contain string fields `title`, `url`, and `date`; use an empty string for `date` if it cannot be verified.
+
+Do not rename `candidates` to `stocks`, `results`, `research`, or another key. Do not wrap the object in another object. Do not add Markdown fences, comments, or text before or after the JSON object. The response format is enforced by the API schema, but these key names and types must still be followed exactly.
 
 ## Request context
 
