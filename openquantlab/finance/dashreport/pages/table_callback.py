@@ -457,7 +457,7 @@ class TableCallback:
                 progress_messages = []
                 answer_started = False
                 stock_header = (
-                    f"Symbol: {sym} Name: {nm.strip('88+')} : "
+                    f"Symbol: {sym} Name: {nm.strip('88+')}"
                     if include_stock_header
                     else ""
                 )
@@ -467,7 +467,8 @@ class TableCallback:
                         return
                     if not progress_messages or progress_messages[-1] != message:
                         progress_messages.append(message)
-                    partial_result = stock_header + "\n".join(progress_messages[-5:])
+                    progress_header = f"{stock_header}\n" if stock_header else ""
+                    partial_result = progress_header + "\n".join(progress_messages[-5:])
                     with cache_lock:
                         task = AI_TASK_CACHE.get(key)
                         if task and task.get("status") == "loading":
@@ -477,7 +478,8 @@ class TableCallback:
                     nonlocal answer_started
                     answer_started = True
                     streamed_parts.append(delta)
-                    partial_result = stock_header + "".join(streamed_parts)
+                    answer_header = f"{stock_header}\n" if stock_header else ""
+                    partial_result = answer_header + "".join(streamed_parts)
                     with cache_lock:
                         task = AI_TASK_CACHE.get(key)
                         if task and task.get("status") == "loading":
@@ -501,7 +503,7 @@ class TableCallback:
 
                 # 计算完毕，使用线程锁安全地更新结果
                 response_text = (
-                    f"{stock_header}{ai_result}"
+                    f"{stock_header}\n{ai_result}"
                     if include_stock_header
                     else ai_result
                 )

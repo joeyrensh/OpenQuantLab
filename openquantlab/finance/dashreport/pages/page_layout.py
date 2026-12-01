@@ -463,6 +463,11 @@ class PageLayout:
   body > div div, body > div b, body > div strong, body > div span {
     color: #d1d5db !important;
   }
+  body > div div[style*="border:1px solid #d9822b"] {
+    background: #332818 !important;
+    border-color: #c58b3b !important;
+    color: #ffe1a6 !important;
+  }
   body > div > div:first-child,
   body > div > table[role="presentation"] > tbody > tr:first-child > td {
     background-color: #20375d !important;
