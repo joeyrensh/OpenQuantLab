@@ -1343,7 +1343,7 @@ a:active { color: var(--text-color); text-decoration: underline; }
 .l1_label { font-weight: 600; }
 .l2_label { margin-bottom: 2px; font-weight: 300; font-size: 1.2rem;}
 .row:has(.l2_label):first-of-type { 
-  margin-top: 10px; 
+  margin-top: 5px; 
 }
 
 /* --- radio相关设置 */

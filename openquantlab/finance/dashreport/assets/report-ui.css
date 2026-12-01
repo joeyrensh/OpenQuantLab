@@ -616,7 +616,7 @@
   margin-bottom: 8px;
 }
 
-@media (min-width: 767px) {
+@media (min-width: 550px) {
   #page-content .settings-page .weight-config-card .grp-flex-row {
     display: grid !important;
     grid-template-columns: minmax(210px, 230px) minmax(0, 1fr);
@@ -639,11 +639,11 @@
 }
 
 #page-content .settings-page .weight-config-card .card-header {
-  padding: 9px 16px;
+  padding: 9px 8px;
 }
 
 #page-content .settings-page .weight-config-card .card-body {
-  padding: 8px 16px 8px !important;
+  padding: 4px 8px 2px !important;
   overflow: visible;
 }
 
@@ -693,11 +693,11 @@
   font-family: var(--font-family-number);
 }
 
-@media (max-width: 767px) {
+@media (max-width: 550px) {
   #page-content .settings-page .weight-config-card .card-body > .row:has(.weight-slider-primary) {
     column-gap: 2px;
     row-gap: 0;
-    margin-bottom: 2px !important;
+    /* margin-bottom: 2px !important; */
   }
 
   #page-content .settings-page .weight-config-card .card-body > .row:has(.weight-slider-primary) > .l2_label {
@@ -705,7 +705,7 @@
   }
 }
 
-@media (min-width: 767px) {
+@media (min-width: 550px) {
   #page-content .settings-page .sub_page > div > .row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     column-gap: 16px;
@@ -783,11 +783,11 @@
   }
 
   #page-content .settings-page .weight-config-card .card-header {
-    padding: 8px 10px;
+    padding: 8px 5px;
   }
 
   #page-content .settings-page .weight-config-card .card-body {
-    padding: 2px 10px !important;
+    padding: 2px 5px !important;
   }
 
   /* #page-content .default-table .dash-spreadsheet-inner th,
