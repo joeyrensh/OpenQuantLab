@@ -36,6 +36,7 @@ check_logs.sh*
 !utility/proxy.txt
 !screenshots/dashboard-light.png
 !screenshots/dashboard-dark.png
+!screenshots/dashboard-dark-screenshot.png
 !screenshots/backtest-light.png
 !screenshots/backtest-dark.png
 !screenshots/summary-light.png
