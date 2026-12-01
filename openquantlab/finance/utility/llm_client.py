@@ -299,8 +299,14 @@ def _empty_response_diagnostics(response, settings, api_type, request):
     return "; ".join(details)
 
 
-def request_llm(settings, prompt):
-    """Call the configured OpenAI-compatible Responses or Chat Completions API."""
+def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
+    """Call the configured API; optionally emit visible answer text as it streams."""
+    streaming = on_text_delta is not None
+
+    def emit_progress(message):
+        if on_progress and message:
+            on_progress(message)
+
     timeout = float(settings.get("timeout_seconds", 120))
     client_kwargs = {
         "api_key": settings["api_key"],
@@ -327,8 +333,71 @@ def request_llm(settings, prompt):
             if settings.get("extra_body"):
                 request["extra_body"] = settings["extra_body"]
             request.update(request_params)
-            response = client.responses.create(**request)
-            text = getattr(response, "output_text", None)
+            if streaming:
+                request["stream"] = True
+                response = None
+                text_parts = []
+                search_count = 0
+                extractor_count = 0
+                reasoning_status_sent = False
+                for event in client.responses.create(**request):
+                    event_type = _field(event, "type")
+                    item = _field(event, "item")
+                    item_type = _field(item, "type")
+                    if event_type == "response.output_item.added":
+                        if item_type == "web_search_call":
+                            search_count += 1
+                            emit_progress(f"Searching the web ({search_count})…")
+                        elif item_type == "web_extractor_call":
+                            extractor_count += 1
+                            emit_progress(f"Reading source pages ({extractor_count})…")
+                        elif item_type == "reasoning" and not reasoning_status_sent:
+                            reasoning_status_sent = True
+                            emit_progress("Reviewing retrieved information…")
+                    elif event_type == "response.output_item.done":
+                        if item_type == "web_search_call":
+                            action = _field(item, "action", {}) or {}
+                            sources = _field(action, "sources", []) or []
+                            query = " ".join(
+                                str(_field(action, "query", "") or "").split()
+                            )[:120]
+                            detail = (
+                                f"Search complete: {query} "
+                                if query
+                                else "Search complete "
+                            )
+                            emit_progress(f"{detail}({len(sources)} sources).")
+                        elif item_type == "web_extractor_call":
+                            urls = _field(item, "urls", []) or []
+                            emit_progress(
+                                f"Source review complete ({len(urls)} pages)."
+                            )
+                    elif event_type == "response.reasoning_text.delta":
+                        if not reasoning_status_sent:
+                            reasoning_status_sent = True
+                            emit_progress("Reviewing retrieved information…")
+
+                    if event_type == "response.output_text.delta":
+                        delta = _field(event, "delta", "") or ""
+                        if delta:
+                            text_parts.append(delta)
+                            on_text_delta(delta)
+                    elif event_type in {
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    }:
+                        response = _field(event, "response")
+                if response is None:
+                    raise LLMResponseError(
+                        "LLM stream ended without a final response "
+                        f"(provider={settings.get('provider_name', 'unknown')}; "
+                        f"model={settings.get('model', 'unknown')}; api_type={api_type})"
+                    )
+                text = "".join(text_parts) or getattr(response, "output_text", None)
+            else:
+                response = client.responses.create(**request)
+                text = getattr(response, "output_text", None)
             response_status = _field(response, "status")
             if response_status and response_status != "completed":
                 incomplete_reason = _field(
@@ -350,8 +419,41 @@ def request_llm(settings, prompt):
             if settings.get("extra_body"):
                 request["extra_body"] = settings["extra_body"]
             request.update(request_params)
-            response = client.chat.completions.create(**request)
-            text = response.choices[0].message.content
+            if streaming:
+                request["stream"] = True
+                text_parts = []
+                announced_tools = set()
+                reasoning_status_sent = False
+                for chunk in client.chat.completions.create(**request):
+                    choices = _field(chunk, "choices", []) or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    delta_content = _field(choice, "delta")
+                    reasoning = _field(delta_content, "reasoning_content")
+                    if reasoning and not reasoning_status_sent:
+                        reasoning_status_sent = True
+                        emit_progress("Reviewing retrieved information…")
+
+                    tool_calls = _field(delta_content, "tool_calls", []) or []
+                    for tool_call in tool_calls:
+                        function = _field(tool_call, "function")
+                        name = _field(function, "name")
+                        if name and name not in announced_tools:
+                            announced_tools.add(name)
+                            emit_progress(f"Using tool: {name}…")
+
+                    delta = _field(delta_content, "content") or ""
+                    if delta:
+                        text_parts.append(delta)
+                        on_text_delta(delta)
+                    if _field(choice, "finish_reason") == "tool_calls":
+                        emit_progress("Tool step complete; continuing analysis…")
+                response = None
+                text = "".join(text_parts)
+            else:
+                response = client.chat.completions.create(**request)
+                text = response.choices[0].message.content
         else:
             raise ValueError(f"Unsupported LLM api_type: {api_type!r}")
 

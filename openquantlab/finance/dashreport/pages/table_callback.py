@@ -448,22 +448,60 @@ class TableCallback:
                 AI_TASK_CACHE[task_key] = {
                     "status": "loading",
                     "result": None,
+                    "partial_result": "",
                     "prompt_summary": summarize_prompt(prompt),
                 }
 
             def async_llm_worker(sym, nm, key, request_prompt, include_stock_header):
+                streamed_parts = []
+                progress_messages = []
+                answer_started = False
+                stock_header = (
+                    f"Symbol: {sym} Name: {nm.strip('88+')} : "
+                    if include_stock_header
+                    else ""
+                )
+
+                def publish_progress(message):
+                    if answer_started or not message:
+                        return
+                    if not progress_messages or progress_messages[-1] != message:
+                        progress_messages.append(message)
+                    partial_result = stock_header + "\n".join(progress_messages[-5:])
+                    with cache_lock:
+                        task = AI_TASK_CACHE.get(key)
+                        if task and task.get("status") == "loading":
+                            task["partial_result"] = partial_result
+
+                def publish_delta(delta):
+                    nonlocal answer_started
+                    answer_started = True
+                    streamed_parts.append(delta)
+                    partial_result = stock_header + "".join(streamed_parts)
+                    with cache_lock:
+                        task = AI_TASK_CACHE.get(key)
+                        if task and task.get("status") == "loading":
+                            task["partial_result"] = partial_result
+
                 try:
                     ai_result = request_llm(
-                        get_llm_settings("stock_analysis"), request_prompt
+                        get_llm_settings("stock_analysis"),
+                        request_prompt,
+                        on_text_delta=publish_delta,
+                        on_progress=publish_progress,
                     )
                 except httpx.TimeoutException:
                     ai_result = "web search timed out; please try again later."
+                    if streamed_parts:
+                        ai_result = "".join(streamed_parts) + "\n\n" + ai_result
                 except Exception as e:
                     ai_result = f"AI analysis call exception：{str(e)}"
+                    if streamed_parts:
+                        ai_result = "".join(streamed_parts) + "\n\n" + ai_result
 
                 # 计算完毕，使用线程锁安全地更新结果
                 response_text = (
-                    f"Symbol: {sym} Name: {nm.strip('88+')} : {ai_result}"
+                    f"{stock_header}{ai_result}"
                     if include_stock_header
                     else ai_result
                 )
@@ -497,9 +535,10 @@ class TableCallback:
             Output("ai_summary_generated_value", "data", allow_duplicate=True),
             Input("ai_polling_timer", "n_intervals"),
             State("store_selected_cell_info", "data"),
+            State("ai_summary_box", "value"),
             prevent_initial_call=True,
         )
-        def poll_ai_status(n_intervals, cell_info):
+        def poll_ai_status(n_intervals, cell_info, current_text):
             if not cell_info or not ctx.triggered_id:
                 return no_update, no_update, no_update, no_update, no_update, no_update
 
@@ -522,6 +561,17 @@ class TableCallback:
                         True,
                         False,
                         timeout_text,
+                    )
+
+                partial_result = (task_data or {}).get("partial_result", "")
+                if partial_result and partial_result != (current_text or ""):
+                    return (
+                        partial_result,
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
                     )
 
                 return no_update, no_update, no_update, no_update, no_update, no_update
