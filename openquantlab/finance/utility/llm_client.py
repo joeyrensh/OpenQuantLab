@@ -13,6 +13,14 @@ from finance import FINANCE_ROOT
 LLM_CONFIG_PATH = FINANCE_ROOT / "conf" / "llm_config.yaml"
 
 
+class LLMResponseError(ValueError):
+    """An API response that cannot be used as a complete model answer."""
+
+    def __init__(self, message, retryable=True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def _load_config():
     return YAML(typ="safe").load(LLM_CONFIG_PATH.read_text(encoding="utf-8"))
 
@@ -79,6 +87,9 @@ def _empty_response_diagnostics(response, settings, api_type, request):
         f"api_type={api_type}",
         f"request_output_limit={request_limit}",
     ]
+    request_tool_limit = request.get("max_tool_calls")
+    if request_tool_limit is not None:
+        details.append(f"request_tool_limit={request_tool_limit}")
     if request_reasoning:
         details.append(f"request_reasoning_effort={request_reasoning}")
 
@@ -169,7 +180,11 @@ def _empty_response_diagnostics(response, settings, api_type, request):
 def request_llm(settings, prompt):
     """Call the configured OpenAI-compatible Responses or Chat Completions API."""
     timeout = float(settings.get("timeout_seconds", 120))
-    client_kwargs = {"api_key": settings["api_key"]}
+    client_kwargs = {
+        "api_key": settings["api_key"],
+        # Keep SDK retries explicit; feature-level retry_count owns retries.
+        "max_retries": int(settings.get("sdk_max_retries", 2)),
+    }
     if settings.get("base_url"):
         client_kwargs["base_url"] = settings["base_url"]
 
@@ -192,6 +207,16 @@ def request_llm(settings, prompt):
             request.update(request_params)
             response = client.responses.create(**request)
             text = getattr(response, "output_text", None)
+            response_status = _field(response, "status")
+            if response_status and response_status != "completed":
+                incomplete_reason = _field(
+                    _field(response, "incomplete_details"), "reason"
+                )
+                raise LLMResponseError(
+                    "LLM response was not complete ("
+                    f"{_empty_response_diagnostics(response, settings, api_type, request)})",
+                    retryable=incomplete_reason != "max_output_tokens",
+                )
         elif api_type == "chat_completions":
             request = {
                 "model": settings["model"],
@@ -209,7 +234,7 @@ def request_llm(settings, prompt):
             raise ValueError(f"Unsupported LLM api_type: {api_type!r}")
 
     if not text or not text.strip():
-        raise ValueError(
+        raise LLMResponseError(
             "LLM response did not contain text ("
             f"{_empty_response_diagnostics(response, settings, api_type, request)})"
         )

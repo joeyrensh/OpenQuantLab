@@ -12,7 +12,7 @@ Prefer dated primary sources:
 
 Distinguish the publication date from the fiscal period. For the latest financial results, include the reporting period and publication date when available, plus the most decision-relevant reported figures such as revenue, operating profit or net income, year-over-year direction, cash flow or margins, and management guidance. Do not include analyst estimates unless supported by a dated public source.
 
-Use no more than two relevant sources per company. Include only sources that support the returned facts. Do not include long quotations, search logs, or general background that does not materially affect the company analysis.
+Use no more than two relevant sources per company. Prioritize dated primary sources that support the latest financial result and the most important company-specific catalyst or risk. Do not include long quotations, search logs, or general background that does not materially affect the company analysis.
 
 If no reliable company-specific source is found, use a low `fundamental_score`, set `fundamental_tags` and `sources` to empty arrays, and explicitly state that the relevant information could not be verified. Keep required text fields non-empty without inventing facts.
 
@@ -31,9 +31,9 @@ For each company:
 - Distinguish sustained earnings growth from one-off or low-base comparisons. Use `基本面反转` only when sources document both prior weakness and a recovery. Use `估值修复` only when valuation and operating evidence are both verifiable.
 - Treat dividends and stock splits as corporate actions, not automatically as bullish catalysts.
 
-Keep the content concise for a batch of up to 20 companies:
+Keep the content concise for the supplied batch. Search efficiently: combine companies in one query where practical, avoid repeated searches for the same company, and use page extraction only when search results are insufficient for a key source. Prioritize source coverage across all supplied symbols before deepening coverage for a few names.
 - `market_summary`: one concise paragraph; at most 100 Chinese characters or 60 English words.
-- `latest_financials`: one or two concise sentences.
+- `latest_financials`: one concise sentence.
 - `outlook`, `catalyst`, and each risk: one concise sentence each.
 - `risks`: return one primary company-specific risk when verifiable; otherwise state that a reliable company-specific risk could not be verified.
 - `sources`: at most two entries per company. Use `date` in `YYYY-MM-DD` format; use an empty string if the publication date cannot be verified.
@@ -60,3 +60,4 @@ Report date: [[report_date]]
 
 Research every symbol in this list:
 [[public_symbols_json]]
+[[retry_context]]

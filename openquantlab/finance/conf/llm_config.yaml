@@ -60,18 +60,21 @@ providers:
 features:
   stock_analysis:
     prompt_file: stock_analysis_prompt.md
-    timeout_seconds: 120
-    max_output_tokens: 3000
+    timeout_seconds: 180
+    max_output_tokens: 8000
 
   market_report:
     prompt_file: market_report_analysis.md
     timeout_seconds: 180
+    sdk_max_retries: 0
     max_output_tokens: 16000
     max_candidates: 20 
+    batch_size: 5
     retry_count: 1
     request_params:
       reasoning:
         effort: low
+      max_tool_calls: 24
       text:
         format:
           type: json_schema
@@ -84,43 +87,57 @@ features:
               properties:
                 market_summary:
                   type: string
+                  minLength: 1
                 candidates:
                   type: array
+                  minItems: 1
                   items:
                     type: object
                     additionalProperties: false
                     properties:
                       symbol:
                         type: string
+                        minLength: 1
                       fundamental_score:
                         type: number
+                        minimum: 0
+                        maximum: 100
                       fundamental_tags:
                         type: array
+                        maxItems: 2
                         items:
                           type: string
                       latest_financials:
                         type: string
+                        minLength: 1
                       outlook:
                         type: string
+                        minLength: 1
                       catalyst:
                         type: string
+                        minLength: 1
                       risks:
                         type: array
+                        maxItems: 1
                         items:
                           type: string
+                          minLength: 1
                       confidence:
                         type: string
                         enum: [high, medium, low]
                       sources:
                         type: array
+                        maxItems: 2
                         items:
                           type: object
                           additionalProperties: false
                           properties:
                             title:
                               type: string
+                              minLength: 1
                             url:
                               type: string
+                              minLength: 1
                             date:
                               type: string
                           required: [title, url, date]

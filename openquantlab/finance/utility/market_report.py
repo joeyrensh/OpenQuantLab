@@ -15,6 +15,7 @@ from ruamel.yaml import YAML
 from finance import FINANCE_ROOT
 from finance.utility.email_uti import MyEmail
 from finance.utility.llm_client import (
+    LLMResponseError,
     get_llm_feature_settings,
     get_llm_settings,
     load_llm_prompt,
@@ -640,6 +641,105 @@ class DynamicMarketReport:
         )
         return candidates, industry_count, market_context
 
+    @classmethod
+    def _parse_research_response(cls, response_text, shortlist):
+        fence = chr(96) * 3
+        response_text = response_text.strip()
+        if response_text.startswith(fence):
+            response_text = response_text[len(fence):]
+            if response_text.startswith("json"):
+                response_text = response_text[4:]
+            response_text = response_text.removesuffix(fence).strip()
+        expected = {
+            item["symbol"].strip().upper(): item["symbol"] for item in shortlist
+        }
+        payload = None
+        parse_error = None
+        try:
+            payload = json.loads(response_text)
+        except json.JSONDecodeError as exc:
+            parse_error = exc
+            start, end = response_text.find("{"), response_text.rfind("}")
+            if start >= 0 and end > start:
+                try:
+                    payload = json.loads(response_text[start : end + 1])
+                except json.JSONDecodeError:
+                    pass
+
+        raw_candidates = payload.get("candidates") if isinstance(payload, dict) else None
+        salvaged_response = False
+        if not isinstance(raw_candidates, list):
+            # Recover complete candidate objects from an otherwise malformed
+            # response. A broken item or wrapper should not discard siblings.
+            decoder = json.JSONDecoder()
+            recovered = {}
+            for position, char in enumerate(response_text):
+                if char != "{":
+                    continue
+                try:
+                    item, _ = decoder.raw_decode(response_text, position)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                symbol = str(item.get("symbol", "")).strip().upper()
+                if symbol in expected:
+                    recovered[symbol] = item
+            if not recovered:
+                if parse_error:
+                    raise parse_error
+                if not isinstance(payload, dict):
+                    raise ValueError("LLM response JSON 顶层必须是对象")
+                raise ValueError("LLM response 缺少 candidates 列表")
+            raw_candidates = list(recovered.values())
+            salvaged_response = True
+
+        returned = {
+            str(item.get("symbol", "")).strip().upper(): item
+            for item in raw_candidates
+            if isinstance(item, dict) and str(item.get("symbol", "")).strip()
+        }
+        researched, incomplete = {}, {}
+        for symbol, original_symbol in expected.items():
+            item = returned.get(symbol)
+            if item is None:
+                incomplete[original_symbol] = "missing_result"
+                continue
+            missing_fields = []
+            if cls._number(item.get("fundamental_score")) is None:
+                missing_fields.append("fundamental_score")
+            missing_fields.extend(
+                field
+                for field in ("latest_financials", "outlook", "catalyst")
+                if not isinstance(item.get(field), str) or not item[field].strip()
+            )
+            if not isinstance(item.get("risks"), list):
+                missing_fields.append("risks")
+            elif any(not isinstance(risk, str) or not risk.strip() for risk in item["risks"]):
+                missing_fields.append("risks[]")
+            if not isinstance(item.get("sources"), list):
+                missing_fields.append("sources")
+            elif any(
+                not isinstance(source, dict)
+                or not isinstance(source.get("title"), str)
+                or not source["title"].strip()
+                or not isinstance(source.get("url"), str)
+                or not source["url"].strip()
+                or not isinstance(source.get("date"), str)
+                for source in item["sources"]
+            ):
+                missing_fields.append("sources[]")
+            if not isinstance(item.get("fundamental_tags"), list):
+                missing_fields.append("fundamental_tags")
+            if item.get("confidence") not in ("high", "medium", "low"):
+                missing_fields.append("confidence")
+            if missing_fields:
+                incomplete[original_symbol] = ",".join(missing_fields)
+            else:
+                researched[original_symbol] = item
+        summary = payload.get("market_summary", "") if isinstance(payload, dict) else ""
+        return researched, incomplete, str(summary).strip(), salvaged_response
+
     def _research_candidates(self, candidates):
         try:
             feature_settings = get_llm_feature_settings("market_report")
@@ -661,8 +761,50 @@ class DynamicMarketReport:
             self._progress("没有候选标的，跳过 LLM 财报/新闻研判。")
             return {}
 
+        batch_size = max(1, int(feature_settings.get("batch_size", 5)))
+        if len(shortlist) > batch_size:
+            batches = [
+                shortlist[index : index + batch_size]
+                for index in range(0, len(shortlist), batch_size)
+            ]
+            self._progress(
+                f"按本地量化评分选取前 {len(shortlist)} 只标的，分为 {len(batches)} 批联网研判，"
+                f"每批最多 {batch_size} 只；模型 {feature_settings.get('model')}。"
+            )
+            researched, summaries, issues = {}, [], []
+            retries_used = 0
+            for batch_index, batch in enumerate(batches, start=1):
+                self._progress(
+                    f"开始第 {batch_index}/{len(batches)} 批研判，共 {len(batch)} 只。"
+                )
+                result = self._research_candidates(batch)
+                researched.update(result.get("candidates", {}))
+                if result.get("market_summary"):
+                    summaries.append(result["market_summary"])
+                if result.get("error"):
+                    issues.append(f"Batch {batch_index}: {result['error']}")
+                retries_used += int(result.get("retries", 0))
+                self._progress(
+                    f"第 {batch_index}/{len(batches)} 批结束；"
+                    f"累计取得 {len(researched)}/{len(shortlist)} 只有效研判。"
+                )
+
+            summary = " ".join(dict.fromkeys(summaries))
+            issue = "; ".join(issues) or None
+            if researched:
+                return {
+                    "market_summary": summary,
+                    "candidates": researched,
+                    "error": issue or (None if summary else "market_summary(missing)"),
+                    "retries": retries_used,
+                }
+            return self._research_failure(
+                ValueError(issue or "所有联网研判分批均失败"),
+                retries=retries_used,
+            )
+
         self._progress(
-            f"按本地量化评分选取前 {len(shortlist)} 只标的，准备一次性联网研判；"
+            f"准备单批联网研判 {len(shortlist)} 只标的；"
             f"服务商 {feature_settings.get('provider_name')}，模型 {feature_settings.get('model')}。"
         )
 
@@ -673,10 +815,6 @@ class DynamicMarketReport:
             return self._research_failure(exc, retries=0)
 
         try:
-            public_symbols = [
-                {"symbol": item["symbol"], "name": item["name"]}
-                for item in shortlist
-            ]
             allowed_tags = self.analysis.get("categories", {}).get("fundamental_tags", [])
             report_language = "简体中文" if self.base_market == "cn" else "English"
             prompt = load_llm_prompt(
@@ -685,100 +823,130 @@ class DynamicMarketReport:
                 market="A-share" if self.base_market == "cn" else "US stocks",
                 report_language=report_language,
                 report_date=self.trade_date,
-                public_symbols_json=json.dumps(public_symbols, ensure_ascii=False),
+                public_symbols_json="[[public_symbols_json]]",
+                retry_context="[[retry_context]]",
             )
         except Exception as exc:
             self._progress(f"LLM 提示词准备失败：{exc}")
             return self._research_failure(exc, retries=0)
 
-        # This API request performs both public news research and JSON summary
-        # generation, so a malformed response or request failure retries both.
-        retry_count = min(1, max(0, int(settings.get("retry_count", 1))))
+        # Keep valid symbol results and retry only the unresolved subset.
+        retry_count = max(0, int(settings.get("retry_count", 1)))
+        pending_shortlist = shortlist
+        researched = {}
+        incomplete = {}
+        market_summary = ""
         last_error = None
         for attempt in range(retry_count + 1):
+            public_symbols = [
+                {"symbol": item["symbol"], "name": item["name"]}
+                for item in pending_shortlist
+            ]
+            request_prompt = prompt.replace(
+                "[[public_symbols_json]]",
+                json.dumps(public_symbols, ensure_ascii=False),
+            ).replace(
+                "[[retry_context]]",
+                (
+                    "Retry only the symbols listed above; results for other symbols "
+                    "have already been accepted. Return only these retry symbols."
+                    if attempt
+                    else ""
+                ),
+            )
+            request_settings = dict(settings)
+            request_params = dict(settings.get("request_params", {}))
+            if request_params.get("max_tool_calls") is not None:
+                request_params["max_tool_calls"] = min(
+                    int(request_params["max_tool_calls"]),
+                    max(2, 2 * len(pending_shortlist)),
+                )
+                request_settings["request_params"] = request_params
             request_started = time.perf_counter()
             self._progress(
                 f"LLM 请求中（第 {attempt + 1}/{retry_count + 1} 次，"
-                f"最长等待 {settings.get('timeout_seconds', 180)} 秒）。"
+                f"本次 {len(pending_shortlist)} 只标的，"
+                f"HTTP 空闲超时 {settings.get('timeout_seconds', 180)} 秒，"
+                f"SDK 自动重试 {settings.get('sdk_max_retries', 2)} 次；联网工具调用可能使总耗时更长）。"
             )
             try:
-                response_text = request_llm(settings, prompt)
+                response_text = request_llm(request_settings, request_prompt)
                 self._progress(
                     f"LLM 已返回内容：{len(response_text)} 个字符，耗时 {time.perf_counter() - request_started:.1f}s；正在校验结果。"
                 )
                 response_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", response_text)
-                try:
-                    payload = json.loads(response_text)
-                except json.JSONDecodeError:
-                    start, end = response_text.find("{"), response_text.rfind("}")
-                    if start < 0 or end <= start:
-                        raise
-                    payload = json.loads(response_text[start : end + 1])
-                if not isinstance(payload, dict):
-                    raise ValueError("LLM response JSON 顶层必须是对象")
-                raw_candidates = payload.get("candidates")
-                if not isinstance(raw_candidates, list):
-                    raise ValueError("LLM response 缺少 candidates 列表")
-                returned = {
-                    str(item.get("symbol", "")).strip().upper(): item
-                    for item in raw_candidates
-                    if isinstance(item, dict) and str(item.get("symbol", "")).strip()
-                }
-                expected = {
-                    item["symbol"].strip().upper(): item["symbol"]
-                    for item in shortlist
-                }
-                missing = [symbol for symbol in expected if symbol not in returned]
-                if missing:
-                    preview = ", ".join(missing[:10])
-                    more = "…" if len(missing) > 10 else ""
-                    raise ValueError(
-                        f"LLM response 缺少 {len(missing)} 个标的结果：{preview}{more}"
-                    )
-                researched = {
-                    expected[symbol]: returned[symbol] for symbol in expected
-                }
-                invalid = [
-                    symbol
-                    for symbol, item in researched.items()
-                    if self._number(item.get("fundamental_score")) is None
-                    or not all(
-                        isinstance(item.get(field), str) and item[field].strip()
-                        for field in ("latest_financials", "outlook", "catalyst")
-                    )
-                    or not isinstance(item.get("risks"), list)
-                    or not isinstance(item.get("sources"), list)
-                ]
-                if invalid:
-                    preview = ", ".join(invalid[:10])
-                    more = "…" if len(invalid) > 10 else ""
-                    raise ValueError(
-                        f"LLM response 中 {len(invalid)} 个标的缺少必需研判字段：{preview}{more}"
-                    )
-                if not researched:
-                    raise ValueError("LLM response 未包含有效个股研判结果")
-                market_summary = str(payload.get("market_summary", "")).strip()
-                if not market_summary:
-                    raise ValueError("LLM response 缺少 market_summary")
-                self._progress(
-                    f"LLM 研判完成并通过校验：{len(researched)} 只标的，重试 {attempt} 次。"
+                found, unresolved, summary, salvaged_response = self._parse_research_response(
+                    response_text, pending_shortlist
                 )
-                return {
-                    "market_summary": market_summary,
-                    "candidates": researched,
-                    "error": None,
-                    "retries": attempt,
-                }
+                if salvaged_response:
+                    self._progress(
+                        f"响应 JSON 结构不完整，已提取 {len(found)} 个完整候选对象；"
+                        "缺失或字段不全的标的将单独重试。"
+                    )
+                researched.update(found)
+                for item in pending_shortlist:
+                    if item["symbol"] in found:
+                        incomplete.pop(item["symbol"], None)
+                incomplete.update(unresolved)
+                market_summary = summary or market_summary
+                if incomplete and attempt < retry_count:
+                    pending_symbols = set(incomplete)
+                    pending_shortlist = [
+                        item for item in pending_shortlist
+                        if item["symbol"] in pending_symbols
+                    ]
+                    self._progress(
+                        f"{len(pending_shortlist)} 只标的缺少结果或字段；保留已有有效结果，"
+                        f"仅重试：{', '.join(item['symbol'] for item in pending_shortlist)}。"
+                    )
+                    continue
+                break
             except Exception as exc:
                 last_error = exc
                 self._progress(
                     f"LLM 第 {attempt + 1}/{retry_count + 1} 次请求失败，耗时 {time.perf_counter() - request_started:.1f}s：{exc}"
                 )
+                if isinstance(exc, LLMResponseError) and not exc.retryable:
+                    self._progress("响应因输出 token 上限而未完成；相同请求重试不会增加可用输出，停止重试并使用量化回退。")
+                    for item in pending_shortlist:
+                        incomplete.setdefault(item["symbol"], "response_incomplete")
+                    break
                 if attempt < retry_count:
-                    self._progress("即将自动重试一次。")
+                    self._progress(
+                        f"即将重试当前 {len(pending_shortlist)} 只标的；"
+                        f"已保留 {len(researched)} 只通过校验的结果。"
+                    )
+                    for item in pending_shortlist:
+                        incomplete.setdefault(item["symbol"], "retry_request_failed")
+                    continue
+                for item in pending_shortlist:
+                    incomplete.setdefault(item["symbol"], "retry_request_failed")
 
+        partial_items = [
+            f"{symbol}({fields})" for symbol, fields in incomplete.items()
+        ]
+        if not market_summary:
+            partial_items.append("market_summary(missing)")
+        partial_error = "; ".join(partial_items[:10]) or None
+        if len(partial_items) > 10:
+            partial_error += "…"
+        if researched:
+            self._progress(
+                f"LLM 研判结束：{len(researched)}/{len(shortlist)} 只有效结果；"
+                f"已使用重试 {attempt} 次。"
+            )
+            return {
+                "market_summary": market_summary,
+                "candidates": researched,
+                "error": partial_error,
+                "retries": attempt,
+            }
+
+        details = "; ".join(partial_items[:10])
+        if details:
+            last_error = f"{last_error or 'LLM response 未包含有效个股研判结果'}；{details}"
         return self._research_failure(
-            last_error, retries=retry_count, api_key=settings.get("api_key")
+            last_error, retries=attempt, api_key=settings.get("api_key")
         )
 
     @staticmethod
@@ -1123,8 +1291,12 @@ class DynamicMarketReport:
         )
         failure_notice = ""
         if research_error:
+            message_key = "llm_partial" if research_count else "llm_failure"
             failure_message = text.get(
-                "llm_failure", "LLM研判失败，报告中未包含可靠的基本面摘要。"
+                message_key,
+                "部分标的联网研判不完整，已仅对通过校验的结果计入基本面评分。"
+                if research_count
+                else "LLM研判失败，报告中未包含可靠的基本面摘要。",
             ).format(retries=research_retries, error=research_error)
             failure_notice = (
                 '<div style="margin:12px 0;padding:10px 12px;border:1px solid #d9822b;'
