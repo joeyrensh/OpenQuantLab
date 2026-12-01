@@ -31,7 +31,7 @@ The dashboard supports both light and dark themes. Each page below is shown in b
 ### Dashboard
 
 <details>
-<summary>More views: dashboard/Backtest/Settings</summary>
+<summary>More views: dashboard/Backtest/AI Summary/Settings</summary>
 <p align="center">
   <img src="openquantlab/finance/screenshots/dashboard-light.png" alt="OpenQuantLab dashboard in light theme" width="49%">
   <img src="openquantlab/finance/screenshots/dashboard-dark.png" alt="OpenQuantLab dashboard in dark theme" width="49%">
@@ -41,6 +41,12 @@ The dashboard supports both light and dark themes. Each page below is shown in b
 <p align="center">
   <img src="openquantlab/finance/screenshots/backtest-light.png" alt="Backtest analysis in light theme" width="49%">
   <img src="openquantlab/finance/screenshots/backtest-dark.png" alt="Backtest analysis in dark theme" width="49%">
+</p>
+
+### AI summary report and analysis
+<p align="center">
+  <img src="openquantlab/finance/screenshots/summary-light.png" alt="AI summary report in light theme" width="49%">
+  <img src="openquantlab/finance/screenshots/summary-dark.png" alt="AI summary report in dark theme" width="49%">
 </p>
 
 ### Settings page with configurable scoring weights
@@ -134,7 +140,7 @@ OpenQuantLab 将行情数据处理、Backtrader 策略回测与 Dash 交互式�
 ![OpenQuantLab 仪表盘：市场指标、年度收益和交互图表](openquantlab/finance/screenshots/dashboard-dark.png)
 
 <details>
-<summary>更多界面：仪表板/回测页面/设置页面</summary>
+<summary>更多界面：仪表板/回测页面/AI分析/设置页面</summary>
 <p align="center">
   <img src="openquantlab/finance/screenshots/dashboard-light.png" alt="OpenQuantLab dashboard in light theme" width="49%">
   <img src="openquantlab/finance/screenshots/dashboard-dark.png" alt="OpenQuantLab dashboard in dark theme" width="49%">
@@ -144,6 +150,12 @@ OpenQuantLab 将行情数据处理、Backtrader 策略回测与 Dash 交互式�
 <p align="center">
   <img src="openquantlab/finance/screenshots/backtest-light.png" alt="OpenQuantLab backtest in light theme" width="49%">
   <img src="openquantlab/finance/screenshots/backtest-dark.png" alt="OpenQuantLab backtest in dark theme" width="49%">
+</p>
+
+### AI投研摘要分析
+<p align="center">
+  <img src="openquantlab/finance/screenshots/summary-light.png" alt="AI summary report in light theme" width="49%">
+  <img src="openquantlab/finance/screenshots/summary-dark.png" alt="AI summary report in dark theme" width="49%">
 </p>
 
 #### 设置页面：可配置评分权重
