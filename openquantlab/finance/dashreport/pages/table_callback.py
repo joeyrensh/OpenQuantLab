@@ -47,6 +47,88 @@ def summarize_prompt(prompt, max_length=180):
     return prompt
 
 
+_AI_NUMBER_RE = re.compile(
+    r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日"
+    r"|\d{4}[./-]\d{1,2}[./-]\d{1,2}"
+    r"|(?:[+-]\s*)?(?:[$¥￥€£]\s*)?\d[\d,]*(?:\.\d+)?(?:%|‰)?"
+)
+_AI_STOCK_CODE_RE = re.compile(r"[A-Z]{1,5}\d{4,8}")
+
+
+def _bold_numeric_tokens(text):
+    """Build safe Dash children, emphasizing dates and numeric values."""
+    text = str(text or "")
+    children = []
+    cursor = 0
+
+    for match in _AI_NUMBER_RE.finditer(text):
+        start, end = match.span()
+        token = match.group()
+
+        # Keep exchange-prefixed numeric stock codes such as SH603338 as identifiers.
+        word_start = start
+        while (
+            word_start > 0
+            and text[word_start - 1].isascii()
+            and text[word_start - 1].isalnum()
+        ):
+            word_start -= 1
+        word_end = end
+        while (
+            word_end < len(text)
+            and text[word_end].isascii()
+            and text[word_end].isalnum()
+        ):
+            word_end += 1
+        if _AI_STOCK_CODE_RE.fullmatch(text[word_start:word_end]):
+            continue
+
+        if start > cursor:
+            children.append(text[cursor:start])
+        children.append(html.Strong(token))
+        cursor = end
+
+    if cursor < len(text):
+        children.append(text[cursor:])
+    return children or text
+
+
+def _render_ai_summary(summary):
+    """Render summary text as safe components, bolding only the analysis body."""
+    if not isinstance(summary, dict):
+        return html.Div(str(summary or ""), className="ai-summary-response")
+
+    children = []
+    header = summary.get("header")
+    body = summary.get("body")
+    prompt = summary.get("prompt")
+
+    if header:
+        children.append(html.Div(header, className="ai-summary-stock-header"))
+    if body:
+        children.append(
+            html.Div(_bold_numeric_tokens(body), className="ai-summary-response")
+        )
+    if prompt:
+        children.append(
+            html.Div(
+                [
+                    html.Div(
+                        "Submitted Prompt (summary):",
+                        className="ai-summary-prompt-label",
+                    ),
+                    html.Div(
+                        prompt,
+                        className="ai-summary-prompt-text",
+                        style={"paddingLeft": "1em"},
+                    ),
+                ],
+                className="ai-summary-prompt",
+            )
+        )
+    return children
+
+
 class TableCallback:
     """
     通用 Table 回调管理器
@@ -377,14 +459,13 @@ class TableCallback:
         @callback(
             Output("global_btn_ai_summary", "style", allow_duplicate=True),
             Input("ai_summary_box", "value"),
-            Input("ai_summary_generated_value", "data"),
             Input("ai_summary_done", "data"),
             Input("ai_is_loading", "data"),
             State("store_selected_cell_info", "data"),
             prevent_initial_call=True,
         )
         def show_ai_button_for_edited_prompt(
-            current_text, generated_text, ai_summary_done, is_loading, cell_info
+            current_text, ai_summary_done, is_loading, cell_info
         ):
             hide_btn = {"display": "none"}
             show_btn = {"display": "inline-block", "cursor": "pointer"}
@@ -392,47 +473,40 @@ class TableCallback:
             if session.get("role") != "admin" or not cell_info or is_loading:
                 return hide_btn
 
-            # The stored value is the last server-written text, so the AI response itself
-            # does not count as a user edit.
-            has_edited_content = (current_text or "").strip() != (
-                generated_text or ""
-            ).strip()
-            if ai_summary_done and has_edited_content:
-                return show_btn
-            if ai_summary_done:
-                return hide_btn
-
-            return no_update
+            # The textarea now holds only a user-entered prompt, never the AI response.
+            return (
+                show_btn
+                if not ai_summary_done or (current_text or "").strip()
+                else hide_btn
+            )
 
         @callback(
+            Output("ai_summary_display", "children", allow_duplicate=True),
             Output("ai_summary_box", "value", allow_duplicate=True),
             Output("ai_summary_loading_trigger", "children", allow_duplicate=True),
             Output("ai_is_loading", "data", allow_duplicate=True),
             Output("ai_polling_timer", "n_intervals"),
             Output("ai_polling_timer", "disabled", allow_duplicate=True),
-            Output("ai_summary_generated_value", "data", allow_duplicate=True),
             Input("global_btn_ai_summary", "n_clicks"),
             State("store_selected_cell_info", "data"),
             State("ai_summary_box", "value"),
-            State("ai_summary_generated_value", "data"),
             State("ai_is_loading", "data"),
             prevent_initial_call=True,
         )
-        def start_ai(auto_clicks, cell_info, current_text, generated_text, is_loading):
+        def start_ai(auto_clicks, cell_info, current_text, is_loading):
             triggered_id = ctx.triggered_id
 
             if is_loading:
-                return no_update, no_update, no_update, no_update, no_update, no_update
+                return (no_update,) * 6
             if not cell_info:
                 message = "No valid cell selected"
-                return message, None, False, 0, True, message
+                return html.Div(message), "", None, False, 0, True
 
             if triggered_id != "global_btn_ai_summary" or not auto_clicks:
-                return no_update, no_update, no_update, no_update, no_update, no_update
+                return (no_update,) * 6
 
             edited_text = (current_text or "").strip()
-            last_generated_text = (generated_text or "").strip()
-            is_manual_request = bool(edited_text and edited_text != last_generated_text)
+            is_manual_request = bool(edited_text)
 
             symbol = cell_info.get("symbol", "")
             name = cell_info.get("name", "")
@@ -448,7 +522,7 @@ class TableCallback:
                 AI_TASK_CACHE[task_key] = {
                     "status": "loading",
                     "result": None,
-                    "partial_result": "",
+                    "partial_result": None,
                     "prompt_summary": summarize_prompt(prompt),
                 }
 
@@ -467,23 +541,25 @@ class TableCallback:
                         return
                     if not progress_messages or progress_messages[-1] != message:
                         progress_messages.append(message)
-                    progress_header = f"{stock_header}\n" if stock_header else ""
-                    partial_result = progress_header + "\n".join(progress_messages[-5:])
                     with cache_lock:
                         task = AI_TASK_CACHE.get(key)
                         if task and task.get("status") == "loading":
-                            task["partial_result"] = partial_result
+                            task["partial_result"] = {
+                                "header": stock_header,
+                                "body": "\n".join(progress_messages[-5:]),
+                            }
 
                 def publish_delta(delta):
                     nonlocal answer_started
                     answer_started = True
                     streamed_parts.append(delta)
-                    answer_header = f"{stock_header}\n" if stock_header else ""
-                    partial_result = answer_header + "".join(streamed_parts)
                     with cache_lock:
                         task = AI_TASK_CACHE.get(key)
                         if task and task.get("status") == "loading":
-                            task["partial_result"] = partial_result
+                            task["partial_result"] = {
+                                "header": stock_header,
+                                "body": "".join(streamed_parts),
+                            }
 
                 try:
                     ai_result = request_llm(
@@ -501,19 +577,15 @@ class TableCallback:
                     if streamed_parts:
                         ai_result = "".join(streamed_parts) + "\n\n" + ai_result
 
-                # 计算完毕，使用线程锁安全地更新结果
-                response_text = (
-                    f"{stock_header}\n{ai_result}"
-                    if include_stock_header
-                    else ai_result
-                )
+                # Keep header, analysis and submitted prompt separate for rich rendering.
                 with cache_lock:
                     AI_TASK_CACHE[key] = {
                         "status": "success",
-                        "result": (
-                            f"{response_text}\n\n"
-                            f"Submitted Prompt (summary):\n {summarize_prompt(request_prompt)}"
-                        ),
+                        "result": {
+                            "header": stock_header,
+                            "body": ai_result,
+                            "prompt": summarize_prompt(request_prompt),
+                        },
                         "prompt_summary": summarize_prompt(request_prompt),
                     }
 
@@ -526,23 +598,21 @@ class TableCallback:
             thread.start()
 
             message = "Performing analysis, please wait..."
-            return message, None, True, 0, False, message
+            return html.Div(message), "", None, True, 0, False
 
         @callback(
-            Output("ai_summary_box", "value", allow_duplicate=True),
+            Output("ai_summary_display", "children", allow_duplicate=True),
             Output("ai_summary_loading_trigger", "children", allow_duplicate=True),
             Output("ai_is_loading", "data", allow_duplicate=True),
             Output("ai_polling_timer", "disabled", allow_duplicate=True),
             Output("ai_summary_done", "data", allow_duplicate=True),
-            Output("ai_summary_generated_value", "data", allow_duplicate=True),
             Input("ai_polling_timer", "n_intervals"),
             State("store_selected_cell_info", "data"),
-            State("ai_summary_box", "value"),
             prevent_initial_call=True,
         )
-        def poll_ai_status(n_intervals, cell_info, current_text):
+        def poll_ai_status(n_intervals, cell_info):
             if not cell_info or not ctx.triggered_id:
-                return no_update, no_update, no_update, no_update, no_update, no_update
+                return (no_update,) * 5
 
             task_key = f"{cell_info.get('symbol', '')}"
 
@@ -557,36 +627,36 @@ class TableCallback:
                         f"　{(task_data or {}).get('prompt_summary', '')}"
                     )
                     return (
-                        timeout_text,
+                        _render_ai_summary({"body": timeout_text}),
                         None,
                         False,
                         True,
                         False,
-                        timeout_text,
                     )
 
                 partial_result = (task_data or {}).get("partial_result", "")
-                if partial_result and partial_result != (current_text or ""):
+                if partial_result:
                     return (
-                        partial_result,
-                        no_update,
+                        _render_ai_summary(partial_result),
                         no_update,
                         no_update,
                         no_update,
                         no_update,
                     )
 
-                return no_update, no_update, no_update, no_update, no_update, no_update
+                return (no_update,) * 5
 
             if task_data.get("status") == "success":
-                final_text = task_data.get("result", "No valid content obtained")
+                final_summary = task_data.get("result") or {
+                    "body": "No valid content obtained"
+                }
 
                 with cache_lock:
                     AI_TASK_CACHE.pop(task_key, None)
 
-                return final_text, None, False, True, True, final_text
+                return _render_ai_summary(final_summary), None, False, True, True
 
-            return no_update, no_update, no_update, no_update, no_update, no_update
+            return (no_update,) * 5
 
         @callback(
             Output({"type": "auto-table-count", "page": ALL, "table": ALL}, "children"),

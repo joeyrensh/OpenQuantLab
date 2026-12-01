@@ -1531,14 +1531,13 @@ class BacktestPage:
                 dcc.Store(id="store_selected_cell_info", data=None),
                 dcc.Store(id="ai_is_loading", data=False),
                 dcc.Store(id="ai_summary_done", data=False),
-                dcc.Store(id="ai_summary_generated_value", data=""),
                 dcc.Interval(
                     id="ai_polling_timer",
                     interval=2000,
                     n_intervals=0,
                     disabled=True,  # 默认静默
                 ),
-                # ─── 3. 纯净文本框外层：普通文档流，天然向上对齐 ───
+                # ─── 3. 富文本回复与独立的自定义 prompt 输入 ───
                 html.Div(
                     id="ai_summary_container",
                     className="ai-analysis-panel",
@@ -1549,12 +1548,23 @@ class BacktestPage:
                         "lineHeight": "1.6",
                     },
                     children=[
-                        dcc.Textarea(
-                            id="ai_summary_box",
-                            value="",
-                            placeholder="Select a stock name to view its AI summary. Type a custom prompt to override it.",
-                            rows=2,
-                            className="ai-summary-editor",
+                        html.Div(
+                            "Select a stock name to view its AI summary.",
+                            id="ai_summary_display",
+                            className="ai-summary-display ai-summary-placeholder",
+                        ),
+                        html.Details(
+                            [
+                                html.Summary("Custom prompt (optional)"),
+                                dcc.Textarea(
+                                    id="ai_summary_box",
+                                    value="",
+                                    placeholder="Type a custom prompt to override the default analysis.",
+                                    rows=2,
+                                    className="ai-summary-editor",
+                                ),
+                            ],
+                            className="ai-summary-prompt-editor",
                         ),
                     ],
                 ),

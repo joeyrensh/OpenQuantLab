@@ -1431,6 +1431,37 @@ input[type="radio"]:checked::before {
     outline: none;
 }
 
+#page-content .ai-summary-display {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 0 5px;
+    color: var(--text-color);
+    font-family: var(--font-family);
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+}
+
+#page-content .ai-summary-display strong {
+    font-weight: 700;
+}
+
+#page-content .ai-summary-placeholder {
+    color: #6c757d;
+    font-size: 1.2rem;
+    font-weight: 300;
+    line-height: 1;
+}
+
+#page-content .ai-summary-prompt-editor {
+    margin: 8px 5px 0;
+    color: var(--text-color);
+    font-size: 1rem;
+}
+
+#page-content .ai-summary-prompt-editor summary {
+    cursor: pointer;
+}
+
 #page-content .ai-summary-editor::placeholder {
     color: #6c757d;
     font-size: 1.2rem;
@@ -1996,6 +2027,10 @@ input[type="radio"]:checked::before {
   }
 
   #page-content .ai-summary-editor::placeholder {
+    font-size: 0.95rem;
+  }
+
+  #page-content .ai-summary-placeholder {
     font-size: 0.95rem;
   }
 
