@@ -457,7 +457,7 @@ class TableCallback:
                 progress_messages = []
                 answer_started = False
                 stock_header = (
-                    f"Symbol: {sym} Name: {nm.strip('88+')}"
+                    f"Symbol: {sym} Name: {nm.strip('88+')}:"
                     if include_stock_header
                     else ""
                 )
@@ -512,7 +512,7 @@ class TableCallback:
                         "status": "success",
                         "result": (
                             f"{response_text}\n\n"
-                            f"Submitted Prompt (summary):\n{summarize_prompt(request_prompt)}"
+                            f"Submitted Prompt (summary):\n　{summarize_prompt(request_prompt)}"
                         ),
                         "prompt_summary": summarize_prompt(request_prompt),
                     }
@@ -554,7 +554,7 @@ class TableCallback:
                     timeout_text = (
                         "⚠️ Analysis timed out; please check and try again.\n\n"
                         f"Submitted Prompt (summary):\n"
-                        f"{(task_data or {}).get('prompt_summary', '')}"
+                        f"　{(task_data or {}).get('prompt_summary', '')}"
                     )
                     return (
                         timeout_text,
