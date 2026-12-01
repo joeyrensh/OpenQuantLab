@@ -1011,7 +1011,7 @@ class DynamicMarketReport:
                 f"LLM 请求中（第 {attempt + 1}/{retry_count + 1} 次，"
                 f"本次 {len(pending_shortlist)} 只标的，"
                 f"HTTP 空闲超时 {settings.get('timeout_seconds', 180)} 秒，"
-                f"SDK 自动重试 {settings.get('sdk_max_retries', 2)} 次。）"
+                f"SDK 自动重试 {settings.get('sdk_max_retries', 2)} 次；）。"
             )
             try:
                 response_text = request_llm(request_settings, request_prompt)
