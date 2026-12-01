@@ -38,5 +38,7 @@ check_logs.sh*
 !screenshots/dashboard-dark.png
 !screenshots/backtest-light.png
 !screenshots/backtest-dark.png
+!screenshots/summary-light.png
+!screenshots/summary-dark.png
 !screenshots/settings-light.png
 !screenshots/settings-dark.png
