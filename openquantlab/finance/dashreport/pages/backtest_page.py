@@ -170,6 +170,7 @@ def run_bt_task(stock_list, date_str, market):
             "tv": tv,
             "returns": returns,
             "market": market,
+            "date": date_str,
         }
         task_state["status"] = "done"
         task_state["result"] = data

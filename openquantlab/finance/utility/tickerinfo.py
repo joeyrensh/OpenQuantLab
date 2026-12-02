@@ -466,19 +466,158 @@ class TickerInfo:
 
     """ 获取历史数据 """
 
+    @staticmethod
+    def _history_date_key(values):
+        """Normalize stored date strings for ordering without changing returned values."""
+        return (
+            values.astype(str)
+            .str.strip()
+            .str.replace(r"\D", "", regex=True)
+            .str.slice(0, 8)
+        )
+
+    def _get_history_data_window(
+        self, ticker_set, lookback_sessions=None, start_date=None
+    ):
+        """Read a date-bounded history window, regardless of file boundaries."""
+        file_dates = {}
+        all_dates = set()
+        for file_path in self.files:
+            date_keys = set()
+            date_chunks = pd.read_csv(
+                file_path,
+                usecols=["date"],
+                dtype={"date": str},
+                chunksize=100_000,
+            )
+            for chunk in date_chunks:
+                date_keys.update(set(self._history_date_key(chunk["date"])) - {""})
+            file_dates[file_path] = date_keys
+            all_dates.update(date_keys)
+
+        ordered_dates = sorted(all_dates)
+        if start_date is not None:
+            start_key = self._history_date_key(
+                pd.Series([str(start_date)], dtype="string")
+            ).iloc[0]
+            if len(start_key) != 8:
+                raise ValueError(f"Invalid history start_date: {start_date!r}")
+            selected_dates = {date for date in ordered_dates if date >= start_key}
+            # Keep one prior close as a baseline for calendar-date windows.
+            previous_dates = [date for date in ordered_dates if date < start_key]
+            if previous_dates:
+                selected_dates.add(previous_dates[-1])
+            if lookback_sessions is not None:
+                selected_dates = set(
+                    sorted(selected_dates)[-max(1, int(lookback_sessions)) :]
+                )
+        elif lookback_sessions is not None:
+            selected_dates = set(
+                ordered_dates[-max(1, int(lookback_sessions)) :]
+            )
+        else:
+            selected_dates = set(ordered_dates)
+        if not selected_dates:
+            return pd.DataFrame(
+                columns=[
+                    "symbol",
+                    "open",
+                    "close",
+                    "high",
+                    "low",
+                    "volume",
+                    "date",
+                ]
+            )
+
+        columns = ["symbol", "open", "close", "high", "low", "volume", "date"]
+        dtypes = {
+            "symbol": str,
+            "open": np.float32,
+            "close": np.float32,
+            "high": np.float32,
+            "low": np.float32,
+            "volume": np.float64,
+            "date": str,
+        }
+        frames = []
+        for file_path in self.files:
+            if not file_dates[file_path].intersection(selected_dates):
+                continue
+            file_name = os.path.basename(str(file_path))
+            source_date = (
+                file_name[len("stock_") : -len(".csv")]
+                if file_name.startswith("stock_") and file_name.endswith(".csv")
+                else ""
+            )
+            if len(source_date) != 8 or not source_date.isdigit():
+                source_date = ""
+            for chunk in pd.read_csv(
+                file_path,
+                usecols=columns,
+                dtype=dtypes,
+                chunksize=100_000,
+            ):
+                chunk["symbol"] = chunk["symbol"].str.strip()
+                chunk["_date_key"] = self._history_date_key(chunk["date"])
+                chunk = chunk[chunk["_date_key"].isin(selected_dates)]
+                if ticker_set is not None:
+                    chunk = chunk[chunk["symbol"].isin(ticker_set)]
+                if not chunk.empty:
+                    chunk["_source_exact"] = chunk["_date_key"].eq(source_date)
+                    chunk["_source_date"] = source_date
+                    frames.append(chunk)
+
+        if not frames:
+            return pd.DataFrame(columns=columns)
+
+        result = pd.concat(frames, ignore_index=True)
+        # Archive and incremental files may overlap; prefer a daily file whose
+        # filename matches the row date, then the latest dated source file.
+        result.sort_values(
+            by=["symbol", "_date_key", "_source_exact", "_source_date"],
+            ascending=[True, True, False, False],
+            kind="stable",
+            inplace=True,
+        )
+        result.drop_duplicates(
+            subset=["symbol", "_date_key"], keep="first", inplace=True
+        )
+        result.sort_values(
+            by=["symbol", "_date_key"], ascending=[True, True], inplace=True
+        )
+        return result.drop(
+            columns=["_date_key", "_source_exact", "_source_date"]
+        ).reset_index(drop=True)
+
     def get_history_data(
-        self, target_symbols: Optional[List[str]] = None
+        self,
+        target_symbols: Optional[List[str]] = None,
+        lookback_sessions: Optional[int] = None,
+        start_date: Optional[str] = None,
     ) -> pd.DataFrame:
         """读取历史 K 线数据
 
         :param target_symbols: 目标股票代码列表，用于源头过滤以提升性能
+        :param lookback_sessions: 可选，仅返回最近 N 个不同交易日的数据
+        :param start_date: 可选，返回该日期以来的数据，并附带一个此前交易日作为基准
         """
         ticker_set = set(target_symbols) if target_symbols else None
-        dic = {}
+        if ticker_set is not None:
+            ticker_set = {str(symbol).strip() for symbol in ticker_set}
+        if lookback_sessions is not None or start_date is not None:
+            return self._get_history_data_window(
+                ticker_set,
+                lookback_sessions=lookback_sessions,
+                start_date=start_date,
+            )
 
-        for j in range(len(self.files)):
+        dic = {}
+        files = self.files
+
+        for j, file_path in enumerate(files):
             df = pd.read_csv(
-                self.files[j],
+                file_path,
                 usecols=[
                     "symbol",
                     "open",
@@ -983,7 +1122,10 @@ class TickerInfo:
         return pd.DataFrame(data) if data else pd.DataFrame(columns=["date", "new"])
 
     def get_history_data_fqt(
-        self, target_symbols: Optional[List[str]] = None
+        self,
+        target_symbols: Optional[List[str]] = None,
+        lookback_sessions: Optional[int] = None,
+        start_date: Optional[str] = None,
     ) -> pd.DataFrame:
         """计算前复权历史数据（支持股票与 ETF 动态自动识别计算）
 
@@ -991,7 +1133,11 @@ class TickerInfo:
         - 普通股票：除权拆股事件保留在 T 日生效。
         """
         # 1. 传递 target_symbols 给底层 get_history_data，源头过滤 K 线数据
-        df = self.get_history_data(target_symbols=target_symbols)
+        df = self.get_history_data(
+            target_symbols=target_symbols,
+            lookback_sessions=lookback_sessions,
+            start_date=start_date,
+        )
         if df.empty:
             return df
 

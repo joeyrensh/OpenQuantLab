@@ -105,6 +105,20 @@ features:
     timeout_seconds: 180
     max_output_tokens: 8000
 
+  custom_query_plan:
+    prompt_file: custom_query_plan.md
+    timeout_seconds: 60
+    max_output_tokens: 500
+    tools: []
+    request_params:
+      reasoning:
+        effort: low
+
+  custom_query:
+    prompt_file: custom_query_analysis.md
+    timeout_seconds: 180
+    max_output_tokens: 5000
+
   market_report:
     prompt_file: market_report_analysis.md
     timeout_seconds: 180

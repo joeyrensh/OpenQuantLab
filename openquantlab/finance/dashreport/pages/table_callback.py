@@ -24,6 +24,7 @@ from finance.utility.llm_client import (
     load_llm_prompt,
     request_llm,
 )
+from finance.utility.custom_query import run_custom_query
 
 AI_TASK_CACHE = {}
 cache_lock = threading.Lock()
@@ -279,6 +280,16 @@ class TableCallback:
         def register_table_ai_callback(app, table_type):
             """为指定类型的表格创建并注册专用的 AI 摘要抓取回调"""
 
+            backtest_states = (
+                [
+                    State("backtest-data", "data"),
+                    State("backtest-stocks", "value"),
+                    State("backtest-date", "date"),
+                ]
+                if table_type == "trade"
+                else []
+            )
+
             @callback(
                 Output("store_selected_cell_info", "data", allow_duplicate=True),
                 Input(
@@ -291,10 +302,15 @@ class TableCallback:
                     "derived_viewport_data",
                 ),
                 State("ai_is_loading", "data"),
+                *backtest_states,
                 prevent_initial_call=True,
             )
             def _capture_cell(
-                all_selected_list, all_table_id_list, all_virtual_data, is_loading
+                all_selected_list,
+                all_table_id_list,
+                all_virtual_data,
+                is_loading,
+                *backtest_state,
             ):
                 if is_loading or not ctx.triggered_id:
                     return no_update
@@ -320,13 +336,25 @@ class TableCallback:
                     return None
 
                 row = virtual_data[row_idx]
-                return {
+                cell_info = {
                     "row": row_idx,
                     "page": triggered_id["page"],
                     "table": triggered_id["table"],
                     "symbol": row.get("SYMBOL_o", row.get("SYMBOL", "")),
                     "name": row.get("NAME_o", row.get("NAME", "")),
                 }
+                if table_type == "trade" and len(backtest_state) == 3:
+                    run_data, input_symbols, selected_date = backtest_state
+                    run_data = run_data if isinstance(run_data, dict) else {}
+                    cell_info["query_context"] = {
+                        "kind": "backtest",
+                        "market": run_data.get("market") or triggered_id["page"],
+                        # Prefer the exact universe from the completed run. The input field
+                        # may have changed since the table was generated.
+                        "symbols": run_data.get("s") or input_symbols or "",
+                        "date": run_data.get("date") or selected_date or "",
+                    }
+                return cell_info
 
         [register_table_ai_callback(app, t) for t in ["detail", "trade"]]
 
@@ -525,7 +553,16 @@ class TableCallback:
                     "prompt_summary": summarize_prompt(prompt),
                 }
 
-            def async_llm_worker(sym, nm, key, request_prompt, include_stock_header):
+            def async_llm_worker(
+                sym,
+                nm,
+                key,
+                request_prompt,
+                include_stock_header,
+                page,
+                is_custom_query,
+                query_context,
+            ):
                 streamed_parts = []
                 progress_messages = []
                 answer_started = False
@@ -561,12 +598,22 @@ class TableCallback:
                             }
 
                 try:
-                    ai_result = request_llm(
-                        get_llm_settings("stock_analysis"),
-                        request_prompt,
-                        on_text_delta=publish_delta,
-                        on_progress=publish_progress,
-                    )
+                    if is_custom_query:
+                        ai_result = run_custom_query(
+                            request_prompt,
+                            page=page,
+                            selected_symbol=sym,
+                            query_context=query_context,
+                            on_text_delta=publish_delta,
+                            on_progress=publish_progress,
+                        )
+                    else:
+                        ai_result = request_llm(
+                            get_llm_settings("stock_analysis"),
+                            request_prompt,
+                            on_text_delta=publish_delta,
+                            on_progress=publish_progress,
+                        )
                 except httpx.TimeoutException:
                     ai_result = "web search timed out; please try again later."
                     if streamed_parts:
@@ -591,7 +638,16 @@ class TableCallback:
             # 异步启动
             thread = threading.Thread(
                 target=async_llm_worker,
-                args=(symbol, name, task_key, prompt, not is_manual_request),
+                args=(
+                    symbol,
+                    name,
+                    task_key,
+                    prompt,
+                    not is_manual_request,
+                    cell_info.get("page", ""),
+                    is_manual_request,
+                    cell_info.get("query_context"),
+                ),
             )
             thread.daemon = True
             thread.start()
