@@ -1404,7 +1404,7 @@ input[type="radio"]:checked::before {
 .ai-analysis-panel {
     border: 1px solid var(--dash-table-border-color);
     padding: 6px 2px;
-    min-height: 60px;
+    min-height: 80px;
     background: transparent;
     color: var(--text-color);
     font-size: 1.3rem;
