@@ -1,11 +1,37 @@
 history:
-  trading_days_per_year: 252
+  trading_days_per_year: 250
 
 corporate_actions:
-  # Number of shares represented by one dividend value in the CSV.
-  dividend_amount_basis_shares:
-    cn: 1
-    us: 1
+  # Keep this aligned with the history start date used by stock_actions_fetcher.py.
+  coverage_start_date: "2025-01-01"
+
+metric_definitions:
+  持仓收益与PnL:
+    当前持仓收益: "当前仍开仓仓位的 PNL RATIO；当前持仓PnL为 PNL，均从该仓位 OPEN DATE 起算，来源为对应页面的 stockdetail 或回测持仓快照。"
+    持仓时长: "报告日减 OPEN DATE 的自然日差；它表示当前持有经过的日历天数，不是交易日数量。"
+    买入后收益率: "对应页面当前持仓快照的 PNL RATIO，自 OPEN DATE 起按回测持仓成本和复权持仓价格计算；不是个股历史K线窗口收益。"
+    历史已实现PnL: "按对应策略 trade_logs 的卖出日期，在 position_detail 取该symbol该卖出日最后一条 PNL；缺少卖出日明细时标记不完整。"
+    历史累计PnL: "历史已实现PnL加当前未平仓PnL；与请求窗口内PnL变化分开，不用当前持仓PnL替代历史累计收益。"
+    窗口PnL变化: "窗口结束PnL减窗口开始前最后一条持仓PnL；窗口内新开仓以0为基线，缺少窗口前基线则标记不完整。"
+    回测页面数据源: "使用所选市场和本次回测的 *_backtest_position_detail.csv 与 *_backtest_trade_logs.csv；输入symbol列表和实际持仓分开识别。"
+    市盈率: "读取本次动态列表 stockdetail 快照中的 PE 值；报告不自行从网页数据重算，缺失或非正值时不用于同业估值评分。"
+  行情与风险窗口:
+    非持仓股价收益: "按企业行为调整后的历史K线收盘价计算；股价收益与持仓PnL是不同指标。"
+    滚动一年: "按 history.trading_days_per_year 配置的交易日数计算调整后K线收益和最大回撤；完整收益窗口需要窗口天数加1个收盘价，历史不足时收益标记不可用，最大回撤注明实际可用区间。"
+    近一年最大回撤: "滚动一年调整后收盘价相对窗口内此前累计峰值的最大跌幅；完整窗口使用 history.trading_days_per_year 配置的交易日数，历史不足时仅展示可用区间结果并标注天数。"
+    年初至今及自然年度: "按相应自然日期边界取调整后K线；年初至今以此前最后一个有效收盘价为基准。"
+    持仓统计窗口: "WIN RATE、TOTAL PNL RATIO、AVG TRANS、AVG DAYS按生成stockdetail时的 max(180, chart_time_range) 交易日窗口计算。"
+    风险指标窗口: "SORTINO RATIO 与 MAX DD使用Settings的Risk Window（backtest_settings.window_metrics.risk_window，默认20个交易日），不是持仓全周期指标。"
+    胜率: "WIN RATE为统计窗口内已平仓交易和当前未平仓仓位中正收益记录数占比；未平仓仓位以当前复权价不低于持仓成本计为正收益。"
+    策略累计收益率: "TOTAL PNL RATIO =（窗口内已实现PnL + 当前未平仓PnL）/（窗口内已平仓交易投入成本 + 当前持仓投入成本）；不是价格收益率。"
+    交易次数与平均持仓天数: "AVG TRANS为统计窗口内交易记录数（含当前未平仓仓位）；AVG DAYS为同一窗口已平仓交易和当前仓位持有日历天数的平均值。"
+    策略段数: "STRATEGY CNT统计当前仓位OPEN DATE之后持仓明细中连续策略值序列的段数，首段也计1；不代表当前同时命中的策略数量。"
+  行业与公司行动:
+    主策略行业固定排名: "主页面按主策略category.csv的行顺序读取10日排名（首行为第1名）；箭头数字表示5日排名相对10日排名的变化。动态页和回测页按symbol映射行业后使用同市场主策略排名。"
+    行业行情收益排名: "非固定窗口行业排名基于调整后K线收益按行业分组，并按最新市值加权；不同于行业持仓PnL排名和IND固定排名。"
+    近一年股息率: "报告日往前一年的每股现金分红合计除以同一滚动期间调整后日均收盘价；公司行动CSV中的dividend已按每股存储，不再除以10。"
+    上年度股息率: "上一自然年度（1月1日至12月31日）的每股现金分红合计除以该年度调整后日均收盘价；覆盖不足时标记未核实。"
+    拆并股: "近一年拆并股按报告日前滚动一年筛选；上年度或本年度统计使用自然年度日期边界。"
 
 recommendations:
   require_main_industry_match: true
@@ -146,40 +172,40 @@ scoring:
       description: 当前动态持仓自开仓以来的收益表现。
       weight: 0.05
       direction: higher_is_better
-    sortino_since_entry:
-      label: 持仓Sortino
+    sortino_risk_window:
+      label: 风险窗口Sortino
       group: strategy
-      description: 当前持仓的Sortino风险调整收益指标。
+      description: 使用Settings中Risk Window计算的当前风险调整收益指标，不代表自开仓以来的全周期表现。
       weight: 0.06
       direction: higher_is_better
-    max_drawdown_since_entry:
-      label: 持仓最大回撤
+    max_drawdown_risk_window:
+      label: 风险窗口最大回撤
       group: strategy
-      description: 当前持仓最大回撤；数值越接近0，回撤越小，分数越高。
+      description: 使用Settings中Risk Window计算；数值越接近0回撤越小，不代表自开仓以来的全周期最大回撤。
       weight: 0.07
       direction: higher_is_better
     return_1y:
       label: 近一年收益
       group: strategy
-      description: 个股近一年复权行情收益；历史不足一年时按可用区间计算。
+      description: 个股按 history.trading_days_per_year 配置的交易日数计算调整后K线收益；历史不足时明确标记收益不可用并单独展示可用区间结果。
       weight: 0.04
       direction: higher_is_better
     win_rate:
       label: 策略历史胜率
       group: strategy
-      description: 动态持仓明细中的策略历史胜率。
+      description: stockdetail统计窗口内已平仓交易及当前未平仓仓位的正收益占比；窗口为max(180, chart_time_range)。
       weight: 0.08
       direction: higher_is_better
     total_pnl_ratio:
-      label: 策略历史累计收益
+      label: 策略窗口累计收益率
       group: strategy
-      description: 动态持仓明细中的策略历史累计PnL比例。
+      description: stockdetail统计窗口内已实现PnL与当前持仓PnL相对投入成本的比例；窗口为max(180, chart_time_range)。
       weight: 0.07
       direction: higher_is_better
     avg_trans:
-      label: 策略平均交易次数
+      label: 策略交易次数
       group: strategy
-      description: 策略历史平均交易次数；按当前启发式设定，较高频的交易次数得分较低。
+      description: stockdetail统计窗口内该symbol的交易笔数（含当前未平仓仓位）；当前启发式对更高频交易给较低分。
       weight: 0.04
       direction: lower_is_better
     avg_days:
@@ -188,12 +214,12 @@ scoring:
       description: 策略历史平均持仓天数；较长持仓作为趋势稳定性的辅助信号。
       weight: 0.04
       direction: higher_is_better
-    strategy_count:
-      label: 当前命中策略数
+    strategy_switch_count:
+      label: 持仓期间策略段数
       group: strategy
-      description: 当前命中该symbol的策略数量，作为策略信号一致性的辅助指标。
+      description: 当前仓位OPEN DATE之后连续策略值序列的段数（首段计1），并非当前同时命中的策略数量；段数较少作为稳定性辅助信号。
       weight: 0.03
-      direction: higher_is_better
+      direction: lower_is_better
 
 categories:
   technical_source: dynamic_stockdetail.STRATEGY

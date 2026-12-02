@@ -14,6 +14,13 @@ from finance.utility.llm_client import (
     load_llm_prompt,
     request_llm,
 )
+from finance.utility.portfolio_metrics import (
+    format_metric_definitions,
+    load_metric_analysis,
+    load_strategy_history,
+    summarize_lifetime_position_pnl,
+    trading_days_per_year,
+)
 from finance.utility.tickerinfo import TickerInfo
 from finance.utility.toolkit import ToolKit
 
@@ -55,6 +62,7 @@ def _infer_top_n(query):
 
 def _infer_window(query):
     query = str(query or "")
+    rolling_year_sessions = trading_days_per_year()
     if re.search(r"今年以来|年初至今|本年以来|year.to.date|\bYTD\b", query, re.I):
         return "year_to_date", 0
     if re.search(r"持仓以来|开仓以来|买入以来|入场以来|since (?:entry|open)", query, re.I):
@@ -64,15 +72,15 @@ def _infer_window(query):
         query,
         re.I,
     ):
-        return "sessions", 250
+        return "sessions", rolling_year_sessions
     year_match = re.search(r"(?:近|最近|过去)?\s*(\d+)\s*年", query)
     if year_match:
-        return "sessions", int(year_match.group(1)) * 250
+        return "sessions", int(year_match.group(1)) * rolling_year_sessions
     english_year_match = re.search(r"(?:last|past)?\s*(\d+)\s+years?", query, re.I)
     if english_year_match:
-        return "sessions", int(english_year_match.group(1)) * 250
+        return "sessions", int(english_year_match.group(1)) * rolling_year_sessions
     if re.search(r"近半年|最近半年|过去半年|last six months|past six months", query, re.I):
-        return "sessions", 125
+        return "sessions", max(1, rolling_year_sessions // 2)
     if re.search(r"近一个月|最近一个月|过去一个月|last month|past month", query, re.I):
         return "calendar_days", 30
     month_match = re.search(r"(?:近|最近|过去)?\s*(\d+)\s*个?月", query)
@@ -320,6 +328,8 @@ def _load_backtest_logs(market, symbols, cutoff_date=None, include_details=False
                 usecols=[
                     "symbol",
                     "date",
+                    "price",
+                    "shares",
                     "pnl",
                     "daily_return",
                     "sortino_ratio",
@@ -335,7 +345,14 @@ def _load_backtest_logs(market, symbols, cutoff_date=None, include_details=False
             cutoff_key = _date_key(cutoff_date)
             if cutoff_key:
                 details = details[details["date_key"].le(cutoff_key)]
-            for column in ("pnl", "daily_return", "sortino_ratio", "max_drawdown"):
+            for column in (
+                "price",
+                "shares",
+                "pnl",
+                "daily_return",
+                "sortino_ratio",
+                "max_drawdown",
+            ):
                 details[column] = pd.to_numeric(details[column], errors="coerce")
         except (pd.errors.EmptyDataError, pd.errors.ParserError):
             details = pd.DataFrame()
@@ -390,50 +407,106 @@ def _parse_industry_indicator(value):
     }
 
 
-def _page_industry_rank_context(prefix, holdings):
-    """Expose the page snapshot's built-in industry rank independently of PNL/K-line ranks."""
+def _page_industry_rank_context(prefix, holdings, market=None, symbols=None):
+    """Use the market's main-strategy industry rank for every page context."""
     short_window = _short_term_window_sessions()
     fixed_window = short_window * 2
-    if holdings.empty or "IND" not in holdings:
-        return (
-            f"The {prefix} page snapshot does not contain an IND field; "
-            "its stored fixed-window industry rank is unavailable."
-        )
+    base_market = str(market or prefix).split("_")[0]
+    category_path = FINANCE_ROOT / "data" / f"{base_market}_category.csv"
+    main_path = FINANCE_ROOT / "data" / f"{base_market}_stockdetail.csv"
+    try:
+        category = pd.read_csv(category_path, usecols=lambda col: col in {"industry_new", "index_diff"})
+    except (FileNotFoundError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        category = pd.DataFrame()
+    try:
+        main = pd.read_csv(main_path, usecols=lambda col: col in {"SYMBOL", "IND"}, dtype=str)
+    except (FileNotFoundError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        main = pd.DataFrame()
+
+    rank_by_industry = {}
+    if not category.empty and "industry_new" in category:
+        for rank_index, (_, row) in enumerate(category.iterrows()):
+            industry = str(row.get("industry_new") or "").strip()
+            if industry and industry.lower() != "nan":
+                change = pd.to_numeric(pd.Series([row.get("index_diff")]), errors="coerce").iloc[0]
+                rank_by_industry[industry] = {
+                    "rank_index": rank_index,
+                    "rank_change": int(change) if pd.notna(change) else None,
+                }
+
+    main_by_symbol = {}
+    if not main.empty and {"SYMBOL", "IND"}.issubset(main.columns):
+        for _, row in main.dropna(subset=["SYMBOL"]).iterrows():
+            main_by_symbol[str(row["SYMBOL"]).strip().upper()] = _parse_industry_indicator(row["IND"])
+
+    held_industry_by_symbol = {}
+    if not holdings.empty and "SYMBOL" in holdings:
+        for _, row in holdings.iterrows():
+            symbol = str(row.get("SYMBOL", "")).strip().upper()
+            parsed = _parse_industry_indicator(row.get("IND")) if "IND" in holdings else {}
+            held_industry_by_symbol[symbol] = parsed.get("industry") or None
+
+    target_symbols = [str(item).strip().upper() for item in (symbols or []) if str(item).strip()]
+    if not target_symbols:
+        target_symbols = list(held_industry_by_symbol)
+    if not target_symbols and not holdings.empty and "IND" in holdings:
+        target_symbols = [f"__industry_{i}" for i in range(len(holdings))]
+        for synthetic, (_, row) in zip(target_symbols, holdings.iterrows()):
+            held_industry_by_symbol[synthetic] = _parse_industry_indicator(row.get("IND")).get("industry")
+
+    # Backtest universe rows may not carry industry names; use the canonical symbol mapping.
+    missing_industries = [symbol for symbol in target_symbols if not held_industry_by_symbol.get(symbol)]
+    if missing_industries:
+        industry_path = FINANCE_ROOT / f"{base_market}stockinfo" / "industry.csv"
+        try:
+            industries = pd.read_csv(industry_path, usecols=["symbol", "industry"], dtype=str)
+            industry_by_symbol = dict(
+                zip(industries["symbol"].str.strip().str.upper(), industries["industry"].str.strip())
+            )
+            for symbol in missing_industries:
+                held_industry_by_symbol[symbol] = industry_by_symbol.get(symbol)
+        except (FileNotFoundError, pd.errors.EmptyDataError, pd.errors.ParserError, ValueError):
+            pass
 
     grouped = {}
-    for _, row in holdings[["SYMBOL", "IND"]].iterrows():
-        parsed = _parse_industry_indicator(row.get("IND"))
-        industry = parsed["industry"]
+    for symbol in target_symbols:
+        industry = held_industry_by_symbol.get(symbol)
+        if not industry:
+            industry = main_by_symbol.get(symbol, {}).get("industry")
         if not industry:
             continue
-        grouped.setdefault(industry, []).append((row.get("SYMBOL", ""), parsed))
+        rank = rank_by_industry.get(industry) or main_by_symbol.get(symbol, {})
+        grouped.setdefault(industry, []).append((symbol, rank))
 
     if not grouped:
-        return f"No parseable industry rank is available in data/{prefix}_stockdetail.csv IND."
+        return (
+            f"No industry ranking could be mapped for this {prefix} page context. "
+            f"Expected sources: data/{base_market}_category.csv, data/{base_market}_stockdetail.csv, "
+            f"or {base_market}stockinfo/industry.csv."
+        )
 
     lines = [
-        f"Stored page-specific industry rank source: data/{prefix}_stockdetail.csv, IND field; "
+        f"Stored industry rank source: data/{base_market}_category.csv row order and "
+        f"data/{base_market}_stockdetail.csv IND field; page={prefix}. "
         f"short_term_window={short_window} trading sessions, built-in rank window="
         f"{fixed_window} sessions (2 x short_term_window).",
-        "The IND suffix /N is the zero-based rank index for the 2x-window ranking; "
-        "its ordinal rank is #N+1, with #1 best. "
-        f"The arrow compares that rank index with the {short_window}-session rank at the same cutoff: "
-        "↑N means the short-window rank is N places better than the 2x-window rank; "
-        "↓N means the short-window rank is N places worse. The arrow is a relative rank gap, "
-        "not a return value or a time-series rank change.",
-        "Fixed-window industry ranking for distinct industries represented in this page's holdings snapshot:",
+        f"The category row index is zero-based for the configured {fixed_window}-session ranking; "
+        "report ordinal rank as index + 1, with #1 best. The arrow/index_diff value reports the "
+        f"5-session rank movement relative to that fixed-window rank: positive/↑ is an improvement, "
+        "negative/↓ is deterioration; it is not a return percentage.",
+        "Fixed-window ranks for industries represented by this page's holdings or selected backtest universe:",
     ]
     summarized = []
     for industry, records in grouped.items():
         rank_indexes = [
-            item[1]["rank_index"]
+            item[1].get("rank_index")
             for item in records
-            if item[1]["rank_index"] is not None
+            if item[1].get("rank_index") is not None
         ]
         changes = [
-            item[1]["rank_change"]
+            item[1].get("rank_change")
             for item in records
-            if item[1]["rank_change"] is not None
+            if item[1].get("rank_change") is not None
         ]
         rank_index = rank_indexes[0] if rank_indexes else None
         rank_conflict = len(set(rank_indexes)) > 1
@@ -479,6 +552,404 @@ def _date_key(value):
         return ""
     digits = "".join(re.findall(r"\d", str(value)))
     return digits[:8] if len(digits) >= 8 else ""
+
+
+def _load_strategy_history(market, strategy_prefix, symbols=None, cutoff_date=None):
+    """Load historical position PNL and matching buy/sell events for one strategy."""
+    return load_strategy_history(
+        market, strategy_prefix, symbols=symbols, cutoff_date=cutoff_date
+    )
+
+
+def _market_session_keys(market, cutoff_key, count):
+    """Build the market-session calendar independently of when symbols were held."""
+    try:
+        cutoff = datetime.strptime(cutoff_key, "%Y%m%d")
+    except (TypeError, ValueError):
+        return []
+    closed_path = FINANCE_ROOT / f"{market}stockinfo" / "marketclosed.config"
+    closed_dates = set()
+    try:
+        with closed_path.open(encoding="utf-8") as source:
+            closed_dates = {
+                _date_key(line.split(",", 1)[0].strip())
+                for line in source
+                if line.strip()
+            }
+    except OSError:
+        pass
+    calendar_days = max(60, int(count) * 3 + 20)
+    weekdays = pd.bdate_range(end=cutoff, periods=calendar_days)
+    sessions = [
+        day.strftime("%Y%m%d")
+        for day in weekdays
+        if day.strftime("%Y%m%d") not in closed_dates
+    ]
+    return sessions
+
+
+def _pnl_window_start(plan, cutoff_date, details, market=None):
+    cutoff_key = _date_key(cutoff_date)
+    kind = plan.get("window_type")
+    if kind == "year_to_date":
+        return f"{cutoff_key[:4]}0101" if cutoff_key else ""
+    if kind == "calendar_days":
+        return _window_start(plan, cutoff_date)
+    if kind == "since_open_date":
+        return None
+    if kind == "sessions":
+        if market:
+            sessions = _market_session_keys(
+                market, cutoff_key, max(1, int(plan["window_value"]))
+            )
+            if sessions:
+                return sessions[-max(1, int(plan["window_value"]))]
+        observed = sorted(
+            key for key in details.get("date_key", pd.Series(dtype=str)).dropna().unique()
+            if key and key <= cutoff_key
+        )
+        if observed:
+            return observed[max(0, len(observed) - max(1, int(plan["window_value"]))) ]
+    return cutoff_key
+
+
+def _pnl_at_or_before(details, symbol, date_key, lower_bound=""):
+    if details.empty or not {"SYMBOL", "date_key", "pnl"}.issubset(details.columns):
+        return None
+    selected = details[details["SYMBOL"].eq(symbol)]
+    selected = selected[selected["date_key"].le(date_key)]
+    if lower_bound:
+        selected = selected[selected["date_key"].ge(lower_bound)]
+    if selected.empty:
+        return None
+    latest_date = selected["date_key"].max()
+    latest = selected[selected["date_key"].eq(latest_date)]
+    values = latest["pnl"].dropna()
+    return float(values.iloc[-1]) if not values.empty else None
+
+
+def _pnl_on_date(details, symbol, date_key):
+    if details.empty or not {"SYMBOL", "date_key", "pnl"}.issubset(details.columns):
+        return None
+    selected = details[
+        details["SYMBOL"].eq(symbol) & details["date_key"].eq(date_key)
+    ]
+    values = selected["pnl"].dropna()
+    return float(values.iloc[-1]) if not values.empty else None
+
+
+def _position_return_on_date(details, symbol, date_key, pnl):
+    selected = details[
+        details["SYMBOL"].eq(symbol) & details["date_key"].eq(date_key)
+    ] if not details.empty else pd.DataFrame()
+    if selected.empty or not {"price", "shares"}.issubset(selected.columns):
+        return None
+    row = selected.iloc[-1]
+    basis = pd.to_numeric(pd.Series([row.get("price")]), errors="coerce").iloc[0]
+    shares = pd.to_numeric(pd.Series([row.get("shares")]), errors="coerce").iloc[0]
+    if pd.isna(basis) or pd.isna(shares) or basis <= 0 or shares <= 0:
+        return None
+    return float(pnl) / (float(basis) * float(shares))
+
+
+def _position_pnl_history_context(
+    market,
+    strategy_prefix,
+    current_positions,
+    trade_date,
+    plan,
+    selected_symbol="",
+    top_n=5,
+    query="",
+    history=None,
+    universe_symbols=None,
+):
+    """Separate open-snapshot PNL from closed-trade PNL and requested-window PNL movement."""
+    current_positions = current_positions.copy()
+    if "SYMBOL" not in current_positions:
+        current_positions["SYMBOL"] = pd.Series(dtype=str)
+    current_positions["SYMBOL"] = current_positions["SYMBOL"].astype(str).str.strip().str.upper()
+
+    include_all_closed = not selected_symbol and _asks_position_pnl(query)
+    if selected_symbol:
+        symbols = [selected_symbol.upper()]
+    elif include_all_closed:
+        symbols = None
+    else:
+        symbols = universe_symbols or current_positions["SYMBOL"].dropna().tolist()
+    if history is None:
+        trades, details = _load_strategy_history(
+            market, strategy_prefix, symbols=symbols, cutoff_date=trade_date
+        )
+    else:
+        trades, details = history
+        if not details.empty:
+            details = details[details["date_key"].le(_date_key(trade_date))].copy()
+        if not trades.empty:
+            trades = trades[trades["date_key"].le(_date_key(trade_date))].copy()
+
+    if details.empty and trades.empty:
+        return (
+            f"Historical position PNL is unavailable: {strategy_prefix}_position_detail.csv "
+            f"and {strategy_prefix}_trade_logs.csv contain no matching records."
+        )
+
+    cutoff_key = _date_key(trade_date)
+    start_key = _pnl_window_start(plan, trade_date, details, market=market)
+    if plan.get("window_type") == "since_open_date" and selected_symbol:
+        current = current_positions[current_positions["SYMBOL"].eq(selected_symbol.upper())]
+        if not current.empty:
+            start_key = _date_key(current.iloc[0].get("OPEN DATE"))
+    start_label = (
+        f"{start_key[:4]}-{start_key[4:6]}-{start_key[6:8]}"
+        if start_key and len(start_key) == 8
+        else "unavailable"
+    )
+    cutoff_label = f"{cutoff_key[:4]}-{cutoff_key[4:6]}-{cutoff_key[6:8]}"
+
+    current_by_symbol = {
+        row["SYMBOL"]: row
+        for _, row in current_positions.iterrows()
+        if row["SYMBOL"] and row["SYMBOL"] != "NAN"
+    }
+    target_symbols = {selected_symbol.upper()} if selected_symbol else set(current_by_symbol)
+    if include_all_closed and not trades.empty and start_key:
+        closed_symbols = trades[
+            trades["type"].eq("sell")
+            & trades["date_key"].ge(start_key)
+            & trades["date_key"].le(cutoff_key)
+        ]["SYMBOL"].dropna().astype(str).str.upper()
+        target_symbols.update(closed_symbols)
+    if not target_symbols:
+        return "No current or historical position records match this query."
+
+    lines = [
+        f"Position PNL source: {strategy_prefix}_position_detail.csv + {strategy_prefix}_trade_logs.csv; "
+        f"window={_window_label(plan)}, {start_label} through {cutoff_label}.",
+        "Metric definitions: current holding return is current snapshot PNL RATIO and current holding PNL since OPEN DATE; lifetime realized PNL sums final position-detail PNL on every sell date, and lifetime combined PNL adds current unrealized PNL when all exit rows are present. "
+        "Requested-window realized PNL includes only positions closed inside that window; trade return is exit PNL divided by entry cost basis when available. "
+        "Window PNL movement subtracts the last position PNL before the window (or uses zero for a position opened within it).",
+        "Current holding PNL, lifetime realized PNL, lifetime realized-plus-unrealized PNL, requested-window realized PNL, and requested-window PNL movement are distinct metrics; never substitute or add them across time bases.",
+    ]
+    summary = []
+    for symbol in target_symbols:
+        symbol_details = details[details["SYMBOL"].eq(symbol)].copy()
+        symbol_trades = (
+            trades[trades["SYMBOL"].eq(symbol)].copy()
+            if "SYMBOL" in trades
+            else trades.copy()
+        )
+        current = current_by_symbol.get(symbol)
+        current_pnl = (
+            pd.to_numeric(pd.Series([current.get("PNL")]), errors="coerce").iloc[0]
+            if current is not None and "PNL" in current
+            else None
+        )
+        current_ratio = (
+            pd.to_numeric(pd.Series([current.get("PNL RATIO")]), errors="coerce").iloc[0]
+            if current is not None and "PNL RATIO" in current
+            else None
+        )
+        lifetime_pnl = summarize_lifetime_position_pnl(
+            symbol_trades, symbol_details, symbol, current_pnl
+        )
+        open_key = _date_key(current.get("OPEN DATE")) if current is not None else ""
+        current_window_change = None
+        missing_current_window_baseline = False
+        if current is not None and pd.notna(current_pnl):
+            if start_key and open_key and open_key >= start_key:
+                baseline = 0.0
+            elif start_key:
+                baseline = _pnl_at_or_before(
+                    symbol_details, symbol, _previous_date_key(start_key), lower_bound=open_key
+                )
+            else:
+                baseline = None
+            if baseline is not None:
+                current_window_change = float(current_pnl) - baseline
+            else:
+                missing_current_window_baseline = True
+
+        close_events = []
+        if not symbol_trades.empty:
+            close_events = (
+                symbol_trades[
+                    symbol_trades["type"].eq("sell")
+                    & symbol_trades["date_key"].ge(start_key or "00000000")
+                    & symbol_trades["date_key"].le(cutoff_key)
+                ]
+                .sort_values(["date_key", "row_id"])
+                .drop_duplicates(["date_key", "type"], keep="last")
+                .to_dict("records")
+            )
+        realized_values = []
+        closed_window_changes = []
+        closed_descriptions = []
+        missing_exit_pnl_count = 0
+        missing_closed_window_baseline_count = 0
+        events = (
+            symbol_trades.sort_values(["date_key", "row_id"]).to_dict("records")
+            if not symbol_trades.empty
+            else []
+        )
+        open_buy_date = ""
+        buy_date_by_sell = {}
+        for event in events:
+            if event.get("type") == "buy" and not open_buy_date:
+                open_buy_date = event.get("date_key", "")
+            elif event.get("type") == "sell":
+                buy_date_by_sell[event.get("date_key", "")] = open_buy_date
+                open_buy_date = ""
+
+        for event in close_events:
+            exit_key = event.get("date_key", "")
+            exit_pnl = _pnl_on_date(symbol_details, symbol, exit_key)
+            if exit_pnl is None:
+                closed_descriptions.append(f"exit {exit_key}: final position PNL unavailable")
+                missing_exit_pnl_count += 1
+                continue
+            realized_values.append(exit_pnl)
+            buy_key = buy_date_by_sell.get(exit_key, "")
+            if start_key and buy_key and buy_key >= start_key:
+                baseline = 0.0
+            elif start_key:
+                baseline = _pnl_at_or_before(
+                    symbol_details, symbol, _previous_date_key(start_key), lower_bound=buy_key
+                )
+            else:
+                baseline = None
+            if baseline is not None:
+                closed_window_changes.append(exit_pnl - baseline)
+            else:
+                missing_closed_window_baseline_count += 1
+            exit_return = _position_return_on_date(
+                symbol_details, symbol, exit_key, exit_pnl
+            )
+            closed_descriptions.append(
+                f"exit={exit_key[:4]}-{exit_key[4:6]}-{exit_key[6:8]}, "
+                f"final_PNL={_fmt_number(exit_pnl)}, "
+                f"trade_return={_fmt_pct(exit_return)}"
+            )
+
+        trade_log_available = bool(symbol_trades.attrs.get("source_available", True))
+        symbol_history_available = bool(not symbol_trades.empty or not symbol_details.empty)
+        full_realized_pnl = (
+            sum(realized_values)
+            if realized_values
+            else (
+                None
+                if close_events or not symbol_history_available or not trade_log_available
+                else 0.0
+            )
+        )
+        closed_window_change = (
+            sum(closed_window_changes)
+            if closed_window_changes
+            else (
+                None
+                if close_events or not symbol_history_available or not trade_log_available
+                else 0.0
+            )
+        )
+        window_parts = [
+            value
+            for value in (current_window_change, closed_window_change)
+            if value is not None
+        ]
+        window_change = sum(window_parts) if window_parts else None
+        summary.append(
+            {
+                "symbol": symbol,
+                "current": current is not None,
+                "current_pnl": current_pnl,
+                "current_ratio": current_ratio,
+                "open_date": current.get("OPEN DATE", "unknown") if current is not None else "n/a",
+                "current_window_change": current_window_change,
+                "closed_count": len(close_events),
+                "realized_pnl": full_realized_pnl,
+                "closed_window_change": closed_window_change,
+                "window_change": window_change,
+                "closed_details": closed_descriptions,
+                "missing_exit_pnl_count": missing_exit_pnl_count,
+                "missing_closed_window_baseline_count": missing_closed_window_baseline_count,
+                "missing_current_window_baseline": missing_current_window_baseline,
+                "lifetime_realized_pnl": lifetime_pnl.get("realized_pnl"),
+                "lifetime_pnl": lifetime_pnl.get("lifetime_pnl"),
+                "lifetime_missing_exit_pnl_count": lifetime_pnl.get(
+                    "missing_exit_pnl_count", 0
+                ),
+            }
+        )
+
+    summary.sort(
+        key=lambda item: (
+            item["window_change"] is None,
+            -(item["window_change"] or 0),
+            item["symbol"],
+        )
+    )
+    items_to_show = summary[:1] if selected_symbol else summary[:max(1, top_n)]
+    for item in items_to_show:
+        current_text = (
+            f"current_holding=yes, OPEN_DATE={item['open_date']}, "
+            f"current_holding_PNL={_fmt_number(item['current_pnl'])}, "
+            f"current_holding_return_since_OPEN_DATE={_fmt_pct(item['current_ratio'])}, "
+            f"current_holding_window_PNL_movement={_fmt_number(item['current_window_change'])}"
+            if item["current"]
+            else "current_holding=none"
+        )
+        closed_text = (
+            f"historical_closed_holdings_exited_in_window={item['closed_count']}, "
+            f"historical_holding_realized_PNL={_fmt_number(item['realized_pnl'])}, "
+            f"historical_closed_holding_window_PNL_movement={_fmt_number(item['closed_window_change'])}"
+        )
+        lifetime_text = (
+            f"lifetime_realized_PNL_all_history={_fmt_number(item['lifetime_realized_pnl'])}, "
+            f"lifetime_realized_plus_current_unrealized_PNL={_fmt_number(item['lifetime_pnl'])}"
+        )
+        lines.append(
+            f"- {item['symbol']} | {current_text} | {closed_text} | {lifetime_text} | "
+            f"combined_current_and_historical_window_PNL_movement={_fmt_number(item['window_change'])}"
+        )
+        if item["lifetime_missing_exit_pnl_count"]:
+            lines.append(
+                f"  - Lifetime PNL is incomplete: {item['lifetime_missing_exit_pnl_count']} sell event(s) "
+                "have no matching final position-detail PNL. The realized figure is only the verified partial sum."
+            )
+        if item["missing_exit_pnl_count"]:
+            lines.append(
+                f"  - Incomplete: {item['missing_exit_pnl_count']} sell event(s) in the window "
+                "had no position-detail PNL record on the exit date."
+            )
+        if item["missing_current_window_baseline"] or item["missing_closed_window_baseline_count"]:
+            lines.append(
+                "  - Window PNL movement is incomplete because a pre-window PNL baseline "
+                "was unavailable for one or more open/closed positions."
+            )
+        if item["closed_details"]:
+            lines.extend(f"  - {detail}" for detail in item["closed_details"])
+    return "\n".join(lines)
+
+
+def _previous_date_key(date_key):
+    if not date_key or len(date_key) != 8:
+        return ""
+    try:
+        return (datetime.strptime(date_key, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+    except ValueError:
+        return ""
+
+
+def _asks_position_pnl(query):
+    return bool(
+        re.search(
+            r"持仓.{0,10}(?:收益|盈亏|PNL|P&L)|(?:收益|盈亏).{0,10}持仓|"
+            r"realized|unrealized|holding.{0,12}(?:pnl|profit|return)|"
+            r"(?:pnl|profit|return).{0,12}holding",
+            str(query or ""),
+            re.I,
+        )
+    )
 
 
 def _window_label(plan):
@@ -625,17 +1096,89 @@ def _load_returns(market, symbols, trade_date, plan, open_dates=None):
 
 
 def _fmt_pct(value):
-    return "n/a" if pd.isna(value) else f"{value:+.2%}"
+    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    return "n/a" if pd.isna(number) else f"{number:+.2%}"
 
 
 def _fmt_number(value):
-    return "n/a" if pd.isna(value) else f"{value:,.2f}"
+    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    return "n/a" if pd.isna(number) else f"{number:,.2f}"
+
+
+def _metric_windows():
+    """Read the live windows used to build portfolio snapshots."""
+    try:
+        chart_window = max(
+            180,
+            int(ToolKit.get_config("chart_display.chart_time_range", default=120)),
+        )
+    except (TypeError, ValueError):
+        chart_window = 180
+    try:
+        risk_window = max(
+            1,
+            int(ToolKit.get_config("backtest_settings.window_metrics.risk_window", default=20)),
+        )
+    except (TypeError, ValueError):
+        risk_window = 20
+    return chart_window, risk_window, _short_term_window_sessions()
+
+
+def _canonical_metric_context(market, page, trade_date):
+    """Add YAML-defined metric semantics to every custom-query request."""
+    config_path = FINANCE_ROOT / "conf" / "market_report_analysis.yaml"
+    try:
+        analysis = load_metric_analysis()
+    except (OSError, ValueError):
+        analysis = {}
+    definitions = format_metric_definitions(analysis)
+    chart_window, risk_window, short_window = _metric_windows()
+    prefix = page if page != "backtest" else f"{market}_backtest"
+    rolling_year = trading_days_per_year(analysis)
+    return "\n".join(
+        part
+        for part in (
+            f"Canonical metric definitions from {config_path.name} (also used by Market Report):\n{definitions}" if definitions else "",
+            f"Resolved settings as of {trade_date}: stockdetail statistics={chart_window} trading sessions (max(180, chart_time_range)); risk indicators={risk_window} trading sessions; main-strategy fixed industry rank={short_window * 2} sessions; rolling year={rolling_year} trading sessions.",
+            f"Active page data prefix: {prefix}. Keep current snapshot PNL, historical realized/unrealized PNL, period PNL movement, and adjusted-K-line price return separate.",
+        )
+        if part
+    )
+
+
+def _snapshot_metrics_text(row, chart_window, risk_window):
+    return (
+        f"snapshot_statistics_window={chart_window} sessions"
+        f" | win_rate={_fmt_pct(row.get('WIN RATE'))}"
+        f" | window_total_pnl_ratio={_fmt_pct(row.get('TOTAL PNL RATIO'))}"
+        f" | transaction_records={_fmt_number(row.get('AVG TRANS'))}"
+        f" | average_holding_days={_fmt_number(row.get('AVG DAYS'))}"
+        f" | sortino_risk_window_{risk_window}={_fmt_number(row.get('SORTINO RATIO'))}"
+        f" | max_drawdown_risk_window_{risk_window}={_fmt_pct(row.get('MAX DD'))}"
+        f" | strategy_switches_since_open={_fmt_number(row.get('STRATEGY CNT'))}"
+    )
 
 
 def _holdings_context(
     prefix, market, holdings, trade_date, plan, top_n, selected_symbol, query=""
 ):
     if holdings.empty:
+        if _asks_position_pnl(query):
+            return "\n".join(
+                [
+                    f"No current holdings snapshot is available for data/{prefix}_stockdetail.csv.",
+                    _position_pnl_history_context(
+                        market,
+                        prefix,
+                        holdings,
+                        trade_date,
+                        plan,
+                        selected_symbol=selected_symbol,
+                        top_n=top_n,
+                        query=query,
+                    ),
+                ]
+            )
         return f"No current holdings snapshot is available for {prefix}_stockdetail.csv."
 
     open_dates = (
@@ -649,14 +1192,16 @@ def _holdings_context(
     merged = holdings.merge(returns, left_on="SYMBOL", right_on="symbol", how="left")
     merged = merged.sort_values("return_pct", ascending=False, na_position="last")
     label = _window_label(plan)
+    chart_window, risk_window, _ = _metric_windows()
 
     lines = [
         f"Source: data/{prefix}_stockdetail.csv (current holdings snapshot; {len(holdings)} symbols).",
         f"Price metric: corporate-action-adjusted K-line return for {label}, as of {trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}.",
         "Ranking uses historical adjusted closes, never the snapshot PNL. OPEN DATE is shown to distinguish the current holding tenure from the requested security-price window.",
+        f"Snapshot statistics use {chart_window} sessions; SORTINO RATIO and MAX DD use the {risk_window}-session Risk Window. STRATEGY CNT is strategy-switch count since OPEN DATE, not current active-strategy count.",
     ]
     if re.search(r"行业|板块|industr(?:y|ies)|sector", str(query or ""), re.I):
-        lines.extend(["", _page_industry_rank_context(prefix, holdings)])
+        lines.extend(["", _page_industry_rank_context(prefix, holdings, market=market)])
     complete = merged[merged["window_complete"].eq(True)]
     lines.append(f"Top {min(top_n, len(complete))} holdings with complete history:")
     for _, row in complete.head(top_n).iterrows():
@@ -668,7 +1213,7 @@ def _holdings_context(
         lines.append(
             "- {symbol} | {name} | industry={industry} | return={ret} | "
             "latest_session_return={daily} | OPEN_DATE={open_date} | "
-            "position_covers_full_window={covers} | window_start={start} | sessions={sessions}".format(
+            "position_covers_full_window={covers} | window_start={start} | sessions={sessions} | {metrics}".format(
                 symbol=row.get("SYMBOL", ""),
                 name=row.get("NAME", ""),
                 industry=row.get("IND", ""),
@@ -678,6 +1223,7 @@ def _holdings_context(
                 covers=position_covers_window,
                 start=row.get("window_start_date", "unknown"),
                 sessions=row.get("observed_sessions", "n/a"),
+                metrics=_snapshot_metrics_text(row, chart_window, risk_window),
             )
         )
     incomplete = merged[~merged["window_complete"].eq(True)].head(top_n)
@@ -687,7 +1233,8 @@ def _holdings_context(
             lines.append(
                 f"- {row.get('SYMBOL', '')} | OPEN_DATE={row.get('OPEN DATE', 'unknown')} "
                 f"| available_return={_fmt_pct(row.get('partial_return_pct'))} "
-                f"| available_sessions={row.get('observed_sessions', 0)}"
+                f"| available_sessions={row.get('observed_sessions', 0)} "
+                f"| {_snapshot_metrics_text(row, chart_window, risk_window)}"
             )
 
     if selected_symbol:
@@ -697,8 +1244,25 @@ def _holdings_context(
             lines.append(
                 f"Selected table symbol {selected_symbol}: {row.get('NAME', '')}, "
                 f"industry={row.get('IND', '')}, {label} return={_fmt_pct(row.get('return_pct'))}, "
-                f"OPEN_DATE={row.get('OPEN DATE', 'unknown')}."
+                f"OPEN_DATE={row.get('OPEN DATE', 'unknown')}; "
+                f"{_snapshot_metrics_text(row, chart_window, risk_window)}."
             )
+    if _asks_position_pnl(query):
+        lines.extend(
+            [
+                "",
+                _position_pnl_history_context(
+                    market,
+                    prefix,
+                    holdings,
+                    trade_date,
+                    plan,
+                    selected_symbol=selected_symbol,
+                    top_n=top_n,
+                    query=query,
+                ),
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -845,6 +1409,24 @@ def _backtest_context(
                             f"| strategy={detail.get('strategy', '')} "
                             f"| valid={detail.get('is_valid', '')}"
                         )
+    if _asks_position_pnl(query):
+        lines.extend(
+            [
+                "",
+                _position_pnl_history_context(
+                    market,
+                    f"{market}_backtest",
+                    positions,
+                    trade_date,
+                    plan,
+                    selected_symbol=selected_symbol,
+                    top_n=top_n,
+                    query=query,
+                    history=(trades, details) if selected_symbol and not details.empty else None,
+                    universe_symbols=symbols,
+                ),
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -1131,6 +1713,7 @@ def _industry_context(
 def _requested_window_plans(query, base_plan):
     """Return one plan per explicitly requested time window, preserving TOP N."""
     query = str(query or "")
+    rolling_year_sessions = trading_days_per_year()
     windows = []
     pattern = re.compile(
         r"(?P<count>\d+)\s*(?:个)?\s*"
@@ -1143,10 +1726,10 @@ def _requested_window_plans(query, base_plan):
         if unit.startswith(("交易", "session")):
             window_type, window_value = "sessions", count
         elif unit.startswith(("年", "year")):
-            window_type, window_value = "sessions", count * 250
+            window_type, window_value = "sessions", count * rolling_year_sessions
         elif unit.startswith("month") or unit in {"月", "个月"}:
             if count == 12:
-                window_type, window_value = "sessions", 250
+                window_type, window_value = "sessions", rolling_year_sessions
             else:
                 window_type, window_value = "calendar_days", count * 30
         else:
@@ -1156,8 +1739,8 @@ def _requested_window_plans(query, base_plan):
 
     special_windows = (
         (r"今年以来|年初至今|本年以来|year.to.date|\bYTD\b", "year_to_date", 0),
-        (r"近半年|最近半年|过去半年|last six months|past six months", "sessions", 125),
-        (r"近一年|最近一年|过去一年|last year|past year|one year", "sessions", 250),
+        (r"近半年|最近半年|过去半年|last six months|past six months", "sessions", max(1, rolling_year_sessions // 2)),
+        (r"近一年|最近一年|过去一年|last year|past year|one year", "sessions", rolling_year_sessions),
         (r"近一个月|最近一个月|过去一个月|last month|past month", "calendar_days", 30),
     )
     for expression, window_type, window_value in special_windows:
@@ -1208,8 +1791,14 @@ def _industry_context_for_query(
     backtest_symbols=None,
 ):
     contexts = []
-    if not is_backtest:
-        contexts.append(_page_industry_rank_context(prefix, holdings))
+    contexts.append(
+        _page_industry_rank_context(
+            prefix,
+            holdings,
+            market=market,
+            symbols=backtest_symbols if is_backtest else None,
+        )
+    )
     contexts.extend(
         [
             _industry_context(
@@ -1226,6 +1815,20 @@ def _industry_context_for_query(
             for window_plan in _requested_window_plans(query, plan)
         ]
     )
+    if _asks_position_pnl(query):
+        contexts.append(
+            _position_pnl_history_context(
+                market,
+                f"{market}_backtest" if is_backtest else prefix,
+                holdings,
+                trade_date,
+                plan,
+                selected_symbol=selected_symbol,
+                top_n=plan["top_n"],
+                query=query,
+                universe_symbols=backtest_symbols if is_backtest else None,
+            )
+        )
     if selected_symbol:
         contexts.append(f"Selected table symbol: {selected_symbol}.")
     return "\n\n".join(contexts)
@@ -1264,6 +1867,10 @@ def run_custom_query(
             "us": "US main portfolio page; use data/us_stockdetail.csv as the holdings snapshot.",
             "us_dynamic": "US dynamic portfolio page; use data/us_dynamic_stockdetail.csv as the holdings snapshot.",
         }.get(str(page or "").lower(), f"Page={page}; use only its associated holdings snapshot.")
+    page_context += (
+        f" Canonical metric configuration: rolling year = "
+        f"{trading_days_per_year()} trading sessions."
+    )
 
     def emit(message):
         if on_progress:
@@ -1345,6 +1952,11 @@ def run_custom_query(
                 f"Local data retrieval was unavailable ({type(exc).__name__}: {exc}). "
                 "Do not invent local figures."
             )
+
+    canonical_context = _canonical_metric_context(
+        market, "backtest" if is_backtest else str(page or ""), locals().get("trade_date", "unavailable")
+    )
+    data_context = f"{data_context}\n\n{canonical_context}"
 
     emit("Preparing the answer from available local data and relevant sources…")
     final_prompt = load_llm_prompt(

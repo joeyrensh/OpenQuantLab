@@ -7,15 +7,15 @@ User question:
 [[query]]
 
 Return exactly one JSON object and no markdown or explanation, using this shape:
-{"scope":"holdings|industries|none","window_type":"sessions|calendar_days|year_to_date|since_open_date","window_value":250,"top_n":5}
+{"scope":"holdings|industries|none","window_type":"sessions|calendar_days|year_to_date|since_open_date","window_value":10,"top_n":5}
 
 Rules:
 - Choose `holdings` for questions about the active page's associated symbol universe or portfolio positions. On the Backtest page, use the completed run's selected symbol list and matching backtest logs.
 - Choose `industries` for industry/sector performance, holdings by industry, or strongest industry constituents.
-- Keep industry-rank questions in `industries` scope, including questions for the page's built-in `2 x short_term_window` rank; the local context supplies the page-specific `IND` rank separately from K-line and PNL rankings.
+- Keep industry-rank questions in `industries` scope, including the built-in `2 x short_term_window` rank; the local context maps the active page's holdings or Backtest universe to the same-market main-strategy rank, separately from K-line and PNL rankings.
 - Choose `none` only when local holdings and price history cannot help answer the question.
 - Use any positive integer for `window_value`, up to 5000 trading sessions or 3650 calendar days. Do not round a requested window to a fixed preset.
-- Use `window_type: "sessions"` for a stated number of trading sessions. Map a rolling year to 250 trading sessions, and a rolling six months to about 125 sessions.
+- Use `window_type: "sessions"` for a stated number of trading sessions. Follow the canonical rolling-year session count provided in local context; a rolling six months is about half that count.
 - Use `window_type: "calendar_days"` for a stated calendar-day period or month; map one month to 30 days and three months to 90 days.
 - Use `window_type: "year_to_date"` for year-to-date / this year. The app supplies the year boundary from the active page's local market cutoff date (the completed run date on Backtest).
 - Use `window_type: "since_open_date"` for holding-period questions such as since purchase/opening. This is valid only with `scope: "holdings"`; the app reads each symbol's OPEN DATE.

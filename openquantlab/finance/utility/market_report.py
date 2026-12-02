@@ -23,6 +23,10 @@ from finance.utility.llm_client import (
     load_llm_prompt,
     request_llm,
 )
+from finance.utility.portfolio_metrics import (
+    load_strategy_history,
+    summarize_lifetime_position_pnl,
+)
 from finance.utility.tickerinfo import TickerInfo
 
 
@@ -315,7 +319,16 @@ class DynamicMarketReport:
             return {}, source_path.name
 
         cutoff = as_of - pd.DateOffset(years=1)
-        one_year_coverage = source_rows["date"].min() <= cutoff
+        previous_year_start = pd.Timestamp(year=as_of.year - 1, month=1, day=1)
+        previous_year_end = pd.Timestamp(year=as_of.year - 1, month=12, day=31)
+        coverage_start = pd.to_datetime(
+            self.analysis.get("corporate_actions", {}).get("coverage_start_date"),
+            errors="coerce",
+        )
+        one_year_coverage = not pd.isna(coverage_start) and coverage_start <= cutoff
+        previous_year_coverage = (
+            not pd.isna(coverage_start) and coverage_start <= previous_year_start
+        )
         events = source_rows[
             source_rows["date"].ge(cutoff)
             & (source_rows["dividend"].gt(0) | (source_rows["split_ratio"].gt(0) & source_rows["split_ratio"].ne(1)))
@@ -323,18 +336,19 @@ class DynamicMarketReport:
         ].groupby(["symbol", "date"], as_index=False).agg(
             {"dividend": "sum", "split_ratio": "prod"}
         )
-        dividend_share_factor = float(
-            self.analysis.get("corporate_actions", {})
-            .get("dividend_amount_basis_shares", {})
-            .get(self.base_market, 1)
-        )
-        if dividend_share_factor <= 0:
-            dividend_share_factor = 1.0
+        previous_events = source_rows[
+            source_rows["date"].between(previous_year_start, previous_year_end)
+            & source_rows["dividend"].gt(0)
+            & source_rows["symbol"].isin(symbols)
+        ].groupby(["symbol", "date"], as_index=False).agg({"dividend": "sum"})
         summaries = {}
         for symbol in symbols:
             rows = events[events["symbol"].eq(symbol)].sort_values("date")
             dividends = rows[rows["dividend"].gt(0)]
             splits = rows[rows["split_ratio"].gt(0) & rows["split_ratio"].ne(1)]
+            previous_dividends = previous_events[
+                previous_events["symbol"].eq(symbol)
+            ]
             split_events = []
             for _, action in splits.iterrows():
                 ratio = float(action["split_ratio"])
@@ -347,13 +361,19 @@ class DynamicMarketReport:
             summaries[symbol] = {
                 "actions_available": True,
                 "one_year_coverage": one_year_coverage,
+                "previous_year_coverage": previous_year_coverage,
                 "dividend_per_share_1y": (
-                    float(dividends["dividend"].sum()) / dividend_share_factor
+                    float(dividends["dividend"].sum())
                 ),
-                "dividend_source_basis_shares": dividend_share_factor,
-                # Normalize the CSV's configured source unit to per-share for yield.
                 "dividend_amount_1y": float(dividends["dividend"].sum()),
                 "dividend_events_1y": int(len(dividends)),
+                "dividend_per_share_previous_year": float(
+                    previous_dividends["dividend"].sum()
+                ),
+                "dividend_amount_previous_year": float(
+                    previous_dividends["dividend"].sum()
+                ),
+                "dividend_events_previous_year": int(len(previous_dividends)),
                 "split_events_1y": split_events,
             }
         self._progress(
@@ -379,9 +399,11 @@ class DynamicMarketReport:
             f"一年日线数据读取完成：返回 {len(feeds)} 个标的，耗时 {time.perf_counter() - started:.1f}s；开始计算收益和回撤。"
         )
 
-        window = int(self.analysis.get("history", {}).get("trading_days_per_year", 252))
+        window = int(self.analysis.get("history", {}).get("trading_days_per_year", 250))
         end_date = pd.Timestamp(self.trade_date)
         year_start = end_date - pd.DateOffset(years=1)
+        previous_year_start = pd.Timestamp(year=end_date.year - 1, month=1, day=1)
+        previous_year_end = pd.Timestamp(year=end_date.year - 1, month=12, day=31)
         for frame in feeds:
             if frame.empty or "symbol" not in frame or "datetime" not in frame:
                 continue
@@ -401,11 +423,22 @@ class DynamicMarketReport:
             closes = period["close"]
             full_year = len(period) >= window + 1
             year_prices = prices[prices["datetime"].ge(year_start)]
+            previous_year_prices = prices[
+                prices["datetime"].between(previous_year_start, previous_year_end)
+            ]
             average_close_available = (
                 not year_prices.empty
                 and year_prices["datetime"].min() <= year_start + pd.Timedelta(days=10)
                 and year_prices["datetime"].max() >= end_date - pd.Timedelta(days=7)
                 and len(year_prices) >= 180
+            )
+            previous_year_average_close_available = (
+                not previous_year_prices.empty
+                and previous_year_prices["datetime"].min()
+                <= previous_year_start + pd.Timedelta(days=10)
+                and previous_year_prices["datetime"].max()
+                >= previous_year_end - pd.Timedelta(days=7)
+                and len(previous_year_prices) >= 180
             )
             return_1y = closes.iloc[-1] / closes.iloc[0] - 1 if full_year else None
             drawdown = closes / closes.cummax() - 1
@@ -423,6 +456,12 @@ class DynamicMarketReport:
                     else None
                 ),
                 "average_close_sessions_1y": len(year_prices),
+                "average_close_previous_year": (
+                    float(previous_year_prices["close"].mean())
+                    if previous_year_average_close_available
+                    else None
+                ),
+                "average_close_sessions_previous_year": len(previous_year_prices),
             }
         full_year_count = sum(item["full_year_available"] for item in history.values())
         self._progress(
@@ -475,6 +514,9 @@ class DynamicMarketReport:
         action_by_symbol, action_source = self._load_corporate_actions(set(symbols))
         market_context["actions_source"] = action_source
         history_by_symbol = self._history_by_symbol(set(symbols))
+        trade_history, position_history = load_strategy_history(
+            self.base_market, self.market, symbols=symbols, cutoff_date=self.trade_date
+        )
         candidates = []
         strategy_column = self.analysis.get("categories", {}).get(
             "technical_source", "dynamic_stockdetail.STRATEGY"
@@ -500,14 +542,26 @@ class DynamicMarketReport:
                 else None
             )
             average_close_1y = history.get("average_close_1y")
+            average_close_previous_year = history.get("average_close_previous_year")
             dividend_per_share_1y = (
                 actions.get("dividend_per_share_1y")
                 if actions and actions.get("one_year_coverage")
                 else None
             )
+            dividend_per_share_previous_year = (
+                actions.get("dividend_per_share_previous_year")
+                if actions and actions.get("previous_year_coverage")
+                else None
+            )
             dividend_yield_1y = (
                 dividend_per_share_1y / average_close_1y
                 if dividend_per_share_1y is not None and average_close_1y
+                else None
+            )
+            dividend_yield_previous_year = (
+                dividend_per_share_previous_year / average_close_previous_year
+                if dividend_per_share_previous_year is not None
+                and average_close_previous_year
                 else None
             )
             report_text = self.format["email"]["text"]
@@ -519,6 +573,18 @@ class DynamicMarketReport:
                 dividend_yield_note = report_text["dividend_yield_price_incomplete"]
             else:
                 dividend_yield_note = ""
+            if not actions:
+                dividend_yield_previous_year_note = report_text["corporate_actions_missing"]
+            elif not actions.get("previous_year_coverage"):
+                dividend_yield_previous_year_note = report_text[
+                    "dividend_yield_previous_year_actions_incomplete"
+                ]
+            elif average_close_previous_year is None:
+                dividend_yield_previous_year_note = report_text[
+                    "dividend_yield_previous_year_price_incomplete"
+                ]
+            else:
+                dividend_yield_previous_year_note = ""
             split_events = actions.get("split_events_1y", []) if actions else []
             if split_events:
                 split_detail = "；".join(
@@ -530,6 +596,10 @@ class DynamicMarketReport:
                 split_status = report_text["split_no"]
             else:
                 split_status = report_text["split_unverified"]
+            current_pnl = self._number(row.get("PNL"))
+            lifetime_pnl = summarize_lifetime_position_pnl(
+                trade_history, position_history, symbol, current_pnl
+            )
             candidate = {
                 "symbol": symbol,
                 "name": str(row.get("NAME", "") or ""),
@@ -541,15 +611,20 @@ class DynamicMarketReport:
                 "pe": pe if pe is not None and pe > 0 else None,
                 "open_date": open_date,
                 "holding_days": holding_days,
-                "pnl": self._number(row.get("PNL")),
+                "pnl": current_pnl,
+                "historical_realized_pnl": lifetime_pnl.get("realized_pnl"),
+                "historical_total_pnl": lifetime_pnl.get("lifetime_pnl"),
+                "historical_pnl_missing_exit_count": lifetime_pnl.get(
+                    "missing_exit_pnl_count", 0
+                ),
                 "return_since_entry": self._number(row.get("PNL RATIO")),
-                "sortino_since_entry": self._number(row.get("SORTINO RATIO")),
-                "max_drawdown_since_entry": self._number(row.get("MAX DD")),
+                "sortino_risk_window": self._number(row.get("SORTINO RATIO")),
+                "max_drawdown_risk_window": self._number(row.get("MAX DD")),
                 "win_rate": self._number(row.get("WIN RATE")),
                 "total_pnl_ratio": self._number(row.get("TOTAL PNL RATIO")),
                 "avg_trans": self._number(row.get("AVG TRANS")),
                 "avg_days": self._number(row.get("AVG DAYS")),
-                "strategy_count": self._number(row.get("STRATEGY CNT")),
+                "strategy_switch_count": self._number(row.get("STRATEGY CNT")),
                 "return_1y": history.get("return_1y"),
                 "return_available": history.get("return_available"),
                 "max_drawdown_1y": history.get("max_drawdown_1y"),
@@ -561,15 +636,24 @@ class DynamicMarketReport:
                 "average_close_sessions_1y": history.get(
                     "average_close_sessions_1y", 0
                 ),
+                "average_close_previous_year": average_close_previous_year,
+                "average_close_sessions_previous_year": history.get(
+                    "average_close_sessions_previous_year", 0
+                ),
                 "dividend_yield_1y": dividend_yield_1y,
+                "dividend_yield_previous_year": dividend_yield_previous_year,
+                "dividend_yield_previous_year_note": dividend_yield_previous_year_note,
                 "dividend_amount_1y": (
                     actions.get("dividend_amount_1y") if actions else None
                 ),
                 "dividend_events_1y": (
                     actions.get("dividend_events_1y") if actions else None
                 ),
-                "dividend_source_basis_shares": (
-                    actions.get("dividend_source_basis_shares") if actions else None
+                "dividend_amount_previous_year": (
+                    actions.get("dividend_amount_previous_year") if actions else None
+                ),
+                "dividend_events_previous_year": (
+                    actions.get("dividend_events_previous_year") if actions else None
                 ),
                 "dividend_yield_note": dividend_yield_note,
                 "split_status_1y": split_status,
@@ -1192,24 +1276,31 @@ class DynamicMarketReport:
                     "OPEN DATE": item["open_date"],
                     "HOLDING DAYS": item["holding_days"],
                     "CURRENT PNL": item["pnl"],
+                    "HISTORICAL REALIZED PNL": item["historical_realized_pnl"],
+                    "HISTORICAL REALIZED PLUS CURRENT UNREALIZED PNL": item["historical_total_pnl"],
+                    "HISTORICAL PNL MISSING EXIT COUNT": item["historical_pnl_missing_exit_count"],
                     "PE": item["pe"],
                     "RETURN SINCE ENTRY": item["return_since_entry"],
-                    "SORTINO SINCE ENTRY": item["sortino_since_entry"],
-                    "MAX DD SINCE ENTRY": item["max_drawdown_since_entry"],
-                    "STRATEGY WIN RATE 180D": item["win_rate"],
-                    "STRATEGY TOTAL PNL RATIO 180D": item["total_pnl_ratio"],
-                    "STRATEGY AVG TRANSACTIONS 180D": item["avg_trans"],
-                    "STRATEGY AVG HOLD DAYS 180D": item["avg_days"],
-                    "STRATEGY COUNT": item["strategy_count"],
+                    "SORTINO RISK WINDOW": item["sortino_risk_window"],
+                    "MAX DD RISK WINDOW": item["max_drawdown_risk_window"],
+                    "STRATEGY WIN RATE WINDOW": item["win_rate"],
+                    "STRATEGY TOTAL PNL RATIO WINDOW": item["total_pnl_ratio"],
+                    "STRATEGY TRANSACTION RECORDS WINDOW": item["avg_trans"],
+                    "STRATEGY AVG HOLD DAYS WINDOW": item["avg_days"],
+                    "STRATEGY SWITCHES SINCE OPEN": item["strategy_switch_count"],
                     "RETURN 1Y": item["return_1y"],
                     "MAX DD 1Y": item["max_drawdown_1y"],
                     "STRATEGY TAG": item["technical_tag"],
                     "AVERAGE CLOSE 1Y": item["average_close_1y"],
                     "AVERAGE CLOSE SESSIONS 1Y": item["average_close_sessions_1y"],
                     "DIVIDEND YIELD 1Y": item["dividend_yield_1y"],
-                    "DIVIDEND AMOUNT 1Y SOURCE UNIT": item["dividend_amount_1y"],
-                    "DIVIDEND SOURCE BASIS SHARES": item["dividend_source_basis_shares"],
+                    "DIVIDEND AMOUNT 1Y PER SHARE": item["dividend_amount_1y"],
                     "DIVIDEND EVENTS 1Y": item["dividend_events_1y"],
+                    "AVERAGE CLOSE PREVIOUS YEAR": item["average_close_previous_year"],
+                    "AVERAGE CLOSE SESSIONS PREVIOUS YEAR": item["average_close_sessions_previous_year"],
+                    "DIVIDEND YIELD PREVIOUS YEAR": item["dividend_yield_previous_year"],
+                    "DIVIDEND AMOUNT PREVIOUS YEAR PER SHARE": item["dividend_amount_previous_year"],
+                    "DIVIDEND EVENTS PREVIOUS YEAR": item["dividend_events_previous_year"],
                     "SPLIT STATUS 1Y": item["split_status_1y"],
                     "SPLIT EVENTS 1Y": ";".join(
                         f"{event['date']} {event['ratio']}"
@@ -1395,6 +1486,28 @@ class DynamicMarketReport:
         if fallback_tag:
             rules_note = f"{rules_note} 无行业/基本面标签时显示兜底标签：{fallback_tag}。"
 
+        metric_definition_rows = []
+        for section, definitions in self.analysis.get("metric_definitions", {}).items():
+            metric_definition_rows.append(
+                f'<tr><td colspan="2" style="padding:6px 7px;border-bottom:1px solid {style["border"]};font-weight:bold;">'
+                f'{self._esc(section)}</td></tr>'
+            )
+            if isinstance(definitions, dict):
+                for label, definition in definitions.items():
+                    metric_definition_rows.append(
+                        "<tr>"
+                        + cell(self._esc(label), "25%")
+                        + cell(self._esc(definition))
+                        + "</tr>"
+                    )
+        metric_definitions_table = (
+            '<p style="margin:10px 0 4px;font-weight:bold;">统一指标定义</p>'
+            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+            f'style="border-collapse:collapse;margin:5px 0 10px;font-size:12px;line-height:1.45;">'
+            + "".join(metric_definition_rows)
+            + "</table>"
+        )
+
         return (
             '<div style="font-size:12px;line-height:1.5;">'
             + note_html
@@ -1402,6 +1515,7 @@ class DynamicMarketReport:
             + f'<p style="margin:8px 0 4px;font-weight:bold;">行业规则（仅生成标签）</p>'
             + rules_table
             + f'<p style="margin:4px 0;">{self._esc(rules_note)}</p>'
+            + metric_definitions_table
             + "</div>"
         )
 
@@ -1445,6 +1559,28 @@ class DynamicMarketReport:
             if value is None:
                 return item.get("dividend_yield_note") or text["missing"]
             return f"{value * 100:.2f}%"
+
+        def previous_year_dividend_yield_text(item):
+            value = item.get("dividend_yield_previous_year")
+            if value is None:
+                return item.get("dividend_yield_previous_year_note") or text["missing"]
+            return f"{value * 100:.2f}%"
+
+        def historical_realized_pnl_text(item):
+            value = item.get("historical_realized_pnl")
+            missing_exits = int(item.get("historical_pnl_missing_exit_count") or 0)
+            if value is None:
+                if missing_exits:
+                    return f"{text['missing']}（{missing_exits}笔退出记录缺少PnL）"
+                return text["missing"]
+            rendered = self._format_amount(value)
+            return f"{rendered}（{missing_exits}笔退出记录缺少PnL）" if missing_exits else rendered
+
+        def historical_total_pnl_text(item):
+            value = item.get("historical_total_pnl")
+            if value is None:
+                return text["missing"]
+            return self._format_amount(value)
 
         def industry_context_text(item):
             parts = []
@@ -1498,7 +1634,15 @@ class DynamicMarketReport:
             else:
                 available_return = self._format_pct(item.get("return_available"))
                 return_1y = email["partial_history_template"].format_map(
-                    {"sessions": item.get("history_sessions", 0), "return": available_return}
+                    {
+                        "required_sessions": int(
+                            self.analysis.get("history", {}).get(
+                                "trading_days_per_year", 250
+                            )
+                        ),
+                        "sessions": item.get("history_sessions", 0),
+                        "return": available_return,
+                    }
                 )
                 available_drawdown = item.get("max_drawdown_available")
                 if available_drawdown is not None:
@@ -1519,17 +1663,20 @@ class DynamicMarketReport:
                 (labels["open_date"], item.get("open_date") or text["missing"]),
                 (labels["holding_days"], f"{item['holding_days']} days" if item.get("holding_days") is not None else text["missing"]),
                 (labels["current_pnl"], self._format_amount(item.get("pnl"))),
+                (labels["historical_realized_pnl"], historical_realized_pnl_text(item)),
+                (labels["historical_total_pnl"], historical_total_pnl_text(item)),
                 (labels["pe"], metric(item, "pe")),
                 (labels["dividend_yield"], dividend_yield_text(item)),
+                (labels["dividend_yield_previous_year"], previous_year_dividend_yield_text(item)),
                 (labels["split_status"], item.get("split_status_1y") or text["missing"]),
                 (labels["entry_return"], self._format_pct(item.get("return_since_entry"))),
-                (labels["sortino"], metric(item, "sortino_since_entry")),
-                (labels["max_drawdown"], self._format_pct(item.get("max_drawdown_since_entry"))),
+                (labels["sortino"], metric(item, "sortino_risk_window")),
+                (labels["max_drawdown"], self._format_pct(item.get("max_drawdown_risk_window"))),
                 (labels["strategy_win_rate"], self._format_pct(item.get("win_rate"))),
                 (labels["strategy_total_return"], self._format_pct(item.get("total_pnl_ratio"))),
                 (labels["avg_trans"], metric(item, "avg_trans")),
                 (labels["avg_days"], metric(item, "avg_days", " days")),
-                (labels["strategy_count"], metric(item, "strategy_count")),
+                (labels["strategy_count"], metric(item, "strategy_switch_count")),
                 (labels["return_1y"], return_1y),
                 (drawdown_label, drawdown_1y),
             ]
