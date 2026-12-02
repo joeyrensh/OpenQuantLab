@@ -12,6 +12,7 @@ Return exactly one JSON object and no markdown or explanation, using this shape:
 Rules:
 - Choose `holdings` for questions about the active page's associated symbol universe or portfolio positions. On the Backtest page, use the completed run's selected symbol list and matching backtest logs.
 - Choose `industries` for industry/sector performance, holdings by industry, or strongest industry constituents.
+- Keep industry-rank questions in `industries` scope, including questions for the page's built-in `2 x short_term_window` rank; the local context supplies the page-specific `IND` rank separately from K-line and PNL rankings.
 - Choose `none` only when local holdings and price history cannot help answer the question.
 - Use any positive integer for `window_value`, up to 5000 trading sessions or 3650 calendar days. Do not round a requested window to a fixed preset.
 - Use `window_type: "sessions"` for a stated number of trading sessions. Map a rolling year to 250 trading sessions, and a rolling six months to about 125 sessions.

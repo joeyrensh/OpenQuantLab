@@ -1,5 +1,6 @@
 """Prepare validated local market context for free-form AI analysis queries."""
 
+import html
 import json
 import re
 from datetime import datetime, timedelta
@@ -14,6 +15,7 @@ from finance.utility.llm_client import (
     request_llm,
 )
 from finance.utility.tickerinfo import TickerInfo
+from finance.utility.toolkit import ToolKit
 
 
 _PAGE_MARKETS = {
@@ -351,6 +353,127 @@ def _load_holdings(prefix):
     )
 
 
+def _short_term_window_sessions():
+    """Read the same short-term window used to generate the stockdetail IND field."""
+    try:
+        return max(
+            1,
+            int(
+                ToolKit.get_config(
+                    "backtest_settings.window_metrics.short_term_window", default=5
+                )
+            ),
+        )
+    except (TypeError, ValueError):
+        return 5
+
+
+def _parse_industry_indicator(value):
+    """Parse stockdetail IND, e.g. Industry<span>↑3</span>/12."""
+    raw = "" if value is None or pd.isna(value) else str(value)
+    plain = html.unescape(re.sub(r"<[^>]*>", "", raw)).strip()
+    arrow = re.search(r"([↑↓])\s*(\d+)", plain)
+    rank = re.search(r"/\s*(\d+)\s*$", plain)
+    industry = re.sub(r"[↑↓]\s*\d+", "", plain)
+    industry = re.sub(r"/\s*\d+\s*$", "", industry).strip()
+    rank_index = int(rank.group(1)) if rank else None
+    rank_change = None
+    if arrow:
+        magnitude = int(arrow.group(2))
+        rank_change = magnitude if arrow.group(1) == "↑" else -magnitude
+    return {
+        "industry": industry or None,
+        "rank_index": rank_index,
+        "rank": rank_index + 1 if rank_index is not None else None,
+        "rank_change": rank_change,
+        "arrow": arrow.group(1) if arrow else None,
+    }
+
+
+def _page_industry_rank_context(prefix, holdings):
+    """Expose the page snapshot's built-in industry rank independently of PNL/K-line ranks."""
+    short_window = _short_term_window_sessions()
+    fixed_window = short_window * 2
+    if holdings.empty or "IND" not in holdings:
+        return (
+            f"The {prefix} page snapshot does not contain an IND field; "
+            "its stored fixed-window industry rank is unavailable."
+        )
+
+    grouped = {}
+    for _, row in holdings[["SYMBOL", "IND"]].iterrows():
+        parsed = _parse_industry_indicator(row.get("IND"))
+        industry = parsed["industry"]
+        if not industry:
+            continue
+        grouped.setdefault(industry, []).append((row.get("SYMBOL", ""), parsed))
+
+    if not grouped:
+        return f"No parseable industry rank is available in data/{prefix}_stockdetail.csv IND."
+
+    lines = [
+        f"Stored page-specific industry rank source: data/{prefix}_stockdetail.csv, IND field; "
+        f"short_term_window={short_window} trading sessions, built-in rank window="
+        f"{fixed_window} sessions (2 x short_term_window).",
+        "The IND suffix /N is the zero-based rank index for the 2x-window ranking; "
+        "its ordinal rank is #N+1, with #1 best. "
+        f"The arrow compares that rank index with the {short_window}-session rank at the same cutoff: "
+        "↑N means the short-window rank is N places better than the 2x-window rank; "
+        "↓N means the short-window rank is N places worse. The arrow is a relative rank gap, "
+        "not a return value or a time-series rank change.",
+        "Fixed-window industry ranking for distinct industries represented in this page's holdings snapshot:",
+    ]
+    summarized = []
+    for industry, records in grouped.items():
+        rank_indexes = [
+            item[1]["rank_index"]
+            for item in records
+            if item[1]["rank_index"] is not None
+        ]
+        changes = [
+            item[1]["rank_change"]
+            for item in records
+            if item[1]["rank_change"] is not None
+        ]
+        rank_index = rank_indexes[0] if rank_indexes else None
+        rank_conflict = len(set(rank_indexes)) > 1
+        change = changes[0] if changes else None
+        change_conflict = len(set(changes)) > 1
+        summarized.append(
+            (rank_index, industry, change, rank_conflict, change_conflict, len(records))
+        )
+
+    summarized.sort(
+        key=lambda item: (
+            item[0] is None,
+            item[0] if item[0] is not None else 0,
+            item[1],
+        )
+    )
+    for (
+        rank_index,
+        industry,
+        change,
+        rank_conflict,
+        change_conflict,
+        symbol_count,
+    ) in summarized:
+        ordinal = f"#{rank_index + 1}" if rank_index is not None else "unranked"
+        rank_note = " [conflicting IND ranks in snapshot]" if rank_conflict else ""
+        if change is None:
+            change_text = "short_vs_2x_rank_gap=n/a"
+        else:
+            arrow = "↑" if change > 0 else "↓"
+            change_text = f"short_vs_2x_rank_gap={change:+d} ({arrow}{abs(change)})"
+        if change_conflict:
+            change_text += " [conflicting IND arrows in snapshot]"
+        lines.append(
+            f"- {ordinal} {industry}{rank_note} | {change_text} | "
+            f"held_symbols={symbol_count}"
+        )
+    return "\n".join(lines)
+
+
 def _date_key(value):
     if value is None or pd.isna(value):
         return ""
@@ -510,7 +633,7 @@ def _fmt_number(value):
 
 
 def _holdings_context(
-    prefix, market, holdings, trade_date, plan, top_n, selected_symbol
+    prefix, market, holdings, trade_date, plan, top_n, selected_symbol, query=""
 ):
     if holdings.empty:
         return f"No current holdings snapshot is available for {prefix}_stockdetail.csv."
@@ -520,7 +643,9 @@ def _holdings_context(
         if "OPEN DATE" in holdings
         else {}
     )
-    returns = _load_returns(market, holdings["SYMBOL"].tolist(), trade_date, plan, open_dates)
+    returns = _load_returns(
+        market, holdings["SYMBOL"].tolist(), trade_date, plan, open_dates
+    )
     merged = holdings.merge(returns, left_on="SYMBOL", right_on="symbol", how="left")
     merged = merged.sort_values("return_pct", ascending=False, na_position="last")
     label = _window_label(plan)
@@ -530,6 +655,8 @@ def _holdings_context(
         f"Price metric: corporate-action-adjusted K-line return for {label}, as of {trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}.",
         "Ranking uses historical adjusted closes, never the snapshot PNL. OPEN DATE is shown to distinguish the current holding tenure from the requested security-price window.",
     ]
+    if re.search(r"行业|板块|industr(?:y|ies)|sector", str(query or ""), re.I):
+        lines.extend(["", _page_industry_rank_context(prefix, holdings)])
     complete = merged[merged["window_complete"].eq(True)]
     lines.append(f"Top {min(top_n, len(complete))} holdings with complete history:")
     for _, row in complete.head(top_n).iterrows():
@@ -862,9 +989,11 @@ def _industry_context(
         else f"data/{prefix}_stockdetail.csv"
     )
     industry_rank_description = (
-        "Separate metric: backtest open-position industry PNL rank uses summed position PNL; selected input-universe membership is ranked by symbol count."
+        "Separate metric: backtest open-position industry rank here uses summed position PNL only; "
+        "selected input-universe membership is ranked by symbol count. Neither is a price-return rank."
         if is_backtest
-        else "Separate metric: current holdings industry PNL rank is ordered by summed snapshot PNL; it is not the price-return rank above."
+        else "Separate metric: current holdings industry rank here uses summed snapshot PNL only; "
+        "it is neither the stored IND fixed-window rank nor the K-line price-return rank above."
     )
     lines = [
         f"Sources: {market}stockinfo/industry.csv, adjusted daily K-lines, latest stock_{trade_date}.csv, and {holdings_source}.",
@@ -971,20 +1100,20 @@ def _industry_context(
         if not held_rank.empty:
             if is_backtest:
                 if has_backtest_positions:
-                    lines.append("Current backtest open-position industry PNL ranking (top 10):")
+                    lines.append("Separate backtest open-position snapshot-PNL ranking, not a price-return rank (top 10):")
                     for _, row in held_rank.head(10).iterrows():
                         lines.append(
                             f"- #{row['holding_rank']} {row['industry']} | summed PNL={_fmt_number(row['holding_pnl'])} "
                             f"| symbols={row['held_symbols']} | mean PNL ratio={_fmt_pct(row['avg_holding_pnl_ratio'])}"
                         )
                 else:
-                    lines.append("Selected backtest input-universe industry membership (top 10):")
+                    lines.append("Separate selected backtest input-universe membership by symbol count (top 10):")
                     for _, row in held_rank.head(10).iterrows():
                         lines.append(
                             f"- #{row['holding_rank']} {row['industry']} | selected symbols={row['held_symbols']}"
                         )
             else:
-                lines.append("Current holdings industry PNL ranking (top 10):")
+                lines.append("Separate current holdings snapshot-PNL ranking, not a price-return rank (top 10):")
                 for _, row in held_rank.head(10).iterrows():
                     lines.append(
                         f"- #{row['holding_rank']} {row['industry']} | summed PNL={_fmt_number(row['holding_pnl'])} "
@@ -1035,6 +1164,25 @@ def _requested_window_plans(query, base_plan):
         if re.search(expression, query, re.I):
             windows.append((window_type, window_value))
 
+    # The dashboard's industry IND field uses the configured 2x short-term window.
+    # Interpret a matching unqualified day count as that fixed trading-session window
+    # so "industry rank over the last 10 days" uses the stored rank when configured at 5.
+    fixed_industry_window = _short_term_window_sessions() * 2
+    is_industry_query = bool(
+        re.search(r"行业|板块|industr(?:y|ies)|sector", query, re.I)
+    )
+    if is_industry_query:
+        windows = [
+            (
+                "sessions"
+                if window_type == "calendar_days"
+                and window_value == fixed_industry_window
+                else window_type,
+                window_value,
+            )
+            for window_type, window_value in windows
+        ]
+
     unique_windows = list(dict.fromkeys(windows))
     if not unique_windows:
         return [dict(base_plan)]
@@ -1059,20 +1207,25 @@ def _industry_context_for_query(
     is_backtest=False,
     backtest_symbols=None,
 ):
-    contexts = [
-        _industry_context(
-            market,
-            prefix,
-            holdings,
-            trade_date,
-            window_plan,
-            window_plan["top_n"],
-            is_backtest=is_backtest,
-            backtest_symbols=backtest_symbols,
-            query=query,
-        )
-        for window_plan in _requested_window_plans(query, plan)
-    ]
+    contexts = []
+    if not is_backtest:
+        contexts.append(_page_industry_rank_context(prefix, holdings))
+    contexts.extend(
+        [
+            _industry_context(
+                market,
+                prefix,
+                holdings,
+                trade_date,
+                window_plan,
+                window_plan["top_n"],
+                is_backtest=is_backtest,
+                backtest_symbols=backtest_symbols,
+                query=query,
+            )
+            for window_plan in _requested_window_plans(query, plan)
+        ]
+    )
     if selected_symbol:
         contexts.append(f"Selected table symbol: {selected_symbol}.")
     return "\n\n".join(contexts)
@@ -1174,6 +1327,7 @@ def run_custom_query(
                         plan,
                         plan["top_n"],
                         selected_symbol,
+                        query,
                     )
                 else:
                     data_context = _industry_context_for_query(
