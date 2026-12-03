@@ -1419,7 +1419,7 @@ input[type="radio"]:checked::before {
     overflow-y: auto;
     box-sizing: border-box;
     resize: none;
-    padding: 0 5px;
+    padding: 5px 0;
     border: 0 !important;
     border-radius: 0 !important;
     background: transparent;
@@ -1565,6 +1565,10 @@ input[type="radio"]:checked::before {
 #page-content .ai-summary-prompt-editor {
     margin: 8px 5px 0;
     color: var(--text-color);
+}
+
+#page-content .ai-summary-prompt-text {
+    padding: 5px 0;
 }
 
 #page-content .ai-summary-prompt-editor summary {

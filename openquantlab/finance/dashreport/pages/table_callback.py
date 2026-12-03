@@ -186,7 +186,7 @@ def _render_ai_summary(summary):
                         className="ai-summary-prompt-label",
                     ),
                     html.Div(
-                        f" {prompt}",
+                        f"{prompt}",
                         className="ai-summary-prompt-text",
                     ),
                 ],
@@ -746,7 +746,7 @@ class TableCallback:
                     timeout_text = (
                         "⚠️ Analysis timed out; please check and try again.\n\n"
                         f"Submitted Prompt (summary):\n"
-                        f" {(task_data or {}).get('prompt_summary', '')}"
+                        f"{(task_data or {}).get('prompt_summary', '')}"
                     )
                     return (
                         _render_ai_summary({"body": timeout_text}),
