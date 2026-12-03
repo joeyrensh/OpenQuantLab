@@ -491,10 +491,16 @@ class PageLayout:
   }
 }
 </style>"""
+        mathjax_script = (
+            '<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js"></script>'
+            if report_available
+            else ""
+        )
         head_end = report_html.lower().find("</head>")
         if head_end >= 0:
             report_html = (
                 report_html[:head_end]
+                + mathjax_script
                 + dark_theme_styles
                 + report_html[head_end:]
             )
@@ -503,6 +509,7 @@ class PageLayout:
             insert_at = body_start if body_start >= 0 else 0
             report_html = (
                 report_html[:insert_at]
+                + mathjax_script
                 + dark_theme_styles
                 + report_html[insert_at:]
             )

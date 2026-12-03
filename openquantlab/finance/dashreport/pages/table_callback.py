@@ -62,6 +62,7 @@ _AI_STOCK_SECTION_RE = re.compile(
 
 _AI_MARKDOWN_PROTECTED_RE = re.compile(
     r"`{1,3}[^`]*?`{1,3}"
+    r"|\$\$.*?\$\$|\\\[.*?\\\]|\\\([^\n]*?\\\)"
     r"|!?\[[^\]]*\]\([^)]*\)"
     r"|https?://[^\s)]+"
     r"|\*\*[^*\n]+\*\*|__[^_\n]+__"
@@ -140,6 +141,7 @@ def _markdown_component(text):
         _bold_markdown_numeric_tokens(text),
         className="ai-summary-response",
         link_target="_blank",
+        mathjax=True,
         dangerously_allow_html=False,
     )
 
