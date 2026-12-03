@@ -14,6 +14,7 @@ from finance.utility.llm_client import (
     load_llm_prompt,
     request_llm,
 )
+from finance.utility.market_report import DynamicMarketReport
 from finance.utility.portfolio_metrics import (
     format_metric_definitions,
     load_metric_analysis,
@@ -33,6 +34,9 @@ _PAGE_MARKETS = {
 }
 _WINDOW_TYPES = {"sessions", "calendar_days", "year_to_date", "since_open_date"}
 _TOP_N_WORDS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_DIVIDEND_YIELD_QUERY_RE = re.compile(
+    r"股息率|股利率|股息收益率|dividend\s+yield", re.I
+)
 
 
 def _infer_top_n(query):
@@ -200,6 +204,56 @@ def _latest_trade_date(market, requested_date=None):
             )
         return max(eligible)
     return max(dates)
+
+
+def _dividend_yield_context(market, trade_date, selected_symbol, query=""):
+    """Build selected-symbol dividend-yield context with Market Report's calculator."""
+    symbol = str(selected_symbol or "").strip().upper()
+    if not symbol and market == "cn":
+        match = re.search(r"\b(?:SH|SZ|BJ)\d{6}\b", str(query or ""), re.I)
+        symbol = match.group(0).upper() if match else ""
+    if not symbol:
+        return (
+            "A dividend-yield calculation was requested, but no selected symbol was "
+            "provided. Ask the user to select the stock's Name cell first."
+        )
+
+    report = DynamicMarketReport(market, trade_date)
+    metrics = report.dividend_yield_context([symbol]).get(symbol, {})
+    as_of = pd.Timestamp(trade_date)
+    rolling_start = as_of - pd.DateOffset(years=1)
+    previous_year_start = pd.Timestamp(year=as_of.year - 1, month=1, day=1)
+    previous_year_end = pd.Timestamp(year=as_of.year - 1, month=12, day=31)
+
+    def number(value):
+        return "unverified" if value is None or pd.isna(value) else f"{value:,.4f}"
+
+    def percent(value):
+        return "unverified" if value is None or pd.isna(value) else f"{value:.2%}"
+
+    actions_path = (
+        f"{market}stockinfo/{market}_stock_actions_history.csv"
+    )
+    lines = [
+        f"Local dividend-yield calculation for {symbol}, as of {as_of:%Y-%m-%d}.",
+        f"Corporate-action source: {actions_path} (loaded source: {metrics.get('actions_source') or 'unavailable'}).",
+        "Dividend amounts in the actions CSV are already per share; do not divide by 10.",
+        "Market Report's exact formula: dividend yield = per-share cash dividends in the period / arithmetic mean of adjusted daily closes in the same period.",
+        f"Trailing one-year window (inclusive): {rolling_start:%Y-%m-%d} through {as_of:%Y-%m-%d}; "
+        f"cash dividends/share={number(metrics.get('dividend_amount_1y'))}; "
+        f"adjusted average close={number(metrics.get('average_close_1y'))}; "
+        f"dividend yield={percent(metrics.get('dividend_yield_1y'))}; "
+        f"action coverage={'complete' if metrics.get('one_year_coverage') else 'incomplete'}, "
+        f"price sessions={metrics.get('average_close_sessions_1y', 0)}.",
+        f"Previous calendar-year window (inclusive): {previous_year_start:%Y-%m-%d} through {previous_year_end:%Y-%m-%d}; "
+        f"cash dividends/share={number(metrics.get('dividend_amount_previous_year'))}; "
+        f"adjusted average close={number(metrics.get('average_close_previous_year'))}; "
+        f"dividend yield={percent(metrics.get('dividend_yield_previous_year'))}; "
+        f"action coverage={'complete' if metrics.get('previous_year_coverage') else 'incomplete'}, "
+        f"price sessions={metrics.get('average_close_sessions_previous_year', 0)}.",
+        "The supplied local yield values are authoritative. If either is unverified, explain which input coverage is incomplete; do not replace it with a public/web estimate.",
+    ]
+    return "\n".join(lines)
 
 
 def _parse_backtest_symbols(value):
@@ -1876,17 +1930,35 @@ def run_custom_query(
         if on_progress:
             on_progress(message)
 
-    emit("Planning a local data query…")
-    try:
-        planner_prompt = load_llm_prompt(
-            "custom_query_plan", query=query, page_context=page_context
-        )
-        raw_plan = request_llm(get_llm_settings("custom_query_plan"), planner_prompt)
-        plan = _parse_plan(raw_plan, query)
-    except Exception:
-        plan = _fallback_plan(query)
-        emit("Query planning used local fallback rules.")
-    if plan["scope"] == "none":
+    is_dividend_yield_query = bool(_DIVIDEND_YIELD_QUERY_RE.search(str(query or "")))
+    if is_dividend_yield_query:
+        emit("Using the local Market Report dividend-yield calculation…")
+    else:
+        emit("Planning a local data query…")
+        try:
+            planner_prompt = load_llm_prompt(
+                "custom_query_plan", query=query, page_context=page_context
+            )
+            raw_plan = request_llm(get_llm_settings("custom_query_plan"), planner_prompt)
+            plan = _parse_plan(raw_plan, query)
+        except Exception:
+            plan = _fallback_plan(query)
+            emit("Query planning used local fallback rules.")
+
+    if is_dividend_yield_query:
+        try:
+            trade_date = _latest_trade_date(
+                market, query_context.get("date") if is_backtest else None
+            )
+            data_context = _dividend_yield_context(
+                market, trade_date, selected_symbol, query
+            )
+        except Exception as exc:
+            data_context = (
+                f"Local dividend-yield retrieval failed ({type(exc).__name__}: {exc}). "
+                "Do not substitute a web estimate."
+            )
+    elif plan["scope"] == "none":
         data_context = "No local holdings or price data was requested by the query plan."
     else:
         emit("Loading this page's associated portfolio and market data…")

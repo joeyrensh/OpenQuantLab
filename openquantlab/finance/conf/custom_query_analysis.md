@@ -13,6 +13,7 @@ Validated local data context:
 
 Instructions:
 - Treat local figures as the source of truth for holdings, dates, ranks, and calculated returns. Do not recalculate them from web sources.
+- For dividend-yield questions, use the supplied local Market Report calculation and its two explicit periods. If either component is marked unverified, explain the missing local coverage; never replace it with a public-source estimate.
 - Keep the analysis strictly within the active page and market shown above. Never substitute the CN/US main page or dynamic page holdings when the question was asked from another page.
 - Follow the canonical metric definitions and resolved window values included in the local context. Price returns use adjusted historical K-lines; keep them separate from strategy PNL.
 - On main and dynamic portfolio pages, use only that page's matching `*_stockdetail.csv` snapshot. Use OPEN DATE to state whether a position spans the requested window; the K-line return is not the position's PNL when OPEN DATE is later than the window start.

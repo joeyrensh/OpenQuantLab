@@ -279,18 +279,8 @@ class DynamicMarketReport:
         """Load one-year dividend and split events using the report's data units."""
         market_dir = FINANCE_ROOT / f"{self.base_market}stockinfo"
         as_of = pd.Timestamp(self.trade_date)
-        versioned = []
-        for path in market_dir.glob(f"{self.base_market}_stock_actions_history_*.csv"):
-            match = re.search(r"_(\d{8})$", path.stem)
-            if match and match.group(1) <= self.ticker_trade_date:
-                versioned.append((match.group(1), path))
-        source_path = max(versioned, default=(None, None), key=lambda item: item[0])[1]
-        if source_path is None and not list(
-            market_dir.glob(f"{self.base_market}_stock_actions_history_*.csv")
-        ):
-            fallback = market_dir / f"{self.base_market}_stock_actions_history.csv"
-            source_path = fallback if fallback.exists() else None
-        if source_path is None:
+        source_path = market_dir / f"{self.base_market}_stock_actions_history.csv"
+        if not source_path.exists():
             self._progress("没有找到报告日期可用的公司行动历史文件。")
             return {}, None
 
@@ -377,27 +367,32 @@ class DynamicMarketReport:
                 "split_events_1y": split_events,
             }
         self._progress(
-            f"近一年分红/拆并股信息读取完成：版本 {source_path.name}，覆盖标的 {len(summaries)} 只。"
+            f"近一年分红/拆并股信息读取完成：来源 {source_path.name}，覆盖标的 {len(summaries)} 只。"
         )
         return summaries, source_path.name
 
-    def _history_by_symbol(self, symbols):
+    def _history_by_symbol(self, symbols, emit_progress=True):
         """Use TickerInfo's forward-adjusted daily feed and exclude its mock bar."""
         history = {}
         if not symbols:
             return history
         started = time.perf_counter()
-        self._progress(f"开始读取 {len(symbols)} 只标的一年复权日线数据。")
+        if emit_progress:
+            self._progress(f"开始读取 {len(symbols)} 只标的一年复权日线数据。")
         try:
-            feeds = TickerInfo(self.ticker_trade_date, self.market).get_backtrader_data_feed()
-        except Exception as exc:
-            self._progress(
-                f"一年日线数据读取失败，耗时 {time.perf_counter() - started:.1f}s：{exc}"
+            feeds = TickerInfo(self.ticker_trade_date, self.market).get_backtrader_data_feed_testonly(
+                list(symbols)
             )
+        except Exception as exc:
+            if emit_progress:
+                self._progress(
+                    f"一年日线数据读取失败，耗时 {time.perf_counter() - started:.1f}s：{exc}"
+                )
             return history
-        self._progress(
-            f"一年日线数据读取完成：返回 {len(feeds)} 个标的，耗时 {time.perf_counter() - started:.1f}s；开始计算收益和回撤。"
-        )
+        if emit_progress:
+            self._progress(
+                f"一年日线数据读取完成：返回 {len(feeds)} 个标的，耗时 {time.perf_counter() - started:.1f}s；开始计算收益和回撤。"
+            )
 
         window = int(self.analysis.get("history", {}).get("trading_days_per_year", 250))
         end_date = pd.Timestamp(self.trade_date)
@@ -464,10 +459,75 @@ class DynamicMarketReport:
                 "average_close_sessions_previous_year": len(previous_year_prices),
             }
         full_year_count = sum(item["full_year_available"] for item in history.values())
-        self._progress(
-            f"一年行情指标计算完成：有行情 {len(history)}/{len(symbols)} 只，其中完整一年 {full_year_count} 只，其余按可用区间计算回撤；耗时 {time.perf_counter() - started:.1f}s。"
-        )
+        if emit_progress:
+            self._progress(
+                f"一年行情指标计算完成：有行情 {len(history)}/{len(symbols)} 只，其中完整一年 {full_year_count} 只，其余按可用区间计算回撤；耗时 {time.perf_counter() - started:.1f}s。"
+            )
         return history
+
+    def _dividend_yield_metrics(self, actions, history):
+        """Calculate both dividend yields with the report's canonical windows."""
+        actions = actions or {}
+        history = history or {}
+        dividend_per_share_1y = (
+            actions.get("dividend_per_share_1y")
+            if actions.get("one_year_coverage")
+            else None
+        )
+        dividend_per_share_previous_year = (
+            actions.get("dividend_per_share_previous_year")
+            if actions.get("previous_year_coverage")
+            else None
+        )
+        average_close_1y = history.get("average_close_1y")
+        average_close_previous_year = history.get("average_close_previous_year")
+        return {
+            "dividend_per_share_1y": dividend_per_share_1y,
+            "dividend_per_share_previous_year": dividend_per_share_previous_year,
+            "average_close_1y": average_close_1y,
+            "average_close_previous_year": average_close_previous_year,
+            "dividend_yield_1y": (
+                dividend_per_share_1y / average_close_1y
+                if dividend_per_share_1y is not None and average_close_1y
+                else None
+            ),
+            "dividend_yield_previous_year": (
+                dividend_per_share_previous_year / average_close_previous_year
+                if dividend_per_share_previous_year is not None
+                and average_close_previous_year
+                else None
+            ),
+            "one_year_coverage": bool(actions.get("one_year_coverage")),
+            "previous_year_coverage": bool(actions.get("previous_year_coverage")),
+            "dividend_amount_1y": actions.get("dividend_amount_1y"),
+            "dividend_amount_previous_year": actions.get(
+                "dividend_amount_previous_year"
+            ),
+            "dividend_events_1y": actions.get("dividend_events_1y"),
+            "dividend_events_previous_year": actions.get(
+                "dividend_events_previous_year"
+            ),
+            "average_close_sessions_1y": history.get(
+                "average_close_sessions_1y"
+            ),
+            "average_close_sessions_previous_year": history.get(
+                "average_close_sessions_previous_year"
+            ),
+            "actions_source": actions.get("actions_source"),
+        }
+
+    def dividend_yield_context(self, symbols):
+        """Return the same local dividend-yield calculations used by the report."""
+        symbols = {str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()}
+        action_by_symbol, source = self._load_corporate_actions(symbols)
+        history_by_symbol = self._history_by_symbol(symbols, emit_progress=False)
+        return {
+            symbol: self._dividend_yield_metrics(
+                {**action_by_symbol.get(symbol, {}), "actions_source": source},
+                history_by_symbol.get(symbol, {}),
+            )
+            for symbol in symbols
+        }
 
     def _load_candidates(self):
         started = time.perf_counter()
@@ -541,29 +601,19 @@ class DynamicMarketReport:
                 if not pd.isna(open_timestamp)
                 else None
             )
-            average_close_1y = history.get("average_close_1y")
-            average_close_previous_year = history.get("average_close_previous_year")
-            dividend_per_share_1y = (
-                actions.get("dividend_per_share_1y")
-                if actions and actions.get("one_year_coverage")
-                else None
-            )
-            dividend_per_share_previous_year = (
-                actions.get("dividend_per_share_previous_year")
-                if actions and actions.get("previous_year_coverage")
-                else None
-            )
-            dividend_yield_1y = (
-                dividend_per_share_1y / average_close_1y
-                if dividend_per_share_1y is not None and average_close_1y
-                else None
-            )
-            dividend_yield_previous_year = (
-                dividend_per_share_previous_year / average_close_previous_year
-                if dividend_per_share_previous_year is not None
-                and average_close_previous_year
-                else None
-            )
+            dividend_metrics = self._dividend_yield_metrics(actions, history)
+            average_close_1y = dividend_metrics["average_close_1y"]
+            average_close_previous_year = dividend_metrics[
+                "average_close_previous_year"
+            ]
+            dividend_per_share_1y = dividend_metrics["dividend_per_share_1y"]
+            dividend_per_share_previous_year = dividend_metrics[
+                "dividend_per_share_previous_year"
+            ]
+            dividend_yield_1y = dividend_metrics["dividend_yield_1y"]
+            dividend_yield_previous_year = dividend_metrics[
+                "dividend_yield_previous_year"
+            ]
             report_text = self.format["email"]["text"]
             if not actions:
                 dividend_yield_note = report_text["corporate_actions_missing"]
