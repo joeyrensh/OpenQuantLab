@@ -15,6 +15,7 @@ from dash import (
     ctx,
     ALL,
     callback_context,
+    dcc,
 )
 from flask import session
 from finance.dashreport.data_loader import ReportDataLoader
@@ -54,50 +55,116 @@ _AI_NUMBER_RE = re.compile(
     r"|(?:[+-]\s*)?(?:[$¥￥€£]\s*)?\d[\d,]*(?:\.\d+)?(?:%|‰)?"
 )
 _AI_STOCK_CODE_RE = re.compile(r"[A-Z]{1,5}\d{4,8}")
+_AI_STOCK_SECTION_RE = re.compile(
+    r"^\s*(?:\*\*)?[【\[](?P<label>[^】\]]+)[】\]](?:\*\*)?\s*(?P<content>.*)$"
+)
 
 
-def _bold_numeric_tokens(text):
-    """Build safe Dash children, emphasizing dates and numeric values."""
+_AI_MARKDOWN_PROTECTED_RE = re.compile(
+    r"`{1,3}[^`]*?`{1,3}"
+    r"|!?\[[^\]]*\]\([^)]*\)"
+    r"|https?://[^\s)]+"
+    r"|\*\*[^*\n]+\*\*|__[^_\n]+__"
+    r"|(?<!\*)\*(?!\*)[^*\n]+\*(?!\*)"
+    r"|(?<!_)_(?!_)[^_\n]+_(?!_)"
+)
+
+
+def _bold_markdown_numeric_tokens(text):
+    """Emphasize visible numeric text without changing Markdown syntax or URLs."""
     text = str(text or "")
-    children = []
+
+    def emphasize(segment):
+        parts = []
+        cursor = 0
+        for match in _AI_NUMBER_RE.finditer(segment):
+            start, end = match.span()
+            token = match.group()
+            if (
+                not segment[:start].strip()
+                and re.match(r"\d{1,9}[.)]\s", segment[start:])
+            ):
+                # Preserve Markdown ordered-list markers such as `1.` and `2)`.
+                continue
+            word_start = start
+            while (
+                word_start > 0
+                and segment[word_start - 1].isascii()
+                and segment[word_start - 1].isalnum()
+            ):
+                word_start -= 1
+            word_end = end
+            while (
+                word_end < len(segment)
+                and segment[word_end].isascii()
+                and segment[word_end].isalnum()
+            ):
+                word_end += 1
+            if _AI_STOCK_CODE_RE.fullmatch(segment[word_start:word_end]):
+                continue
+            parts.extend((segment[cursor:start], f"**{token}**"))
+            cursor = end
+        parts.append(segment[cursor:])
+        return "".join(parts)
+
+    parts = []
     cursor = 0
-
-    for match in _AI_NUMBER_RE.finditer(text):
-        start, end = match.span()
-        token = match.group()
-
-        # Keep exchange-prefixed numeric stock codes such as SH603338 as identifiers.
-        word_start = start
-        while (
-            word_start > 0
-            and text[word_start - 1].isascii()
-            and text[word_start - 1].isalnum()
-        ):
-            word_start -= 1
-        word_end = end
-        while (
-            word_end < len(text)
-            and text[word_end].isascii()
-            and text[word_end].isalnum()
-        ):
-            word_end += 1
-        if _AI_STOCK_CODE_RE.fullmatch(text[word_start:word_end]):
+    in_fenced_code = False
+    for line in text.splitlines(keepends=True):
+        fence = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if in_fenced_code or fence:
+            parts.append(line)
+            if fence:
+                in_fenced_code = not in_fenced_code
+            cursor += len(line)
             continue
 
-        if start > cursor:
-            children.append(text[cursor:start])
-        children.append(html.Strong(token))
-        cursor = end
+        line_end = cursor + len(line)
+        line_text = text[cursor:line_end]
+        line_parts = []
+        line_cursor = 0
+        for protected in _AI_MARKDOWN_PROTECTED_RE.finditer(line_text):
+            line_parts.append(emphasize(line_text[line_cursor:protected.start()]))
+            line_parts.append(protected.group())
+            line_cursor = protected.end()
+        line_parts.append(emphasize(line_text[line_cursor:]))
+        parts.append("".join(line_parts))
+        cursor = line_end
+    if not text:
+        return text
+    return "".join(parts)
 
-    if cursor < len(text):
-        children.append(text[cursor:])
-    return children or text
+
+def _markdown_component(text):
+    return dcc.Markdown(
+        _bold_markdown_numeric_tokens(text),
+        className="ai-summary-response",
+        link_target="_blank",
+        dangerously_allow_html=False,
+    )
+
+
+def _stock_analysis_markdown(text):
+    """Turn the default analysis' bracketed section labels into compact headings."""
+    rendered_lines = []
+    for line in str(text or "").splitlines():
+        match = _AI_STOCK_SECTION_RE.match(line)
+        if not match:
+            rendered_lines.append(line)
+            continue
+
+        label = match.group("label").strip()
+        content = match.group("content").strip()
+        rendered_lines.extend((f"### {label}", ""))
+        if content:
+            rendered_lines.append(content)
+    return "\n".join(rendered_lines)
 
 
 def _render_ai_summary(summary):
-    """Render summary text as safe components, bolding only the analysis body."""
+    """Render the analysis body as safe Markdown, bolding visible numeric values."""
     if not isinstance(summary, dict):
-        return html.Div(str(summary or ""), className="ai-summary-response")
+        return _markdown_component(str(summary or ""))
 
     children = []
     header = summary.get("header")
@@ -107,9 +174,9 @@ def _render_ai_summary(summary):
     if header:
         children.append(html.Div(header, className="ai-summary-stock-header"))
     if body:
-        children.append(
-            html.Div(_bold_numeric_tokens(body), className="ai-summary-response")
-        )
+        if header:
+            body = _stock_analysis_markdown(body)
+        children.append(_markdown_component(body))
     if prompt:
         children.append(
             html.Div(
