@@ -1706,17 +1706,6 @@ def _requests_selected_industry_peers(query, selected_symbol):
     )
 
 
-def _requests_peer_outperformance(query):
-    return bool(
-        re.search(
-            r"(?:强于|优于|跑赢|超过|胜过|表现更好).{0,12}"
-            r"(?:本股票|本股|所选股票|选中股票|当前股票|该股票|该股|selected stock)",
-            str(query or ""),
-            re.I,
-        )
-    )
-
-
 def _configured_peer_research_limit():
     configured = get_llm_feature_settings("custom_query").get(
         "peer_research_limit", 10
@@ -1738,7 +1727,6 @@ def _selected_industry_peer_context(
     trade_date,
     top_n=None,
     research_limit=10,
-    query="",
 ):
     """Provide local peer returns and a bounded list for web-based fundamental research."""
     if not selected_symbol:
@@ -1774,15 +1762,9 @@ def _selected_industry_peer_context(
         if not selected_rows.empty and pd.notna(selected_rows.iloc[0]["return_pct"])
         else None
     )
+    selected_snapshot = peer_rows[peer_rows["symbol"].eq(selected_key)]
+    selected_snapshot = selected_snapshot.iloc[0] if not selected_snapshot.empty else None
     peer_candidates = complete_rows[~complete_rows["symbol"].eq(selected_key)].copy()
-    compare_outperformance = _requests_peer_outperformance(query)
-    if compare_outperformance:
-        if selected_return is None:
-            peer_candidates = peer_candidates.iloc[0:0]
-        else:
-            peer_candidates = peer_candidates[
-                peer_candidates["return_pct"].gt(selected_return)
-            ]
     peer_candidates.sort_values("return_pct", ascending=False, inplace=True)
     eligible_count = len(peer_candidates)
     candidate_limit = top_n if top_n is not None else research_limit
@@ -1794,7 +1776,8 @@ def _selected_industry_peer_context(
         f"Selected-symbol industry peer comparison: {selected_key} → {industry}; "
         f"current industry.csv membership={len(members)} symbols; "
         f"complete adjusted-K-line windows={complete_count}/{len(members)}; "
-        f"partial or unavailable windows={incomplete_count}.",
+        f"partial or unavailable windows={incomplete_count}; "
+        f"complete-window peers excluding selected stock={eligible_count}.",
         f"Peer data files: {market}stockinfo/industry.csv for current membership; "
         f"{market}stockinfo/stock_*.csv for daily bars; "
         f"{market}stockinfo/{market}_stock_actions_history.csv for corporate-action adjustment; "
@@ -1808,27 +1791,30 @@ def _selected_industry_peer_context(
         "verify those with dated financial disclosures or other cited sources.",
         f"Selected stock complete-window adjusted return: "
         f"{_fmt_pct(selected_return) if selected_return is not None else 'unavailable'}.",
+        (
+            f"Selected stock latest snapshot: {selected_snapshot.get('name', '')} "
+            f"| close={_fmt_number(selected_snapshot.get('close'))} "
+            f"| PE={_fmt_number(selected_snapshot.get('pe'))} "
+            f"| market_cap={_fmt_number(selected_snapshot.get('total_value'))}."
+            if selected_snapshot is not None
+            else "Selected stock latest snapshot fields are unavailable."
+        ),
     ]
-    if compare_outperformance:
-        lines.append(
-            "Local screen: only peers with a complete requested-window return above the selected stock "
-            "are eligible for fundamental web research."
-        )
-    else:
-        lines.append(
-            "Local screen: peers with complete requested-window returns are ranked by adjusted return; "
-            "the selected symbol is excluded from peer candidates."
-        )
+    lines.append(
+        "Local screen: all mapped members were calculated; complete-window peers are ranked by adjusted return, "
+        "and the selected symbol is excluded. Do not prefilter peers based on whether they beat the selected stock; "
+        "compare that condition in the answer."
+    )
     limit_label = "explicit user-requested TOP_N" if top_n is not None else "configured default"
     lines.append(
         f"Fundamental web-research candidates: {len(candidates)}/{eligible_count}; "
         f"limit={candidate_limit} ({limit_label}). All mapped members were included in local K-line calculations, "
         "but only the listed candidates are supplied for web-based fundamental verification."
     )
-    if compare_outperformance and selected_return is None:
+    if selected_return is None:
         lines.append(
-            "The selected stock has no complete requested-window return, so a reliable local outperformance "
-            "screen cannot be made and no peer is selected for this combined comparison."
+            "The selected stock has no complete requested-window return, so peer returns cannot be compared "
+            "against it reliably; the listed peer candidates are still ranked against each other."
         )
     if eligible_count > len(candidates):
         lines.append(
@@ -2354,7 +2340,6 @@ def _industry_context(
         trade_date,
         top_n=top_n,
         research_limit=_configured_peer_research_limit(),
-        query=query,
     ) if peer_comparison_requested else []
     if peer_comparison_requested:
         return "\n".join(peer_context)
