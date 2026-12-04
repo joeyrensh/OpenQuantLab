@@ -33,6 +33,22 @@ _PAGE_MARKETS = {
     "us_dynamic": "us",
 }
 _WINDOW_TYPES = {"sessions", "calendar_days", "year_to_date", "since_open_date"}
+_STRATEGY_SOURCES = {"active_page", "main", "dynamic", "backtest"}
+_DATA_SOURCES = {
+    "holdings_snapshot",
+    "strategy_history",
+    "industry_map",
+    "market_history",
+    "corporate_actions",
+    "industry_rank",
+    "industry_performance",
+}
+_QUERY_OPERATIONS = {
+    "standard",
+    "position_pnl",
+    "dividend_yield",
+    "industry_membership_difference",
+}
 _TOP_N_WORDS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _DIVIDEND_YIELD_QUERY_RE = re.compile(
     r"股息率|股利率|股息收益率|dividend\s+yield", re.I
@@ -112,7 +128,63 @@ def _infer_window(query):
     return "sessions", 10
 
 
-def _parse_plan(text, query):
+def _infer_operation(query):
+    query = str(query or "")
+    if _DIVIDEND_YIELD_QUERY_RE.search(query):
+        return "dividend_yield"
+    asks_industry_difference = bool(
+        re.search(r"行业|板块|industry|sector", query, re.I)
+        and re.search(r"未|没有|从未|未曾|不曾|never|no\s+", query, re.I)
+        and re.search(r"买入|开仓|成交|buy|opening", query, re.I)
+    )
+    if asks_industry_difference:
+        return "industry_membership_difference"
+    if re.search(
+        r"持仓.{0,10}(?:收益|盈亏|PNL|P&L)|(?:收益|盈亏).{0,10}持仓|"
+        r"realized|unrealized|holding.{0,12}(?:pnl|profit|return)|"
+        r"(?:pnl|profit|return).{0,12}holding",
+        query,
+        re.I,
+    ):
+        return "position_pnl"
+    return "standard"
+
+
+def _infer_strategy_sources(query, active_page=""):
+    query = str(query or "")
+    sources = []
+    if re.search(r"主策略|主页面|main\s+strategy|main\s+page", query, re.I):
+        sources.append("main")
+    if re.search(r"动态策略|动态页面|dynamic\s+strategy|dynamic\s+page", query, re.I):
+        sources.append("dynamic")
+    if re.search(r"回测|backtest", query, re.I):
+        sources.append("backtest")
+    if sources:
+        return list(dict.fromkeys(sources))
+    return ["active_page"]
+
+
+def _default_data_sources(scope, operation):
+    if operation == "industry_membership_difference":
+        return ["industry_map", "strategy_history"]
+    if operation == "position_pnl":
+        return ["holdings_snapshot", "strategy_history"]
+    if operation == "dividend_yield":
+        return ["corporate_actions", "market_history"]
+    if scope == "industries":
+        return [
+            "holdings_snapshot",
+            "industry_map",
+            "industry_rank",
+            "industry_performance",
+            "market_history",
+        ]
+    if scope == "holdings":
+        return ["holdings_snapshot", "market_history"]
+    return []
+
+
+def _parse_plan(text, query, active_page="", selected_symbol=""):
     """Parse and constrain the model's query plan; never accept file paths or code."""
     text = str(text or "").strip()
     match = re.search(r"\{.*\}", text, flags=re.DOTALL)
@@ -122,6 +194,19 @@ def _parse_plan(text, query):
         raw = {}
     if not isinstance(raw, dict):
         raw = {}
+    required_plan_fields = {
+        "scope",
+        "operation",
+        "strategy_sources",
+        "data_sources",
+        "symbol_scope",
+        "window_type",
+        "window_value",
+    }
+    if not required_plan_fields.issubset(raw):
+        raise ValueError("The local-data query plan is missing required fields")
+    if not isinstance(raw.get("data_sources"), list):
+        raise ValueError("The local-data query plan data_sources field must be a list")
 
     scope = raw.get("scope")
     if scope not in {"holdings", "industries", "none"}:
@@ -147,18 +232,72 @@ def _parse_plan(text, query):
         window_value = 0
     if scope == "industries" and window_type == "since_open_date":
         window_type, window_value = "sessions", 10
+    operation = raw.get("operation")
+    inferred_operation = _infer_operation(query)
+    if operation not in _QUERY_OPERATIONS or (
+        inferred_operation != "standard" and operation == "standard"
+    ):
+        operation = inferred_operation
+
+    symbol_scope = raw.get("symbol_scope")
+    if symbol_scope not in {
+        "selected_symbol",
+        "active_universe",
+        "strategy_universe",
+        "industry_members",
+    }:
+        if operation == "industry_membership_difference":
+            symbol_scope = "industry_members"
+        elif selected_symbol:
+            symbol_scope = "selected_symbol"
+        else:
+            symbol_scope = "strategy_universe"
+
+    explicit_sources = _infer_strategy_sources(query, active_page)
+    raw_sources = raw.get("strategy_sources")
+    if explicit_sources != ["active_page"]:
+        strategy_sources = explicit_sources
+    elif isinstance(raw_sources, list):
+        strategy_sources = list(
+            dict.fromkeys(
+                source for source in raw_sources if source in _STRATEGY_SOURCES
+            )
+        ) or ["active_page"]
+    else:
+        strategy_sources = ["active_page"]
+
+    raw_data_sources = raw["data_sources"]
+    data_sources = list(
+        dict.fromkeys(source for source in raw_data_sources if source in _DATA_SOURCES)
+    )
+    if symbol_scope == "active_universe" and "holdings_snapshot" not in data_sources:
+        data_sources.append("holdings_snapshot")
     # Only an explicit count in the user's question may limit the context.
     top_n = _infer_top_n(query)
+    include_closed_positions = raw.get("include_closed_positions", False)
+    if not isinstance(include_closed_positions, bool):
+        include_closed_positions = False
+    if operation == "position_pnl" and re.search(
+        r"已平仓|平仓|历史持仓|已卖出|closed|exited|realized",
+        str(query or ""),
+        re.I,
+    ):
+        include_closed_positions = True
 
     return {
         "scope": scope,
         "window_type": window_type,
         "window_value": window_value,
         "top_n": top_n,
+        "operation": operation,
+        "strategy_sources": strategy_sources,
+        "data_sources": data_sources,
+        "symbol_scope": symbol_scope,
+        "include_closed_positions": include_closed_positions,
     }
 
 
-def _fallback_plan(query):
+def _fallback_plan(query, active_page="", selected_symbol=""):
     """Keep custom queries usable if the small planning request fails."""
     query = str(query or "")
     if re.search(r"行业|板块|sector|industry", query, re.I):
@@ -175,11 +314,21 @@ def _fallback_plan(query):
     window_type, window_value = _infer_window(query)
     if scope == "industries" and window_type == "since_open_date":
         window_type, window_value = "sessions", 10
+    operation = _infer_operation(query)
     return {
         "scope": scope,
         "window_type": window_type,
         "window_value": window_value,
         "top_n": _infer_top_n(query),
+        "operation": operation,
+        "strategy_sources": _infer_strategy_sources(query, active_page),
+        "data_sources": _default_data_sources(scope, operation),
+        "symbol_scope": (
+            "industry_members"
+            if operation == "industry_membership_difference"
+            else "selected_symbol" if selected_symbol else "strategy_universe"
+        ),
+        "include_closed_positions": operation == "position_pnl",
     }
 
 
@@ -307,7 +456,7 @@ def _load_backtest_universe(market, symbols, trade_date):
 def _load_backtest_logs(market, symbols, cutoff_date=None, include_details=False):
     """Load the completed run's open positions, trade events, and optional detail rows."""
     stock_dir = FINANCE_ROOT / f"{market}stockinfo"
-    symbol_set = set(symbols)
+    symbol_set = set(symbols) if symbols is not None else None
 
     position_path = stock_dir / f"{market}_backtest_position_logs.csv"
     if position_path.exists():
@@ -319,7 +468,8 @@ def _load_backtest_logs(market, symbols, cutoff_date=None, include_details=False
         positions = pd.DataFrame()
     if not positions.empty and "symbol" in positions:
         positions["SYMBOL"] = positions["symbol"].astype(str).str.strip().str.upper()
-        positions = positions[positions["SYMBOL"].isin(symbol_set)].copy()
+        if symbol_set is not None:
+            positions = positions[positions["SYMBOL"].isin(symbol_set)].copy()
         positions = positions.rename(
             columns={
                 "buy_date": "OPEN DATE",
@@ -346,7 +496,8 @@ def _load_backtest_logs(market, symbols, cutoff_date=None, include_details=False
                 dtype={"symbol": str},
             )
             trades["SYMBOL"] = trades["symbol"].astype(str).str.strip().str.upper()
-            trades = trades[trades["SYMBOL"].isin(symbol_set)].copy()
+            if symbol_set is not None:
+                trades = trades[trades["SYMBOL"].isin(symbol_set)].copy()
         except (pd.errors.EmptyDataError, pd.errors.ParserError):
             trades = pd.DataFrame()
     else:
@@ -612,6 +763,288 @@ def _load_strategy_history(market, strategy_prefix, symbols=None, cutoff_date=No
     )
 
 
+def _strategy_prefixes(plan, market, page, is_backtest=False):
+    prefixes = []
+    for source in plan.get("strategy_sources", ["active_page"]):
+        if source == "main":
+            prefix = market
+        elif source == "dynamic":
+            prefix = f"{market}_dynamic"
+        elif source == "backtest":
+            prefix = f"{market}_backtest"
+        elif is_backtest:
+            prefix = f"{market}_backtest"
+        else:
+            prefix = str(page or market).lower()
+            if prefix not in {market, f"{market}_dynamic"}:
+                prefix = market
+        if prefix not in prefixes:
+            prefixes.append(prefix)
+    return prefixes or [f"{market}_backtest" if is_backtest else market]
+
+
+def _industry_membership_difference_context(
+    market, selected_symbol, trade_date, plan, strategy_prefixes
+):
+    """Subtract strategy BUY-event symbols from the selected symbol's mapped industry."""
+    selected_symbol = str(selected_symbol or "").strip().upper()
+    if not selected_symbol:
+        return (
+            "Industry-membership comparison is unavailable: select a stock first so its "
+            "market industry can be resolved."
+        )
+
+    industry_path = FINANCE_ROOT / f"{market}stockinfo" / "industry.csv"
+    if not industry_path.exists():
+        return f"Industry-membership comparison is unavailable: {industry_path.name} is missing."
+    try:
+        industry_map = pd.read_csv(
+            industry_path,
+            usecols=["symbol", "industry"],
+            dtype={"symbol": str, "industry": str},
+        ).dropna(subset=["symbol", "industry"])
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, ValueError) as exc:
+        return (
+            f"Industry-membership comparison is unavailable: could not read "
+            f"{industry_path.name} ({type(exc).__name__})."
+        )
+
+    industry_map["symbol"] = industry_map["symbol"].str.strip().str.upper()
+    industry_map["industry"] = industry_map["industry"].str.strip()
+    industry_map = industry_map.drop_duplicates("symbol", keep="last")
+    selected_rows = industry_map[industry_map["symbol"].eq(selected_symbol)]
+    if selected_rows.empty:
+        return (
+            f"Industry-membership comparison is unavailable: {selected_symbol} has no "
+            f"industry mapping in {industry_path.name}."
+        )
+
+    selected_industry = selected_rows.iloc[-1]["industry"]
+    members = set(
+        industry_map.loc[industry_map["industry"].eq(selected_industry), "symbol"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
+    if not members:
+        return f"No mapped members were found for industry {selected_industry}."
+
+    cutoff_key = _date_key(trade_date)
+    window_type = plan.get("window_type", "sessions")
+    window_value = int(plan.get("window_value", trading_days_per_year()))
+    if window_type == "sessions":
+        sessions = _market_session_keys(market, cutoff_key, window_value)
+        sessions = [session for session in sessions if session <= cutoff_key]
+        window_sessions = sessions[-window_value:]
+        if len(window_sessions) < window_value:
+            return (
+                f"Industry-membership comparison is incomplete: the local {market.upper()} "
+                f"session calendar provides only {len(window_sessions)} of {window_value} "
+                "requested sessions."
+            )
+        start_key = window_sessions[0]
+    else:
+        start_key = _window_start(plan, trade_date)
+        window_sessions = []
+    start_label = f"{start_key[:4]}-{start_key[4:6]}-{start_key[6:8]}"
+    cutoff_label = f"{cutoff_key[:4]}-{cutoff_key[4:6]}-{cutoff_key[6:8]}"
+
+    lines = [
+        f"Operation: industry members with no strategy BUY event in the requested window.",
+        f"Industry mapping source: {market}stockinfo/industry.csv (the single configured symbol-to-industry map; current mapping, no historical industry snapshot).",
+        f"Selected symbol: {selected_symbol} | industry: {selected_industry} | mapped members: {len(members)}.",
+        f"Window: {start_label} through {cutoff_label} (inclusive); requested window={_window_label(plan)}; market sessions counted={len(window_sessions) if window_sessions else 'calendar/date window'}.",
+        "Event definition: a symbol counts as opened only when its selected strategy trade log has at least one `type=buy` event inside the window. Current holdings and OPEN DATE are not used to infer past buy events.",
+    ]
+    for strategy_prefix in strategy_prefixes:
+        trades, _ = _load_strategy_history(
+            market,
+            strategy_prefix,
+            symbols=sorted(members),
+            cutoff_date=trade_date,
+        )
+        if not trades.attrs.get("source_available", False):
+            lines.append(
+                f"Strategy source {strategy_prefix}_trade_logs.csv is unavailable; "
+                "the member difference cannot be computed for this strategy."
+            )
+            continue
+        if trades.empty or not {"SYMBOL", "type", "date_key"}.issubset(trades.columns):
+            buy_symbols = set()
+            buy_rows = trades.iloc[0:0]
+        else:
+            buy_rows = trades[
+                trades["type"].astype(str).str.lower().eq("buy")
+                & trades["date_key"].ge(start_key)
+                & trades["date_key"].le(cutoff_key)
+            ].copy()
+            buy_symbols = set(
+                buy_rows["SYMBOL"].dropna().astype(str).str.strip().str.upper()
+            )
+        not_opened = sorted(members - buy_symbols)
+        opened = sorted(members & buy_symbols)
+        lines.extend(
+            [
+                f"Strategy source: {market}stockinfo/{strategy_prefix}_trade_logs.csv; "
+                f"matching BUY rows={len(buy_rows)}, distinct industry members bought={len(opened)}.",
+                "Industry members with a BUY event in the window: "
+                + (", ".join(opened) if opened else "none"),
+                f"Industry members with no BUY event in the window ({len(not_opened)}): "
+                + (", ".join(not_opened) if not_opened else "none"),
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _planned_industry_performance_context(
+    market, trade_date, selected_symbol="", top_n=None
+):
+    """Read the main-strategy industry contribution snapshots used by Market Report."""
+    try:
+        report = DynamicMarketReport(market, trade_date)
+        by_industry, summary = report._load_industry_context()
+    except Exception as exc:
+        return (
+            f"Main-strategy industry contribution data could not be loaded "
+            f"({type(exc).__name__}: {exc})."
+        )
+    if not by_industry:
+        return (
+            f"Main-strategy industry contribution data is unavailable for {market.upper()}; "
+            f"expected data/{market}_pd_calendar_heatmap.csv and "
+            f"data/{market}_pd_topn_industry_profit_trend.csv."
+        )
+
+    selected_industry = ""
+    if selected_symbol:
+        industry_path = FINANCE_ROOT / f"{market}stockinfo" / "industry.csv"
+        if industry_path.exists():
+            try:
+                industry_map = pd.read_csv(
+                    industry_path,
+                    usecols=["symbol", "industry"],
+                    dtype={"symbol": str, "industry": str},
+                )
+                matches = industry_map[
+                    industry_map["symbol"].astype(str).str.strip().str.upper()
+                    .eq(selected_symbol.strip().upper())
+                ]
+                if not matches.empty:
+                    selected_industry = str(matches.iloc[-1]["industry"]).strip()
+            except (pd.errors.EmptyDataError, pd.errors.ParserError, ValueError):
+                pass
+
+    records = [
+        (industry, values)
+        for industry, values in by_industry.items()
+        if not selected_industry or industry == selected_industry
+    ]
+    records.sort(
+        key=lambda item: item[1].get("industry_pnl_total")
+        if item[1].get("industry_pnl_total") is not None
+        else float("-inf"),
+        reverse=True,
+    )
+    if top_n is not None:
+        records = records[:top_n]
+
+    lines = [
+        f"Main-strategy industry contribution sources: data/{market}_pd_calendar_heatmap.csv "
+        f"and data/{market}_pd_topn_industry_profit_trend.csv; as of {trade_date}.",
+        "These are main-strategy held-position contribution snapshots, not whole-market industry price returns. "
+        "They do not provide historical symbol-to-industry membership; use industry.csv for membership.",
+        f"Heatmap coverage={summary.get('heatmap_days', 0)} days; "
+        f"top-industry PnL snapshot coverage={max((values.get('industry_snapshot_days', 0) for values in by_industry.values()), default=0)} days.",
+    ]
+    if selected_symbol:
+        lines.append(
+            f"Selected symbol industry mapping: {selected_symbol} → "
+            f"{selected_industry or 'unavailable in industry.csv'}."
+        )
+    if not records:
+        lines.append("No matching industry contribution record was found in the available snapshots.")
+        return "\n".join(lines)
+    lines.append("Industry contribution metrics:")
+    for industry, values in records:
+        lines.append(
+            f"- {industry} | heatmap_top3_rate="
+            f"{_fmt_pct(values.get('industry_heatmap_top3_rate'))} "
+            f"| heatmap_top1_days={values.get('industry_heatmap_top1_count', 0)} "
+            f"| latest_snapshot_date={values.get('industry_snapshot_date', 'unavailable')} "
+            f"| current_snapshot={values.get('industry_snapshot_is_current', False)} "
+            f"| positions={values.get('industry_position_count', 'unavailable')} "
+            f"| summed_position_PNL={_fmt_number(values.get('industry_pnl_total'))} "
+            f"| mean_position_PNL={_fmt_number(values.get('industry_pnl_per_symbol'))} "
+            f"| positive_PNL_breadth={_fmt_pct(values.get('industry_pnl_breadth'))} "
+            f"| recent_daily_PNL_change={_fmt_number(values.get('industry_pnl_change_5d'))}"
+        )
+    return "\n".join(lines)
+
+
+def _planned_corporate_actions_context(
+    market, trade_date, selected_symbol, plan
+):
+    """Read the requested symbol's corporate-action rows for the plan window."""
+    symbol = str(selected_symbol or "").strip().upper()
+    if not symbol:
+        return "Corporate-action rows were requested, but no selected symbol was supplied."
+    path = (
+        FINANCE_ROOT
+        / f"{market}stockinfo"
+        / f"{market}_stock_actions_history.csv"
+    )
+    if not path.exists():
+        return f"Requested corporate-action source is unavailable: {path.name}."
+    try:
+        actions = pd.read_csv(
+            path,
+            usecols=["symbol", "date", "dividend", "split_ratio"],
+            dtype={"symbol": str, "date": str},
+        )
+    except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError, ValueError) as exc:
+        return f"Requested corporate-action source could not be read ({type(exc).__name__})."
+
+    actions["symbol"] = actions["symbol"].astype(str).str.strip().str.upper()
+    actions["date_key"] = actions["date"].map(_date_key)
+    actions["dividend"] = pd.to_numeric(actions["dividend"], errors="coerce").fillna(0)
+    actions["split_ratio"] = pd.to_numeric(
+        actions["split_ratio"], errors="coerce"
+    ).fillna(1)
+    cutoff_key = _date_key(trade_date)
+    if plan.get("window_type") == "sessions":
+        sessions = _market_session_keys(
+            market, cutoff_key, int(plan.get("window_value", 1))
+        )
+        start_key = sessions[-int(plan.get("window_value", 1))] if sessions else "00000000"
+    elif plan.get("window_type") == "year_to_date":
+        start_key = f"{cutoff_key[:4]}0101"
+    elif plan.get("window_type") == "calendar_days":
+        start_key = _window_start(plan, trade_date)
+    else:
+        start_key = "00000000"
+    rows = actions[
+        actions["symbol"].eq(symbol)
+        & actions["date_key"].ge(start_key)
+        & actions["date_key"].le(cutoff_key)
+        & (actions["dividend"].gt(0) | actions["split_ratio"].ne(1))
+    ].sort_values("date_key")
+    lines = [
+        f"Corporate-action source: {market}stockinfo/{path.name}; symbol={symbol}; "
+        f"window={start_key} through {cutoff_key}; dividend values are already per share."
+    ]
+    if rows.empty:
+        lines.append("No dividend or split event was found in this window.")
+    else:
+        lines.append("Corporate-action events:")
+        for _, row in rows.iterrows():
+            lines.append(
+                f"- {row['date_key']} | dividend_per_share={_fmt_number(row['dividend'])} "
+                f"| split_ratio={_fmt_number(row['split_ratio'])}"
+            )
+    return "\n".join(lines)
+
+
 def _market_session_keys(market, cutoff_key, count):
     """Build the market-session calendar independently of when symbols were held."""
     try:
@@ -721,7 +1154,9 @@ def _position_pnl_history_context(
         current_positions["SYMBOL"] = pd.Series(dtype=str)
     current_positions["SYMBOL"] = current_positions["SYMBOL"].astype(str).str.strip().str.upper()
 
-    include_all_closed = not selected_symbol and _asks_position_pnl(query)
+    include_all_closed = not selected_symbol and bool(
+        plan.get("include_closed_positions", False)
+    )
     if selected_symbol:
         symbols = [selected_symbol.upper()]
     elif include_all_closed:
@@ -986,6 +1421,201 @@ def _position_pnl_history_context(
     return "\n".join(lines)
 
 
+def _planned_strategy_context(
+    market,
+    page,
+    active_holdings,
+    trade_date,
+    plan,
+    selected_symbol="",
+    is_backtest=False,
+    backtest_symbols=None,
+    base_snapshot_loaded=False,
+):
+    """Load requested strategy snapshots/ledgers based on the validated plan."""
+    requested = set(plan.get("data_sources", []))
+    wants_snapshot = "holdings_snapshot" in requested
+    wants_history = "strategy_history" in requested
+    if not wants_snapshot and not wants_history:
+        return ""
+
+    contexts = []
+    prefixes = _strategy_prefixes(plan, market, page, is_backtest)
+    active_prefix = _strategy_prefixes(
+        {"strategy_sources": ["active_page"]}, market, page, is_backtest
+    )[0]
+    active_symbols = (
+        set(backtest_symbols or [])
+        if is_backtest
+        else set(
+            active_holdings.get("SYMBOL", pd.Series(dtype=str))
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
+    )
+    for prefix in prefixes:
+        is_backtest_source = prefix == f"{market}_backtest"
+        needs_current_snapshot = wants_snapshot or (
+            plan.get("operation") == "position_pnl"
+            and "holdings_snapshot" in requested
+        )
+        if is_backtest_source and needs_current_snapshot:
+            current_positions, _, _ = _load_backtest_logs(
+                market,
+                backtest_symbols if is_backtest and backtest_symbols else None,
+                cutoff_date=trade_date,
+            )
+        elif not needs_current_snapshot:
+            current_positions = pd.DataFrame()
+        elif prefix == active_prefix and not is_backtest:
+            current_positions = (
+                active_holdings.copy()
+                if not active_holdings.empty
+                else _load_holdings(prefix)
+            )
+        else:
+            current_positions = _load_holdings(prefix)
+
+        if wants_snapshot and not (
+            prefix == active_prefix
+            and base_snapshot_loaded
+        ):
+            if current_positions.empty:
+                contexts.append(
+                    f"Requested current snapshot: data/{prefix}_stockdetail.csv has no rows."
+                    if not is_backtest_source
+                    else f"Requested current snapshot: {prefix}_position_logs.csv has no open positions."
+                )
+            else:
+                frame = current_positions.copy()
+                if (
+                    plan.get("symbol_scope") == "selected_symbol"
+                    and selected_symbol
+                    and "SYMBOL" in frame
+                ):
+                    frame = frame[
+                        frame["SYMBOL"].astype(str).str.strip().str.upper()
+                        .eq(selected_symbol.upper())
+                    ]
+                elif plan.get("symbol_scope") == "active_universe" and "SYMBOL" in frame:
+                    frame = frame[
+                        frame["SYMBOL"].astype(str).str.strip().str.upper().isin(active_symbols)
+                    ]
+                source_name = (
+                    f"{prefix}_position_logs.csv"
+                    if is_backtest_source
+                    else f"data/{prefix}_stockdetail.csv"
+                )
+                contexts.append(f"Requested current snapshot source: {source_name}.")
+                if frame.empty:
+                    contexts.append(
+                        f"{selected_symbol} is not present in the {prefix} current snapshot."
+                    )
+                else:
+                    contexts.append("Requested snapshot rows:")
+                    for _, row in frame.iterrows():
+                        contexts.append(
+                            f"- {row.get('SYMBOL', '')} | name={row.get('NAME', '')} "
+                            f"| industry={row.get('IND', '')} "
+                            f"| OPEN_DATE={row.get('OPEN DATE', 'unknown')} "
+                            f"| PNL={_fmt_number(row.get('PNL'))} "
+                            f"| PNL_RATIO={_fmt_pct(row.get('PNL RATIO'))} "
+                            f"| STRATEGY={row.get('STRATEGY', '')}"
+                        )
+
+        if not wants_history:
+            continue
+        if plan.get("operation") == "position_pnl":
+            pnl_symbol = (
+                selected_symbol
+                if plan.get("symbol_scope") == "selected_symbol"
+                else ""
+            )
+            contexts.append(
+                _position_pnl_history_context(
+                    market,
+                    prefix,
+                    current_positions,
+                    trade_date,
+                    plan,
+                    selected_symbol=pnl_symbol,
+                    top_n=plan.get("top_n"),
+                    query="",
+                    universe_symbols=(
+                        sorted(active_symbols)
+                        if plan.get("symbol_scope") == "active_universe"
+                        else None
+                    ),
+                )
+            )
+            continue
+
+        if plan.get("symbol_scope") == "selected_symbol" and selected_symbol:
+            symbols = [selected_symbol.upper()]
+        elif plan.get("symbol_scope") == "active_universe":
+            symbols = sorted(active_symbols)
+        else:
+            symbols = None
+        trades, details = _load_strategy_history(
+            market, prefix, symbols=symbols, cutoff_date=trade_date
+        )
+        source_label = (
+            f"{market}stockinfo/{prefix}_trade_logs.csv + "
+            f"{market}stockinfo/{prefix}_position_detail.csv"
+        )
+        if not trades.attrs.get("source_available", False) and details.empty:
+            contexts.append(f"Requested strategy history source is unavailable: {source_label}.")
+            continue
+
+        start_key = _pnl_window_start(plan, trade_date, details, market=market)
+        if start_key is None:
+            start_key = "00000000"
+        cutoff_key = _date_key(trade_date)
+        if not trades.empty:
+            trades = trades[
+                trades["date_key"].ge(start_key)
+                & trades["date_key"].le(cutoff_key)
+            ].copy()
+        if not details.empty:
+            details = details[
+                details["date_key"].ge(start_key)
+                & details["date_key"].le(cutoff_key)
+            ].copy()
+
+        contexts.extend(
+            [
+                f"Requested strategy history source: {source_label}.",
+                f"Window: {start_key} through {cutoff_key}; events and daily position rows below are filtered by this plan window.",
+                f"Loaded event rows={len(trades)}, daily position-detail rows={len(details)}.",
+            ]
+        )
+        if trades.empty:
+            contexts.append("No trade events were recorded for the requested symbols/window.")
+        else:
+            grouped = trades.groupby("SYMBOL", dropna=True)
+            contexts.append("Trade-event summary by symbol (BUY/SELL rows, first/last dates):")
+            for symbol, rows in grouped:
+                event_types = rows["type"].astype(str).str.lower()
+                buys = int(event_types.eq("buy").sum())
+                sells = int(event_types.eq("sell").sum())
+                contexts.append(
+                    f"- {symbol} | BUY={buys} | SELL={sells} "
+                    f"| first={rows['date_key'].min()} | last={rows['date_key'].max()}"
+                )
+        if not details.empty:
+            contexts.append("Position-detail PNL range by symbol:")
+            for symbol, rows in details.groupby("SYMBOL", dropna=True):
+                pnls = pd.to_numeric(rows["pnl"], errors="coerce").dropna()
+                contexts.append(
+                    f"- {symbol} | rows={len(rows)} | first={rows['date_key'].min()} "
+                    f"| last={rows['date_key'].max()} | first_PNL="
+                    f"{_fmt_number(pnls.iloc[0]) if not pnls.empty else 'unavailable'} "
+                    f"| last_PNL={_fmt_number(pnls.iloc[-1]) if not pnls.empty else 'unavailable'}"
+                )
+    return "\n".join(contexts)
+
+
 def _previous_date_key(date_key):
     if not date_key or len(date_key) != 8:
         return ""
@@ -993,18 +1623,6 @@ def _previous_date_key(date_key):
         return (datetime.strptime(date_key, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
     except ValueError:
         return ""
-
-
-def _asks_position_pnl(query):
-    return bool(
-        re.search(
-            r"持仓.{0,10}(?:收益|盈亏|PNL|P&L)|(?:收益|盈亏).{0,10}持仓|"
-            r"realized|unrealized|holding.{0,12}(?:pnl|profit|return)|"
-            r"(?:pnl|profit|return).{0,12}holding",
-            str(query or ""),
-            re.I,
-        )
-    )
 
 
 def _window_label(plan):
@@ -1223,22 +1841,6 @@ def _holdings_context(
     prefix, market, holdings, trade_date, plan, top_n, selected_symbol, query=""
 ):
     if holdings.empty:
-        if _asks_position_pnl(query):
-            return "\n".join(
-                [
-                    f"No current holdings snapshot is available for data/{prefix}_stockdetail.csv.",
-                    _position_pnl_history_context(
-                        market,
-                        prefix,
-                        holdings,
-                        trade_date,
-                        plan,
-                        selected_symbol=selected_symbol,
-                        top_n=top_n,
-                        query=query,
-                    ),
-                ]
-            )
         return f"No current holdings snapshot is available for {prefix}_stockdetail.csv."
 
     open_dates = (
@@ -1313,22 +1915,6 @@ def _holdings_context(
                 f"OPEN_DATE={row.get('OPEN DATE', 'unknown')}; "
                 f"{_snapshot_metrics_text(row, chart_window, risk_window)}."
             )
-    if _asks_position_pnl(query):
-        lines.extend(
-            [
-                "",
-                _position_pnl_history_context(
-                    market,
-                    prefix,
-                    holdings,
-                    trade_date,
-                    plan,
-                    selected_symbol=selected_symbol,
-                    top_n=top_n,
-                    query=query,
-                ),
-            ]
-        )
     return "\n".join(lines)
 
 
@@ -1482,24 +2068,6 @@ def _backtest_context(
                             f"| strategy={detail.get('strategy', '')} "
                             f"| valid={detail.get('is_valid', '')}"
                         )
-    if _asks_position_pnl(query):
-        lines.extend(
-            [
-                "",
-                _position_pnl_history_context(
-                    market,
-                    f"{market}_backtest",
-                    positions,
-                    trade_date,
-                    plan,
-                    selected_symbol=selected_symbol,
-                    top_n=top_n,
-                    query=query,
-                    history=(trades, details) if selected_symbol and not details.empty else None,
-                    universe_symbols=symbols,
-                ),
-            ]
-        )
     return "\n".join(lines)
 
 
@@ -1892,20 +2460,6 @@ def _industry_context_for_query(
             for window_plan in _requested_window_plans(query, plan)
         ]
     )
-    if _asks_position_pnl(query):
-        contexts.append(
-            _position_pnl_history_context(
-                market,
-                f"{market}_backtest" if is_backtest else prefix,
-                holdings,
-                trade_date,
-                plan,
-                selected_symbol=selected_symbol,
-                top_n=plan["top_n"],
-                query=query,
-                universe_symbols=backtest_symbols if is_backtest else None,
-            )
-        )
     if selected_symbol:
         contexts.append(f"Selected table symbol: {selected_symbol}.")
     return "\n\n".join(contexts)
@@ -1932,72 +2486,129 @@ def run_custom_query(
     if not market:
         raise ValueError(f"Custom local queries are not enabled for page {page!r}")
 
+    page_key = str(page or "").lower()
     if is_backtest:
-        page_context = (
-            f"Backtest page; market={market.upper()}; use the completed run's exact symbol list, "
-            "matching backtest position logs and trade logs."
+        active_strategy = "backtest"
+        page_description = (
+            "The active page has a completed backtest run and its selected symbol list. "
+            "Use that list for active-run questions."
         )
     else:
-        page_context = {
-            "cn": "CN main portfolio page; use data/cn_stockdetail.csv as the holdings snapshot.",
-            "cn_dynamic": "CN dynamic portfolio page; use data/cn_dynamic_stockdetail.csv as the holdings snapshot.",
-            "us": "US main portfolio page; use data/us_stockdetail.csv as the holdings snapshot.",
-            "us_dynamic": "US dynamic portfolio page; use data/us_dynamic_stockdetail.csv as the holdings snapshot.",
-        }.get(str(page or "").lower(), f"Page={page}; use only its associated holdings snapshot.")
-    page_context += (
-        f" Canonical metric configuration: rolling year = "
-        f"{trading_days_per_year()} trading sessions."
+        active_strategy = "dynamic" if page_key.endswith("_dynamic") else "main"
+        page_description = f"The active page is the {market.upper()} {active_strategy} strategy page."
+    page_context = (
+        f"{page_description} market={market.upper()}; selected_symbol="
+        f"{selected_symbol or 'not specified'}; default_strategy={active_strategy}. "
+        "The active page fixes the market and selected symbol, but is not a boundary on local data access. "
+        "A question may request main, dynamic, or backtest records from any page. "
+        f"Resolve main/dynamic snapshots to data/{market}_stockdetail.csv or "
+        f"data/{market}_dynamic_stockdetail.csv; their historical ledgers are "
+        f"{market}stockinfo/{{prefix}}_position_detail.csv and {{prefix}}_trade_logs.csv. "
+        f"Backtest records use {market}_backtest_position_logs.csv, "
+        f"{market}_backtest_position_detail.csv, and {market}_backtest_trade_logs.csv. "
+        f"Industry membership has one current source only: {market}stockinfo/industry.csv; "
+        "do not use historical industry snapshots. "
+        f"Canonical rolling year = {trading_days_per_year()} trading sessions."
     )
 
     def emit(message):
         if on_progress:
             on_progress(message)
 
-    is_dividend_yield_query = bool(_DIVIDEND_YIELD_QUERY_RE.search(str(query or "")))
-    if is_dividend_yield_query:
-        emit("Using the local Market Report dividend-yield calculation…")
-    else:
-        emit("Planning a local data query…")
-        try:
-            planner_prompt = load_llm_prompt(
-                "custom_query_plan", query=query, page_context=page_context
-            )
-            raw_plan = request_llm(get_llm_settings("custom_query_plan"), planner_prompt)
-            plan = _parse_plan(raw_plan, query)
-        except Exception:
-            plan = _fallback_plan(query)
-            emit("Query planning used local fallback rules.")
+    emit("Planning a local data query…")
+    try:
+        planner_prompt = load_llm_prompt(
+            "custom_query_plan", query=query, page_context=page_context
+        )
+        raw_plan = request_llm(get_llm_settings("custom_query_plan"), planner_prompt)
+        plan = _parse_plan(
+            raw_plan,
+            query,
+            active_page=active_strategy,
+            selected_symbol=selected_symbol,
+        )
+    except Exception:
+        plan = _fallback_plan(
+            query,
+            active_page=active_strategy,
+            selected_symbol=selected_symbol,
+        )
+        emit("Query planning used local fallback rules.")
 
-    if is_dividend_yield_query:
-        try:
-            trade_date = _latest_trade_date(
-                market, query_context.get("date") if is_backtest else None
-            )
-            data_context = _dividend_yield_context(
-                market, trade_date, selected_symbol, query
-            )
-        except Exception as exc:
-            data_context = (
-                f"Local dividend-yield retrieval failed ({type(exc).__name__}: {exc}). "
-                "Do not substitute a web estimate."
-            )
-    elif plan["scope"] == "none":
-        data_context = "No local holdings or price data was requested by the query plan."
-    else:
-        emit("Loading this page's associated portfolio and market data…")
-        try:
-            trade_date = _latest_trade_date(
-                market, query_context.get("date") if is_backtest else None
-            )
+    data_context = ""
+    active_holdings = pd.DataFrame()
+    backtest_symbols = None
+    base_snapshot_loaded = False
+    trade_date = "unavailable"
+    emit("Loading the data sources selected by the query plan…")
+    try:
+        trade_date = _latest_trade_date(
+            market, query_context.get("date") if is_backtest else None
+        )
+        if plan.get("symbol_scope") == "active_universe":
             if is_backtest:
-                symbols = _parse_backtest_symbols(query_context.get("symbols"))
-                if not symbols:
+                backtest_symbols = _parse_backtest_symbols(
+                    query_context.get("symbols")
+                )
+                if not backtest_symbols:
+                    raise ValueError(
+                        "The Backtest page's selected symbol list is empty"
+                    )
+                active_holdings = _load_backtest_universe(
+                    market, backtest_symbols, trade_date
+                )
+            else:
+                active_holdings = _load_holdings(page)
+
+        if plan["operation"] == "dividend_yield":
+            if {"corporate_actions", "market_history"}.issubset(plan["data_sources"]):
+                data_context = _dividend_yield_context(
+                    market, trade_date, selected_symbol, query
+                )
+            else:
+                data_context = (
+                    "The plan did not request both corporate_actions and market_history, "
+                    "so the canonical local dividend yield was not computed."
+                )
+        elif plan["operation"] == "industry_membership_difference":
+            if {"industry_map", "strategy_history"}.issubset(plan["data_sources"]):
+                strategy_prefixes = _strategy_prefixes(
+                    plan, market, page, is_backtest
+                )
+                data_context = _industry_membership_difference_context(
+                    market,
+                    selected_symbol,
+                    trade_date,
+                    plan,
+                    strategy_prefixes,
+                )
+            else:
+                data_context = (
+                    "The plan did not request both industry_map and strategy_history, "
+                    "so the industry membership difference was not computed."
+                )
+        elif plan["scope"] in {"holdings", "industries"}:
+            if is_backtest:
+                backtest_symbols = _parse_backtest_symbols(query_context.get("symbols"))
+                if not backtest_symbols:
                     raise ValueError("The Backtest page's selected symbol list is empty")
-                holdings = _load_backtest_universe(market, symbols, trade_date)
+                active_holdings = _load_backtest_universe(
+                    market, backtest_symbols, trade_date
+                )
+                base_snapshot_loaded = True
                 if plan["scope"] == "holdings":
+                    scoped_universe = active_holdings
+                    if (
+                        plan.get("symbol_scope") == "selected_symbol"
+                        and selected_symbol
+                    ):
+                        scoped_universe = active_holdings[
+                            active_holdings["SYMBOL"].astype(str).str.strip().str.upper()
+                            .eq(selected_symbol.upper())
+                        ]
                     data_context = _backtest_context(
                         market,
-                        holdings,
+                        scoped_universe,
                         trade_date,
                         plan,
                         plan["top_n"],
@@ -2006,7 +2617,9 @@ def run_custom_query(
                         query_context.get("date"),
                     )
                 else:
-                    positions, _, _ = _load_backtest_logs(market, symbols)
+                    positions, _, _ = _load_backtest_logs(
+                        market, backtest_symbols, cutoff_date=trade_date
+                    )
                     data_context = _industry_context_for_query(
                         market,
                         "backtest",
@@ -2016,15 +2629,25 @@ def run_custom_query(
                         selected_symbol,
                         query,
                         is_backtest=True,
-                        backtest_symbols=symbols,
+                        backtest_symbols=backtest_symbols,
                     )
             else:
-                holdings = _load_holdings(page)
+                active_holdings = _load_holdings(page)
+                base_snapshot_loaded = True
                 if plan["scope"] == "holdings":
+                    scoped_holdings = active_holdings
+                    if (
+                        plan.get("symbol_scope") == "selected_symbol"
+                        and selected_symbol
+                    ):
+                        scoped_holdings = active_holdings[
+                            active_holdings["SYMBOL"].astype(str).str.strip().str.upper()
+                            .eq(selected_symbol.upper())
+                        ]
                     data_context = _holdings_context(
                         page,
                         market,
-                        holdings,
+                        scoped_holdings,
                         trade_date,
                         plan,
                         plan["top_n"],
@@ -2035,18 +2658,96 @@ def run_custom_query(
                     data_context = _industry_context_for_query(
                         market,
                         page,
-                        holdings,
+                        active_holdings,
                         trade_date,
                         plan,
                         selected_symbol,
                         query,
                     )
-        except Exception as exc:
-            # Keep the web-analysis path usable while clearly disclosing local data failure.
-            data_context = (
-                f"Local data retrieval was unavailable ({type(exc).__name__}: {exc}). "
-                "Do not invent local figures."
+        else:
+            data_context = "The plan requested no active-page holdings or industry summary."
+
+        if (
+            plan["operation"] == "position_pnl"
+            and not {"holdings_snapshot", "strategy_history"}.issubset(
+                plan["data_sources"]
             )
+        ):
+            missing_sources = sorted(
+                {"holdings_snapshot", "strategy_history"}
+                - set(plan["data_sources"])
+            )
+            data_context += (
+                "\n\nPosition-PNL calculation was not run because the query plan did not "
+                f"request required source(s): {', '.join(missing_sources)}."
+            )
+            strategy_data_plan = {**plan, "data_sources": []}
+        elif plan["operation"] == "industry_membership_difference":
+            strategy_data_plan = {
+                **plan,
+                "data_sources": [
+                    source
+                    for source in plan["data_sources"]
+                    if source != "strategy_history"
+                ],
+            }
+        else:
+            strategy_data_plan = plan
+        if strategy_data_plan["data_sources"]:
+            requested_context = _planned_strategy_context(
+                market,
+                page,
+                active_holdings,
+                trade_date,
+                strategy_data_plan,
+                selected_symbol=selected_symbol,
+                is_backtest=is_backtest,
+                backtest_symbols=backtest_symbols,
+                base_snapshot_loaded=base_snapshot_loaded,
+            )
+            if requested_context:
+                data_context = f"{data_context}\n\n{requested_context}".strip()
+
+        if plan["scope"] == "none" and "market_history" in plan["data_sources"]:
+            symbols = (
+                [selected_symbol.upper()]
+                if selected_symbol
+                else active_holdings.get("SYMBOL", pd.Series(dtype=str)).tolist()
+            )
+            returns = _load_returns(market, symbols, trade_date, plan)
+            if not returns.empty:
+                data_context += (
+                    "\n\nRequested adjusted market-history returns:\n"
+                    + "\n".join(
+                        f"- {row['symbol']} | return={_fmt_pct(row['return_pct'])} "
+                        f"| complete={row['window_complete']} "
+                        f"| start={row['window_start_date']} "
+                        f"| sessions={row['observed_sessions']}"
+                        for _, row in returns.iterrows()
+                    )
+                )
+        if "industry_performance" in plan["data_sources"]:
+            industry_context = _planned_industry_performance_context(
+                market,
+                trade_date,
+                selected_symbol=selected_symbol,
+                top_n=plan.get("top_n"),
+            )
+            data_context = f"{data_context}\n\n{industry_context}".strip()
+        if (
+            "corporate_actions" in plan["data_sources"]
+            and plan["operation"] != "dividend_yield"
+        ):
+            actions_context = _planned_corporate_actions_context(
+                market, trade_date, selected_symbol, plan
+            )
+            data_context = f"{data_context}\n\n{actions_context}".strip()
+    except Exception as exc:
+        # Keep the web-analysis path usable while clearly disclosing local data failure.
+        data_context = (
+            f"Local data retrieval was unavailable ({type(exc).__name__}: {exc}). "
+            "Do not invent local figures."
+        )
 
     canonical_context = _canonical_metric_context(
         market, "backtest" if is_backtest else str(page or ""), locals().get("trade_date", "unavailable")
