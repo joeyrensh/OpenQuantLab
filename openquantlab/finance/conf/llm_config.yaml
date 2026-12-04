@@ -108,7 +108,7 @@ features:
   custom_query_plan:
     prompt_file: custom_query_plan.md
     timeout_seconds: 60
-    max_output_tokens: 500
+    max_output_tokens: 5000
     tools: []
     request_params:
       reasoning:
@@ -117,13 +117,13 @@ features:
   custom_query:
     prompt_file: custom_query_analysis.md
     timeout_seconds: 180
-    max_output_tokens: 5000
+    max_output_tokens: 50000
 
   market_report:
     prompt_file: market_report_analysis.md
     timeout_seconds: 180
     sdk_max_retries: 0
-    max_output_tokens: 16000
+    max_output_tokens: 50000
     max_candidates: 20
     batch_size: 5
     retry_count: 1
