@@ -164,6 +164,35 @@ def _infer_strategy_sources(query, active_page=""):
     return ["active_page"]
 
 
+def _infer_symbol_scope(query, operation, selected_symbol="", model_scope=None):
+    """Keep explicit query scope ahead of the clicked-row context."""
+    query = str(query or "")
+    if operation == "industry_membership_difference":
+        return "industry_members"
+    if re.search(
+        r"选中(?:的)?(?:股票|个股|标的)|当前选中|选定(?:的)?(?:股票|个股|标的)|"
+        r"selected\s+(?:symbol|stock)|clicked\s+(?:symbol|stock)|this\s+stock",
+        query,
+        re.I,
+    ):
+        return "selected_symbol"
+    if re.search(
+        r"动态持仓(?:列表)?|持仓列表|持仓中的股票|持仓股票|全部持仓|所有持仓|"
+        r"portfolio\s+holdings|current\s+holdings|all\s+holdings|holdings\s+list|positions\s+list",
+        query,
+        re.I,
+    ):
+        return "active_universe"
+    if model_scope in {
+        "selected_symbol",
+        "active_universe",
+        "strategy_universe",
+        "industry_members",
+    }:
+        return model_scope
+    return "selected_symbol" if selected_symbol else "strategy_universe"
+
+
 def _default_data_sources(scope, operation):
     if operation == "industry_membership_difference":
         return ["industry_map", "strategy_history"]
@@ -239,19 +268,12 @@ def _parse_plan(text, query, active_page="", selected_symbol=""):
     ):
         operation = inferred_operation
 
-    symbol_scope = raw.get("symbol_scope")
-    if symbol_scope not in {
-        "selected_symbol",
-        "active_universe",
-        "strategy_universe",
-        "industry_members",
-    }:
-        if operation == "industry_membership_difference":
-            symbol_scope = "industry_members"
-        elif selected_symbol:
-            symbol_scope = "selected_symbol"
-        else:
-            symbol_scope = "strategy_universe"
+    symbol_scope = _infer_symbol_scope(
+        query,
+        operation,
+        selected_symbol=selected_symbol,
+        model_scope=raw.get("symbol_scope"),
+    )
 
     explicit_sources = _infer_strategy_sources(query, active_page)
     raw_sources = raw.get("strategy_sources")
@@ -323,10 +345,8 @@ def _fallback_plan(query, active_page="", selected_symbol=""):
         "operation": operation,
         "strategy_sources": _infer_strategy_sources(query, active_page),
         "data_sources": _default_data_sources(scope, operation),
-        "symbol_scope": (
-            "industry_members"
-            if operation == "industry_membership_difference"
-            else "selected_symbol" if selected_symbol else "strategy_universe"
+        "symbol_scope": _infer_symbol_scope(
+            query, operation, selected_symbol=selected_symbol
         ),
         "include_closed_positions": operation == "position_pnl",
     }
