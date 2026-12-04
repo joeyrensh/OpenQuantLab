@@ -136,9 +136,55 @@ def _bold_markdown_numeric_tokens(text):
     return "".join(parts)
 
 
+def _is_markdown_table_separator(line):
+    cells = line.strip().strip("|").split("|")
+    return len(cells) >= 2 and all(
+        re.fullmatch(r"\s*:?-{3,}:?\s*", cell) for cell in cells
+    )
+
+
+def _normalize_markdown_table_spacing(text):
+    """Add the blank lines GFM tables need, without changing fenced code."""
+    lines = str(text or "").splitlines()
+    rendered = []
+    index = 0
+    in_fenced_code = False
+
+    while index < len(lines):
+        line = lines[index]
+        fence = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if in_fenced_code or fence:
+            rendered.append(line)
+            if fence:
+                in_fenced_code = not in_fenced_code
+            index += 1
+            continue
+
+        if (
+            index + 1 < len(lines)
+            and "|" in line
+            and _is_markdown_table_separator(lines[index + 1])
+        ):
+            if rendered and rendered[-1].strip():
+                rendered.append("")
+            rendered.extend((line.lstrip(), lines[index + 1].lstrip()))
+            index += 2
+            while index < len(lines) and lines[index].strip() and "|" in lines[index]:
+                rendered.append(lines[index].lstrip())
+                index += 1
+            if index < len(lines) and lines[index].strip():
+                rendered.append("")
+            continue
+
+        rendered.append(line)
+        index += 1
+
+    return "\n".join(rendered)
+
+
 def _markdown_component(text):
     return dcc.Markdown(
-        _bold_markdown_numeric_tokens(text),
+        _bold_markdown_numeric_tokens(_normalize_markdown_table_spacing(text)),
         className="ai-summary-response",
         link_target="_blank",
         mathjax=True,
