@@ -1553,6 +1553,12 @@ input[type="radio"]:checked::before {
     overflow-x: auto;
 }
 
+#page-content .ai-summary-response code {
+    background-color: var(--kpi-background);
+    border-color: var(--gridcolor);
+    color: var(--text-color);
+}
+
 #page-content .ai-summary-response a {
     color: var(--blue-line-color);
 }
@@ -2149,6 +2155,13 @@ input[type="radio"]:checked::before {
   #page-content .ai-summary-response th,
   #page-content .ai-summary-response td {
     padding: 0.15em 0.25em;
+  }
+
+  #page-content .ai-summary-response th code,
+  #page-content .ai-summary-response td code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   #page-content .ai-summary-editor {
