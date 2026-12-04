@@ -1002,3 +1002,13 @@
     column-gap: 12px;
   }
 }
+
+@media (min-width: 550px) {
+    .six.columns {
+        width: calc(50% - 5px);
+    }
+
+    #page-content .sub_page > .row:has( > .six.columns + .six.columns) > .six.columns + .six.columns {
+        margin-left: 10px !important;
+    }
+}
