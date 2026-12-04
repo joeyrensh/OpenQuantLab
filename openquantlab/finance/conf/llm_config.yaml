@@ -118,6 +118,10 @@ features:
     prompt_file: custom_query_analysis.md
     timeout_seconds: 180
     max_output_tokens: 50000
+    # Local industry returns cover all mapped members. Only this many peers
+    # are passed to the model for web-based fundamental verification unless
+    # the user explicitly requests a smaller TOP_N set.
+    peer_research_limit: 10    
 
   market_report:
     prompt_file: market_report_analysis.md

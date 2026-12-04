@@ -10,6 +10,7 @@ import pandas as pd
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.utility.llm_client import (
+    get_llm_feature_settings,
     get_llm_settings,
     load_llm_prompt,
     request_llm,
@@ -244,6 +245,11 @@ def _parse_plan(text, query, active_page="", selected_symbol=""):
             if re.search(r"行业|板块|sector|industry", query, re.I)
             else "holdings"
         )
+    peer_comparison_requested = _requests_selected_industry_peers(
+        query, selected_symbol
+    )
+    if peer_comparison_requested:
+        scope = "industries"
 
     inferred_type, inferred_value = _infer_window(query)
     window_type = raw.get("window_type", inferred_type)
@@ -292,6 +298,15 @@ def _parse_plan(text, query, active_page="", selected_symbol=""):
     data_sources = list(
         dict.fromkeys(source for source in raw_data_sources if source in _DATA_SOURCES)
     )
+    if peer_comparison_requested:
+        for source in (
+            "industry_map",
+            "market_history",
+            "industry_rank",
+            "holdings_snapshot",
+        ):
+            if source not in data_sources:
+                data_sources.append(source)
     if symbol_scope == "active_universe" and "holdings_snapshot" not in data_sources:
         data_sources.append("holdings_snapshot")
     # Only an explicit count in the user's question may limit the context.
@@ -1675,6 +1690,165 @@ def _industry_return_scope(query, is_backtest):
     return "market"
 
 
+def _requests_selected_industry_peers(query, selected_symbol):
+    return bool(
+        selected_symbol
+        and re.search(
+            r"所属行业|同一行业|同行业|同业|行业成分股|行业内",
+            str(query or ""),
+            re.I,
+        )
+        and re.search(
+            r"股票|个股|成分股|走势|表现|强于|对比|比较|peer",
+            str(query or ""),
+            re.I,
+        )
+    )
+
+
+def _requests_peer_outperformance(query):
+    return bool(
+        re.search(
+            r"(?:强于|优于|跑赢|超过|胜过|表现更好).{0,12}"
+            r"(?:本股票|本股|所选股票|选中股票|当前股票|该股票|该股|selected stock)",
+            str(query or ""),
+            re.I,
+        )
+    )
+
+
+def _configured_peer_research_limit():
+    configured = get_llm_feature_settings("custom_query").get(
+        "peer_research_limit", 10
+    )
+    try:
+        value = int(configured)
+    except (TypeError, ValueError):
+        value = 10
+    return max(1, min(value, 50))
+
+
+def _selected_industry_peer_context(
+    selected_symbol,
+    industry_map,
+    returns,
+    latest,
+    plan,
+    market,
+    trade_date,
+    top_n=None,
+    research_limit=10,
+    query="",
+):
+    """Provide local peer returns and a bounded list for web-based fundamental research."""
+    if not selected_symbol:
+        return []
+    selected_key = str(selected_symbol).strip().upper()
+    selected_mapping = industry_map[industry_map["symbol"].eq(selected_key)]
+    if selected_mapping.empty:
+        return [
+            f"Selected symbol {selected_key} has no industry mapping in industry.csv; "
+            "peer comparison cannot be scoped reliably."
+        ]
+
+    industry = str(selected_mapping.iloc[0]["industry"]).strip()
+    members = industry_map[industry_map["industry"].eq(industry)].copy()
+    peer_rows = members.merge(returns, on="symbol", how="left").merge(
+        latest, on="symbol", how="left"
+    )
+    complete_mask = peer_rows["window_complete"].eq(True).fillna(False)
+    peer_rows["_complete_window"] = complete_mask
+    peer_rows["_comparison_return"] = peer_rows["return_pct"].where(
+        complete_mask, peer_rows["partial_return_pct"]
+    )
+    peer_rows.sort_values(
+        ["_complete_window", "_comparison_return"],
+        ascending=[False, False],
+        na_position="last",
+        inplace=True,
+    )
+    complete_rows = peer_rows[complete_mask].copy()
+    selected_rows = complete_rows[complete_rows["symbol"].eq(selected_key)]
+    selected_return = (
+        float(selected_rows.iloc[0]["return_pct"])
+        if not selected_rows.empty and pd.notna(selected_rows.iloc[0]["return_pct"])
+        else None
+    )
+    peer_candidates = complete_rows[~complete_rows["symbol"].eq(selected_key)].copy()
+    compare_outperformance = _requests_peer_outperformance(query)
+    if compare_outperformance:
+        if selected_return is None:
+            peer_candidates = peer_candidates.iloc[0:0]
+        else:
+            peer_candidates = peer_candidates[
+                peer_candidates["return_pct"].gt(selected_return)
+            ]
+    peer_candidates.sort_values("return_pct", ascending=False, inplace=True)
+    eligible_count = len(peer_candidates)
+    candidate_limit = top_n if top_n is not None else research_limit
+    candidates = peer_candidates.head(candidate_limit)
+    complete_count = len(complete_rows)
+    incomplete_count = len(peer_rows) - complete_count
+    label = _window_label(plan)
+    lines = [
+        f"Selected-symbol industry peer comparison: {selected_key} → {industry}; "
+        f"current industry.csv membership={len(members)} symbols; "
+        f"complete adjusted-K-line windows={complete_count}/{len(members)}; "
+        f"partial or unavailable windows={incomplete_count}.",
+        f"Peer data files: {market}stockinfo/industry.csv for current membership; "
+        f"{market}stockinfo/stock_*.csv for daily bars; "
+        f"{market}stockinfo/{market}_stock_actions_history.csv for corporate-action adjustment; "
+        f"{market}stockinfo/stock_{trade_date}.csv for latest close, PE, and total_value.",
+        f"Peer price-return basis: front-adjusted daily close return over {label}, ending at the report date. "
+        "For a session window, return = latest adjusted close / adjusted close at the baseline − 1; "
+        "the baseline is the close immediately before the requested window. Rows marked partial do not cover "
+        "the full requested window and must not be ranked as complete returns.",
+        "Available local fundamental/valuation fields from the latest stock snapshot are PE and market capitalization. "
+        "PE is a valuation measure, not a complete assessment of earnings growth or business quality; "
+        "verify those with dated financial disclosures or other cited sources.",
+        f"Selected stock complete-window adjusted return: "
+        f"{_fmt_pct(selected_return) if selected_return is not None else 'unavailable'}.",
+    ]
+    if compare_outperformance:
+        lines.append(
+            "Local screen: only peers with a complete requested-window return above the selected stock "
+            "are eligible for fundamental web research."
+        )
+    else:
+        lines.append(
+            "Local screen: peers with complete requested-window returns are ranked by adjusted return; "
+            "the selected symbol is excluded from peer candidates."
+        )
+    limit_label = "explicit user-requested TOP_N" if top_n is not None else "configured default"
+    lines.append(
+        f"Fundamental web-research candidates: {len(candidates)}/{eligible_count}; "
+        f"limit={candidate_limit} ({limit_label}). All mapped members were included in local K-line calculations, "
+        "but only the listed candidates are supplied for web-based fundamental verification."
+    )
+    if compare_outperformance and selected_return is None:
+        lines.append(
+            "The selected stock has no complete requested-window return, so a reliable local outperformance "
+            "screen cannot be made and no peer is selected for this combined comparison."
+        )
+    if eligible_count > len(candidates):
+        lines.append(
+            f"{eligible_count - len(candidates)} additional eligible peers were not sent for web research; "
+            "do not draw fundamental conclusions about them."
+        )
+    lines.append("Bounded peer candidates for fundamental verification:")
+    for rank, (_, row) in enumerate(candidates.iterrows(), start=1):
+        lines.append(
+            f"- #{rank} {row['symbol']} {row.get('name', '')} "
+            f"| adjusted_return={_fmt_pct(row.get('return_pct'))} "
+            f"| coverage=complete | window_start={row.get('window_start_date', 'n/a')} "
+            f"| sessions={row.get('observed_sessions', 'n/a')} "
+            f"| latest_close={_fmt_number(row.get('close'))} "
+            f"| PE={_fmt_number(row.get('pe'))} "
+            f"| latest_market_cap={_fmt_number(row.get('total_value'))}"
+        )
+    return lines
+
+
 def _window_start(plan, trade_date, open_dates=None):
     kind = plan["window_type"]
     if kind == "year_to_date":
@@ -2101,6 +2275,7 @@ def _industry_context(
     is_backtest=False,
     backtest_symbols=None,
     query="",
+    selected_symbol="",
 ):
     industry_path = FINANCE_ROOT / f"{market}stockinfo" / "industry.csv"
     if not industry_path.exists():
@@ -2114,33 +2289,50 @@ def _industry_context(
     industry_map["industry"] = industry_map["industry"].str.strip()
     industry_map = industry_map.drop_duplicates("symbol", keep="last")
 
-    return_scope = _industry_return_scope(query, is_backtest)
-    if return_scope == "holdings":
-        scope_symbols = set(
-            holdings.get("SYMBOL", pd.Series(dtype=str)).astype(str).str.upper()
-        )
-        scope_label = "the current page's open holdings"
-    elif return_scope == "backtest_universe":
-        scope_symbols = set(backtest_symbols or [])
-        scope_label = "the selected backtest input symbol list"
-    else:
-        scope_symbols = None
-        scope_label = f"the full mapped {market.upper()} market universe"
-
-    ranked_industries = industry_map
-    if scope_symbols is not None:
+    peer_comparison_requested = _requests_selected_industry_peers(
+        query, selected_symbol
+    )
+    if peer_comparison_requested:
+        selected_key = str(selected_symbol).strip().upper()
+        selected_mapping = industry_map[industry_map["symbol"].eq(selected_key)]
+        if selected_mapping.empty:
+            return (
+                f"Selected symbol {selected_key} has no industry mapping in industry.csv; "
+                "peer comparison cannot be scoped reliably."
+            )
+        selected_industry = str(selected_mapping.iloc[0]["industry"]).strip()
         ranked_industries = industry_map[
-            industry_map["symbol"].isin(scope_symbols)
+            industry_map["industry"].eq(selected_industry)
         ].copy()
+        scope_label = f"the selected stock's mapped industry ({selected_industry})"
+    else:
+        return_scope = _industry_return_scope(query, is_backtest)
+        if return_scope == "holdings":
+            scope_symbols = set(
+                holdings.get("SYMBOL", pd.Series(dtype=str)).astype(str).str.upper()
+            )
+            scope_label = "the current page's open holdings"
+        elif return_scope == "backtest_universe":
+            scope_symbols = set(backtest_symbols or [])
+            scope_label = "the selected backtest input symbol list"
+        else:
+            scope_symbols = None
+            scope_label = f"the full mapped {market.upper()} market universe"
+
+        ranked_industries = industry_map
+        if scope_symbols is not None:
+            ranked_industries = industry_map[
+                industry_map["symbol"].isin(scope_symbols)
+            ].copy()
         if ranked_industries.empty:
             return f"No symbols in {scope_label} have an industry mapping."
 
-    returns = _load_returns(
+    all_returns = _load_returns(
         market, ranked_industries["symbol"].tolist(), trade_date, plan
     )
-    if returns.empty:
+    if all_returns.empty:
         return f"No adjusted price history is available for {scope_label}."
-    returns = returns[returns["window_complete"].eq(True)]
+    returns = all_returns[all_returns["window_complete"].eq(True)].copy()
     latest_path = FINANCE_ROOT / f"{market}stockinfo" / f"stock_{trade_date}.csv"
     latest = pd.read_csv(
         latest_path,
@@ -2148,12 +2340,24 @@ def _industry_context(
         dtype={"symbol": str, "name": str},
     )
     latest["symbol"] = latest["symbol"].str.strip().str.upper()
-    latest = latest[
-        latest["symbol"].isin(set(ranked_industries["symbol"]))
-    ].copy()
     for column in ("close", "total_value", "pe"):
         latest[column] = pd.to_numeric(latest[column], errors="coerce")
     latest = latest.drop_duplicates("symbol", keep="last")
+    latest = latest[latest["symbol"].isin(set(ranked_industries["symbol"]))].copy()
+    peer_context = _selected_industry_peer_context(
+        selected_symbol,
+        industry_map,
+        all_returns,
+        latest,
+        plan,
+        market,
+        trade_date,
+        top_n=top_n,
+        research_limit=_configured_peer_research_limit(),
+        query=query,
+    ) if peer_comparison_requested else []
+    if peer_comparison_requested:
+        return "\n".join(peer_context)
 
     # Unmapped names and symbols without recent K-lines/capitalization are excluded.
     ranked = (
@@ -2163,9 +2367,13 @@ def _industry_context(
     ranked["total_value"] = pd.to_numeric(ranked["total_value"], errors="coerce")
     ranked = ranked[ranked["total_value"].gt(0)].copy()
     if ranked.empty:
-        return (
-            f"No symbols in {scope_label} have a complete return window and positive latest market capitalization."
-        )
+        if peer_context:
+            peer_context.append(
+                f"Industry aggregate ranking is unavailable: no symbols in {scope_label} "
+                "have both a complete return window and positive latest market capitalization."
+            )
+            return "\n".join(peer_context)
+        return f"No symbols in {scope_label} have a complete return window and positive latest market capitalization."
     ranked["weighted_return"] = ranked["return_pct"] * ranked["total_value"]
     summary = (
         ranked.groupby("industry", as_index=False)
@@ -2256,6 +2464,8 @@ def _industry_context(
             f"| mapped symbols with data={row['symbols_with_data']} "
             f"| latest market cap sum={_fmt_number(row['industry_market_cap'])}"
         )
+
+    lines.extend(peer_context)
 
     if not summary.empty:
         leader = summary.iloc[0]
@@ -2476,6 +2686,7 @@ def _industry_context_for_query(
                 is_backtest=is_backtest,
                 backtest_symbols=backtest_symbols,
                 query=query,
+                selected_symbol=selected_symbol,
             )
             for window_plan in _requested_window_plans(query, plan)
         ]
