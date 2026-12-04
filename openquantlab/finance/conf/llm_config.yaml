@@ -112,7 +112,7 @@ features:
     tools: []
     request_params:
       reasoning:
-        effort: low
+        effort: high
 
   custom_query:
     prompt_file: custom_query_analysis.md

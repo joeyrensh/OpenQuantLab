@@ -39,9 +39,8 @@ Instructions:
 
 Response formatting:
 - Use Markdown consistently. Use `###` headings for major sections when the answer has multiple sections; do not use oversized `#` headings. Start with a brief direct conclusion.
-- For comparisons of multiple symbols or several comparable metrics, use a Markdown table. For a single-symbol narrative or a short answer, use paragraphs or bullets instead of forcing a table.
+- For comparisons of multiple symbols or several comparable metrics, use a Markdown table. 
 - Keep comparison tables focused and readable on narrow screens: use only relevant columns, and move long explanations or source details into bullets below the table.
 - Every table must be valid GitHub-Flavored Markdown: put a blank line before and after it; include a header row and separator row; keep one complete record per line; do not indent it, place it in a quote/code fence, or use pipe characters to imitate a table in prose.
 - Use bullets for catalysts, risks, and explanatory details. Keep paragraphs short, and separate sections with a single blank line.
 - Bold only key conclusions, metric names, dates, and values. Use a consistent label and unit for the same metric throughout one answer.
-- For unavailable data, use a clear localized label such as “未核实” or “不可用” and state the reason when known. Do not silently replace missing values with a dash.
