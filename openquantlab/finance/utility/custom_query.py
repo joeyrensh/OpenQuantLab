@@ -147,11 +147,8 @@ def _parse_plan(text, query):
         window_value = 0
     if scope == "industries" and window_type == "since_open_date":
         window_type, window_value = "sessions", 10
-    try:
-        top_n = max(1, min(10, int(raw.get("top_n", 5))))
-    except (TypeError, ValueError):
-        top_n = 5
-    top_n = _infer_top_n(query) or top_n
+    # Only an explicit count in the user's question may limit the context.
+    top_n = _infer_top_n(query)
 
     return {
         "scope": scope,
@@ -182,7 +179,7 @@ def _fallback_plan(query):
         "scope": scope,
         "window_type": window_type,
         "window_value": window_value,
-        "top_n": _infer_top_n(query) or 5,
+        "top_n": _infer_top_n(query),
     }
 
 
@@ -713,7 +710,7 @@ def _position_pnl_history_context(
     trade_date,
     plan,
     selected_symbol="",
-    top_n=5,
+    top_n=None,
     query="",
     history=None,
     universe_symbols=None,
@@ -942,7 +939,11 @@ def _position_pnl_history_context(
             item["symbol"],
         )
     )
-    items_to_show = summary[:1] if selected_symbol else summary[:max(1, top_n)]
+    items_to_show = (
+        summary[:1]
+        if selected_symbol
+        else summary[: _context_limit(top_n, len(summary))]
+    )
     for item in items_to_show:
         current_text = (
             f"current_holding=yes, OPEN_DATE={item['open_date']}, "
@@ -1159,6 +1160,11 @@ def _fmt_number(value):
     return "n/a" if pd.isna(number) else f"{number:,.2f}"
 
 
+def _context_limit(top_n, total):
+    """Use every available row unless the user explicitly requested a count."""
+    return total if top_n is None else min(top_n, total)
+
+
 def _metric_windows():
     """Read the live windows used to build portfolio snapshots."""
     try:
@@ -1257,8 +1263,13 @@ def _holdings_context(
     if re.search(r"行业|板块|industr(?:y|ies)|sector", str(query or ""), re.I):
         lines.extend(["", _page_industry_rank_context(prefix, holdings, market=market)])
     complete = merged[merged["window_complete"].eq(True)]
-    lines.append(f"Top {min(top_n, len(complete))} holdings with complete history:")
-    for _, row in complete.head(top_n).iterrows():
+    complete_limit = _context_limit(top_n, len(complete))
+    lines.append(
+        f"Top {complete_limit} holdings with complete history:"
+        if top_n is not None
+        else f"All {len(complete)} holdings with complete history:"
+    )
+    for _, row in complete.head(complete_limit).iterrows():
         open_key = _date_key(row.get("OPEN DATE"))
         requested_start = _date_key(row.get("requested_start_date"))
         position_covers_window = (
@@ -1280,7 +1291,8 @@ def _holdings_context(
                 metrics=_snapshot_metrics_text(row, chart_window, risk_window),
             )
         )
-    incomplete = merged[~merged["window_complete"].eq(True)].head(top_n)
+    incomplete_rows = merged[~merged["window_complete"].eq(True)]
+    incomplete = incomplete_rows.head(_context_limit(top_n, len(incomplete_rows)))
     if not incomplete.empty:
         lines.append("Incomplete window/latest-date coverage (partial return shown, excluded from the ranking):")
         for _, row in incomplete.iterrows():
@@ -1369,8 +1381,13 @@ def _backtest_context(
         if rank_positions
         else "selected backtest symbol universe"
     )
-    lines.append(f"Top {min(top_n, len(complete))} {scope_description} with complete price history:")
-    for _, row in complete.head(top_n).iterrows():
+    complete_limit = _context_limit(top_n, len(complete))
+    lines.append(
+        f"Top {complete_limit} {scope_description} with complete price history:"
+        if top_n is not None
+        else f"All {len(complete)} {scope_description} with complete price history:"
+    )
+    for _, row in complete.head(complete_limit).iterrows():
         position = positions[positions["SYMBOL"] == row["SYMBOL"]]
         position = position.iloc[0] if not position.empty else None
         position_text = (
@@ -1388,7 +1405,8 @@ def _backtest_context(
             f"| sessions={row.get('observed_sessions', 'n/a')}{position_text}"
         )
 
-    incomplete = merged[~merged["window_complete"].eq(True)].head(top_n)
+    incomplete_rows = merged[~merged["window_complete"].eq(True)]
+    incomplete = incomplete_rows.head(_context_limit(top_n, len(incomplete_rows)))
     if not incomplete.empty:
         lines.append("Symbols excluded from the complete-window ranking due to missing date coverage:")
         for _, row in incomplete.iterrows():
@@ -1398,7 +1416,8 @@ def _backtest_context(
             )
 
     lines.append(f"Current open backtest positions: {len(positions)} symbols.")
-    for _, row in positions.head(max(top_n, 10)).iterrows():
+    position_limit = len(positions) if top_n is None else max(top_n, 10)
+    for _, row in positions.head(position_limit).iterrows():
         lines.append(
             f"- {row.get('SYMBOL', '')} | OPEN_DATE={row.get('OPEN DATE', 'unknown')} "
             f"| PNL={_fmt_number(row.get('PNL'))} | PNL_RATIO={_fmt_pct(row.get('PNL RATIO'))} "
@@ -1637,9 +1656,13 @@ def _industry_context(
         f"Industry return ranking scope: {scope_label}.",
         "Cap-weighted industry return = sum(symbol adjusted-close return x latest total_value market cap) / sum(latest total_value market cap), within the stated ranking scope. `total_value` is the latest daily file's market-cap field.",
         industry_rank_description,
-        f"Top {min(top_n, len(summary))} industries by cap-weighted return within {scope_label}:",
+        (
+            f"Top {_context_limit(top_n, len(summary))} industries by cap-weighted return within {scope_label}:"
+            if top_n is not None
+            else f"All {len(summary)} industries by cap-weighted return within {scope_label}:"
+        ),
     ]
-    for _, row in summary.head(top_n).iterrows():
+    for _, row in summary.head(_context_limit(top_n, len(summary))).iterrows():
         lines.append(
             f"- #{row['rank']} {row['industry']} | return={_fmt_pct(row['industry_return_pct'])} "
             f"| mapped symbols with data={row['symbols_with_data']} "
