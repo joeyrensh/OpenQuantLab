@@ -184,7 +184,7 @@ def summarize_lifetime_position_pnl(trades, details, symbol, current_pnl=None):
 
 
 def format_metric_definitions(analysis):
-    """Render canonical metric definitions from market_report_analysis.yaml."""
+    """Render canonical metric definitions from market_report/analysis.yaml."""
     sections = analysis.get("metric_definitions", {}) if isinstance(analysis, dict) else {}
     lines = []
     for section, definitions in sections.items():
@@ -198,7 +198,7 @@ def format_metric_definitions(analysis):
 
 def load_metric_analysis():
     """Load the single YAML source that defines report/custom-query metric semantics."""
-    config_path = FINANCE_ROOT / "conf" / "market_report_analysis.yaml"
+    config_path = FINANCE_ROOT / "conf" / "market_report" / "analysis.yaml"
     return YAML(typ="safe").load(config_path.read_text()) or {}
 
 

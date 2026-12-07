@@ -1984,7 +1984,7 @@ def _metric_windows():
 
 def _canonical_metric_context(market, page, trade_date):
     """Add YAML-defined metric semantics to every custom-query request."""
-    config_path = FINANCE_ROOT / "conf" / "market_report_analysis.yaml"
+    config_path = FINANCE_ROOT / "conf" / "market_report" / "analysis.yaml"
     try:
         analysis = load_metric_analysis()
     except (OSError, ValueError):

@@ -37,9 +37,9 @@ class DynamicMarketReport:
         self.trade_date = pd.to_datetime(trade_date).strftime("%Y-%m-%d")
         self.ticker_trade_date = pd.to_datetime(trade_date).strftime("%Y%m%d")
         yaml = YAML(typ="safe")
-        conf_dir = FINANCE_ROOT / "conf"
-        self.analysis = yaml.load((conf_dir / "market_report_analysis.yaml").read_text())
-        self.format = yaml.load((conf_dir / "market_report_format.yaml").read_text())
+        conf_dir = FINANCE_ROOT / "conf" / "market_report"
+        self.analysis = yaml.load((conf_dir / "analysis.yaml").read_text())
+        self.format = yaml.load((conf_dir / "format.yaml").read_text())
 
     @staticmethod
     def _progress(message):
@@ -55,7 +55,7 @@ class DynamicMarketReport:
 
     @classmethod
     def _json_schema_errors(cls, value, schema, path=()):
-        """Validate the JSON Schema subset used by market_report_analysis.yaml."""
+        """Validate the JSON Schema subset used by market_report/analysis.yaml."""
         errors = []
         value_type = schema.get("type")
         valid_types = {
@@ -839,31 +839,31 @@ class DynamicMarketReport:
         schema = copy.deepcopy(self.analysis.get("llm", {}).get("response_schema"))
         if not isinstance(schema, dict):
             raise ValueError(
-                "LLM response_schema must be an object in market_report_analysis.yaml"
+                "LLM response_schema must be an object in market_report/analysis.yaml"
             )
         properties = schema.get("properties", {})
         if not isinstance(properties, dict):
             raise ValueError(
                 "LLM response_schema properties must be an object in "
-                "market_report_analysis.yaml"
+                "market_report/analysis.yaml"
             )
         candidates_schema = properties.get("candidates", {})
         if not isinstance(candidates_schema, dict):
             raise ValueError(
                 "LLM response_schema candidates must be an object in "
-                "market_report_analysis.yaml"
+                "market_report/analysis.yaml"
             )
         items_schema = candidates_schema.get("items", {})
         if not isinstance(items_schema, dict):
             raise ValueError(
                 "LLM response_schema candidate items must be an object in "
-                "market_report_analysis.yaml"
+                "market_report/analysis.yaml"
             )
         item_properties = items_schema.get("properties", {})
         if not isinstance(item_properties, dict):
             raise ValueError(
                 "LLM response_schema candidate properties must be an object in "
-                "market_report_analysis.yaml"
+                "market_report/analysis.yaml"
             )
         symbols = [item["symbol"] for item in shortlist]
         if symbols:
@@ -882,7 +882,7 @@ class DynamicMarketReport:
         if schema.get("type") != "object":
             raise ValueError(
                 "Market report response_schema structure is invalid in "
-                "market_report_analysis.yaml"
+                "market_report/analysis.yaml"
             )
         return schema
 
@@ -953,13 +953,13 @@ class DynamicMarketReport:
 
         if response_schema is None:
             response_schema = YAML(typ="safe").load(
-                (FINANCE_ROOT / "conf" / "market_report_analysis.yaml").read_text(
+                (FINANCE_ROOT / "conf" / "market_report" / "analysis.yaml").read_text(
                     encoding="utf-8"
                 )
             ).get("llm", {}).get("response_schema")
             if not isinstance(response_schema, dict):
                 raise ValueError(
-                    "LLM response_schema is missing from market_report_analysis.yaml"
+                    "LLM response_schema is missing from market_report/analysis.yaml"
                 )
         candidate_schema = (
             response_schema.get("properties", {})
