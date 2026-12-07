@@ -736,8 +736,20 @@ class TableCallback:
                             on_progress=publish_progress,
                         )
                     else:
+                        publish_progress("Preparing selected-stock analysis…")
+                        llm_settings = get_llm_settings("stock_analysis")
+                        if any(
+                            str(tool.get("type", "")).startswith("web_search")
+                            for tool in llm_settings.get("tools", [])
+                            if isinstance(tool, dict)
+                        ):
+                            publish_progress(
+                                "Submitting the analysis request with web search enabled…"
+                            )
+                        else:
+                            publish_progress("Submitting the analysis request…")
                         ai_result = request_llm(
-                            get_llm_settings("stock_analysis"),
+                            llm_settings,
                             request_prompt,
                             on_text_delta=publish_delta,
                             on_progress=publish_progress,
