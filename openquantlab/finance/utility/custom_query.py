@@ -1755,7 +1755,9 @@ def _selected_industry_peer_context(
         na_position="last",
         inplace=True,
     )
-    complete_rows = peer_rows[complete_mask].copy()
+    # peer_rows was sorted in place above; use its sorted helper column instead of
+    # aligning the pre-sort boolean Series against the reordered index.
+    complete_rows = peer_rows.loc[peer_rows["_complete_window"]].copy()
     selected_rows = complete_rows[complete_rows["symbol"].eq(selected_key)]
     selected_return = (
         float(selected_rows.iloc[0]["return_pct"])
