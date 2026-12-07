@@ -6,6 +6,7 @@ from finance import FINANCE_ROOT
 from finance.dashreport.utils import Header
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.data_loader import ReportDataLoader
+from finance.dashreport.pages.common_prompt_presets import common_prompt_buttons
 
 
 class PageLayout:
@@ -646,13 +647,6 @@ class PageLayout:
                         ),
                     ],
                 ),
-                html.Button(
-                    "AI Analysis",
-                    id="global_btn_ai_summary",
-                    type="button",
-                    className="ai-analysis-btn",
-                    style={"display": "none", "cursor": "pointer"},
-                ),
                 dcc.Store(id="store_selected_cell_info", data=None),
                 dcc.Store(id="ai_is_loading", data=False),
                 dcc.Store(id="ai_summary_done", data=False),
@@ -678,6 +672,16 @@ class PageLayout:
                             id="ai_summary_display",
                             className="ai-summary-display ai-summary-placeholder",
                         ),
+                        html.Div(
+                            html.Button(
+                                "AI Analysis",
+                                id="global_btn_ai_summary",
+                                type="button",
+                                className="ai-analysis-btn",
+                                style={"display": "none", "cursor": "pointer"},
+                            ),
+                            className="ai-summary-action-row",
+                        ),
                         html.Details(
                             [
                                 html.Summary("Custom prompt (optional)"),
@@ -685,8 +689,12 @@ class PageLayout:
                                     id="ai_summary_box",
                                     value="",
                                     placeholder="Type a custom prompt to override the default analysis.",
-                                    rows=2,
+                                    rows=1,
                                     className="ai-summary-editor",
+                                ),
+                                html.Div(
+                                    common_prompt_buttons(),
+                                    className="ai-summary-prompt-presets",
                                 ),
                             ],
                             className="ai-summary-prompt-editor",

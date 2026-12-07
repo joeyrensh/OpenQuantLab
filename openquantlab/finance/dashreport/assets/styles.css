@@ -1402,6 +1402,7 @@ input[type="radio"]:checked::before {
 
 /* --- AI分析按钮及大模型文本框面板 --- */
 .ai-analysis-panel {
+    position: relative;
     border: 1px solid var(--dash-table-border-color);
     padding: 6px 2px;
     min-height: 80px;
@@ -1415,18 +1416,18 @@ input[type="radio"]:checked::before {
     display: block;
     width: 100%;
     height: auto;
-    min-height: 60px;
-    overflow-y: auto;
+    min-height: 32px;
+    overflow-y: hidden;
     box-sizing: border-box;
     resize: none;
-    padding: 5px 0;
+    padding: 0;
     border: 0 !important;
     border-radius: 0 !important;
     background: transparent;
     color: var(--text-color) !important;
     font-family: var(--font-family);
     font-size: 1.3rem;
-    line-height: 1.6;
+    line-height: 1.25;
     margin-bottom: 0;
     outline: none;
 }
@@ -1443,6 +1444,15 @@ input[type="radio"]:checked::before {
 
 #page-content .ai-summary-display strong {
     font-weight: 700;
+}
+
+#page-content .ai-summary-action-row {
+    display: flex;
+    justify-content: flex-end;
+    position: absolute;
+    top: 6px;
+    right: 5px;
+    z-index: 5;
 }
 
 #page-content .ai-summary-response {
@@ -1581,6 +1591,45 @@ input[type="radio"]:checked::before {
     cursor: pointer;
 }
 
+#page-content .ai-summary-prompt-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 5px 0 3px;
+}
+
+#page-content .ai-summary-prompt-chip {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    padding: 5px 9px;
+    border: 1px solid var(--dash-table-border-color);
+    border-radius: 9px;
+    background: var(--background-color);
+    color: var(--text-color);
+    cursor: pointer;
+    font-family: var(--font-family);
+    font-size: 1.3rem;
+    font-weight: 300;
+    letter-spacing: normal !important;
+    line-height: 1;
+    text-align: left;
+    text-transform: none !important;
+    transition: background-color 120ms ease, border-color 120ms ease;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+#page-content .ai-summary-prompt-chip:hover {
+    border-color: var(--blue-line-color);
+    background: var(--date-bg-color);
+}
+
+#page-content .ai-summary-prompt-chip:focus-visible {
+    outline: 2px solid var(--blue-line-color);
+    outline-offset: 2px;
+}
+
 #page-content .ai-summary-editor::placeholder {
     font-weight: 300;
     line-height: 1;
@@ -1588,13 +1637,9 @@ input[type="radio"]:checked::before {
 }
 
 .ai-analysis-btn {
-    position: absolute !important;
-    bottom: 8px !important;
-    right: 8px !important;
-    top: auto !important;         
+    position: static !important;
     height: 38px !important;
-    margin-top: 0 !important;     
-    z-index: 20 !important;
+    margin: 0 !important;
     padding: 0 14px !important;
     font-size: 1.3rem;
     line-height: 38px;
@@ -2165,6 +2210,12 @@ input[type="radio"]:checked::before {
   }
 
   #page-content .ai-summary-editor {
+    font-size: 1.05rem;
+    min-height: 28px;
+  }
+
+  #page-content .ai-summary-prompt-chip {
+    padding: 3px 8px;
     font-size: 1.05rem;
   }
 

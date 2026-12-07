@@ -20,6 +20,7 @@ from dash import (
 from flask import session
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
+from finance.dashreport.pages.common_prompt_presets import common_prompt_for_value
 from finance.utility.llm_client import (
     get_llm_settings,
     load_llm_prompt,
@@ -270,6 +271,18 @@ class TableCallback:
             return
 
         @callback(
+            Output("ai_summary_box", "value", allow_duplicate=True),
+            Input({"type": "ai-summary-prompt-preset", "index": ALL}, "n_clicks"),
+            prevent_initial_call=True,
+        )
+        def apply_common_prompt_preset(_clicks):
+            triggered_id = ctx.triggered_id
+            if not isinstance(triggered_id, dict):
+                return no_update
+            prompt = common_prompt_for_value(triggered_id.get("index"))
+            return prompt if prompt else no_update
+
+        @callback(
             Output(
                 {
                     "type": "dynamic-table",
@@ -488,7 +501,7 @@ class TableCallback:
                         if (!editor) return;
 
                         editor.style.height = "auto";
-                        editor.style.height = Math.max(editor.scrollHeight, 34) + "px";
+                        editor.style.height = Math.max(editor.scrollHeight, 28) + "px";
                     };
                 }
 

@@ -17,6 +17,7 @@ from finance.utility.backtrader_exec import BacktraderExec
 from finance.utility.tickerinfo import TickerInfo
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
+from finance.dashreport.pages.common_prompt_presets import common_prompt_buttons
 from threading import Lock
 from collections import defaultdict
 
@@ -1519,16 +1520,6 @@ class BacktestPage:
                         ),
                     ],
                 ),
-                # ─── 2. 按钮：绝对定位跟随右下角 ───
-                html.Button(
-                    "AI Analysis",
-                    id="global_btn_ai_summary",
-                    className="ai-analysis-btn",
-                    style={
-                        "display": "none",
-                        "cursor": "pointer",
-                    },
-                ),
                 dcc.Store(id="store_selected_cell_info", data=None),
                 dcc.Store(id="ai_is_loading", data=False),
                 dcc.Store(id="ai_summary_done", data=False),
@@ -1554,6 +1545,18 @@ class BacktestPage:
                             id="ai_summary_display",
                             className="ai-summary-display ai-summary-placeholder",
                         ),
+                        html.Div(
+                            html.Button(
+                                "AI Analysis",
+                                id="global_btn_ai_summary",
+                                className="ai-analysis-btn",
+                                style={
+                                    "display": "none",
+                                    "cursor": "pointer",
+                                },
+                            ),
+                            className="ai-summary-action-row",
+                        ),
                         html.Details(
                             [
                                 html.Summary("Custom prompt (optional)"),
@@ -1561,8 +1564,12 @@ class BacktestPage:
                                     id="ai_summary_box",
                                     value="",
                                     placeholder="Type a custom prompt to override the default analysis.",
-                                    rows=2,
+                                    rows=1,
                                     className="ai-summary-editor",
+                                ),
+                                html.Div(
+                                    common_prompt_buttons(),
+                                    className="ai-summary-prompt-presets",
                                 ),
                             ],
                             className="ai-summary-prompt-editor",
