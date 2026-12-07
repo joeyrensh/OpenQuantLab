@@ -1475,6 +1475,32 @@ input[type="radio"]:checked::before {
     margin-bottom: 0;
 }
 
+#page-content .ai-summary-progress {
+    margin-bottom: 0.45em;
+    padding: 0.35em 0.55em;
+    border-left: 3px solid var(--blue-line-color);
+    background-color: var(--kpi-background);
+    font-size: 0.9em;
+    line-height: 1.4;
+}
+
+#page-content .ai-summary-progress p {
+    margin: 0;
+}
+
+#page-content .ai-summary-progress ul {
+    margin: 0;
+    padding-left: 1.25em;
+}
+
+#page-content .ai-summary-progress li {
+    margin-bottom: 0.12em;
+}
+
+#page-content .ai-summary-progress li:last-child {
+    margin-bottom: 0;
+}
+
 #page-content .ai-summary-response h1,
 #page-content .ai-summary-response h2,
 #page-content .ai-summary-response h3,

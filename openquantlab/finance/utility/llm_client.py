@@ -340,6 +340,7 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                 search_count = 0
                 extractor_count = 0
                 reasoning_status_sent = False
+                searched_source_urls = set()
                 for event in client.responses.create(**request):
                     event_type = _field(event, "type")
                     item = _field(event, "item")
@@ -358,6 +359,17 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                         if item_type == "web_search_call":
                             action = _field(item, "action", {}) or {}
                             sources = _field(action, "sources", []) or []
+                            source_urls = []
+                            for source in sources:
+                                source_url = (
+                                    source
+                                    if isinstance(source, str)
+                                    else _field(source, "url", "")
+                                )
+                                source_url = str(source_url or "").strip()
+                                if source_url.startswith(("https://", "http://")):
+                                    source_urls.append(source_url)
+                                    searched_source_urls.add(source_url)
                             query = " ".join(
                                 str(_field(action, "query", "") or "").split()
                             )[:120]
@@ -366,12 +378,34 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                                 if query
                                 else "Search complete "
                             )
-                            emit_progress(f"{detail}({len(sources)} sources).")
+                            detail += (
+                                f"({len(source_urls)} source pages; "
+                                f"{len(searched_source_urls)} unique so far)."
+                            )
+                            if source_urls:
+                                shown_urls = source_urls[:10]
+                                detail += " Pages: " + " · ".join(
+                                    f"<{url}>" for url in shown_urls
+                                )
+                                if len(source_urls) > len(shown_urls):
+                                    detail += f" · and {len(source_urls) - len(shown_urls)} more"
+                            emit_progress(detail)
                         elif item_type == "web_extractor_call":
                             urls = _field(item, "urls", []) or []
-                            emit_progress(
-                                f"Source review complete ({len(urls)} pages)."
-                            )
+                            valid_urls = [
+                                str(url).strip()
+                                for url in urls
+                                if str(url).strip().startswith(("https://", "http://"))
+                            ]
+                            detail = f"Source review complete ({len(urls)} pages)."
+                            if valid_urls:
+                                shown_urls = valid_urls[:10]
+                                detail += " Opened: " + " · ".join(
+                                    f"<{url}>" for url in shown_urls
+                                )
+                                if len(valid_urls) > len(shown_urls):
+                                    detail += f" · and {len(valid_urls) - len(shown_urls)} more"
+                            emit_progress(detail)
                     elif event_type == "response.reasoning_text.delta":
                         if not reasoning_status_sent:
                             reasoning_status_sent = True

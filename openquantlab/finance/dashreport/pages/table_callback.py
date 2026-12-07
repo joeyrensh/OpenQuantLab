@@ -219,9 +219,20 @@ def _render_ai_summary(summary):
     header = summary.get("header")
     body = summary.get("body")
     prompt = summary.get("prompt")
+    progress = summary.get("progress") or []
 
     if header:
         children.append(html.Div(header, className="ai-summary-stock-header"))
+    if progress:
+        progress_text = "\n".join(f"- {message}" for message in progress)
+        children.append(
+            dcc.Markdown(
+                _bold_markdown_numeric_tokens(progress_text),
+                className="ai-summary-response ai-summary-progress",
+                link_target="_blank",
+                dangerously_allow_html=False,
+            )
+        )
     if body:
         if header:
             body = _stock_analysis_markdown(body)
@@ -693,7 +704,6 @@ class TableCallback:
             ):
                 streamed_parts = []
                 progress_messages = []
-                answer_started = False
                 stock_header = (
                     f"Symbol: {sym} Name: {nm.strip('88+')}:"
                     if include_stock_header
@@ -701,7 +711,7 @@ class TableCallback:
                 )
 
                 def publish_progress(message):
-                    if answer_started or not message:
+                    if not message:
                         return
                     if not progress_messages or progress_messages[-1] != message:
                         progress_messages.append(message)
@@ -710,18 +720,18 @@ class TableCallback:
                         if task and task.get("status") == "loading":
                             task["partial_result"] = {
                                 "header": stock_header,
-                                "body": "\n".join(progress_messages[-5:]),
+                                "progress": progress_messages[-30:],
+                                "body": "".join(streamed_parts),
                             }
 
                 def publish_delta(delta):
-                    nonlocal answer_started
-                    answer_started = True
                     streamed_parts.append(delta)
                     with cache_lock:
                         task = AI_TASK_CACHE.get(key)
                         if task and task.get("status") == "loading":
                             task["partial_result"] = {
                                 "header": stock_header,
+                                "progress": progress_messages[-30:],
                                 "body": "".join(streamed_parts),
                             }
 
