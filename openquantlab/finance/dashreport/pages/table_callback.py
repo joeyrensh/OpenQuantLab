@@ -219,20 +219,9 @@ def _render_ai_summary(summary):
     header = summary.get("header")
     body = summary.get("body")
     prompt = summary.get("prompt")
-    progress = summary.get("progress") or []
 
     if header:
         children.append(html.Div(header, className="ai-summary-stock-header"))
-    if progress:
-        progress_text = "\n".join(f"- {message}" for message in progress)
-        children.append(
-            dcc.Markdown(
-                _bold_markdown_numeric_tokens(progress_text),
-                className="ai-summary-response ai-summary-progress",
-                link_target="_blank",
-                dangerously_allow_html=False,
-            )
-        )
     if body:
         if header:
             body = _stock_analysis_markdown(body)
@@ -690,8 +679,6 @@ class TableCallback:
                     "result": None,
                     "partial_result": None,
                     "prompt_summary": summarize_prompt(prompt),
-                    "progress_version": 0,
-                    "progress_version_seen": 0,
                 }
 
             def async_llm_worker(
@@ -706,6 +693,7 @@ class TableCallback:
             ):
                 streamed_parts = []
                 progress_messages = []
+                answer_started = False
                 stock_header = (
                     f"Symbol: {sym} Name: {nm.strip('88+')}:"
                     if include_stock_header
@@ -713,34 +701,27 @@ class TableCallback:
                 )
 
                 def publish_progress(message):
-                    if not message:
+                    if answer_started or not message:
                         return
-                    is_new_message = (
-                        not progress_messages or progress_messages[-1] != message
-                    )
-                    if is_new_message:
+                    if not progress_messages or progress_messages[-1] != message:
                         progress_messages.append(message)
                     with cache_lock:
                         task = AI_TASK_CACHE.get(key)
                         if task and task.get("status") == "loading":
-                            if is_new_message:
-                                task["progress_version"] = (
-                                    task.get("progress_version", 0) + 1
-                                )
                             task["partial_result"] = {
                                 "header": stock_header,
-                                "progress": progress_messages[-30:],
-                                "body": "".join(streamed_parts),
+                                "body": "\n".join(progress_messages[-5:]),
                             }
 
                 def publish_delta(delta):
+                    nonlocal answer_started
+                    answer_started = True
                     streamed_parts.append(delta)
                     with cache_lock:
                         task = AI_TASK_CACHE.get(key)
                         if task and task.get("status") == "loading":
                             task["partial_result"] = {
                                 "header": stock_header,
-                                "progress": progress_messages[-30:],
                                 "body": "".join(streamed_parts),
                             }
 
@@ -755,20 +736,8 @@ class TableCallback:
                             on_progress=publish_progress,
                         )
                     else:
-                        publish_progress("Preparing selected-stock analysis…")
-                        llm_settings = get_llm_settings("stock_analysis")
-                        if any(
-                            str(tool.get("type", "")).startswith("web_search")
-                            for tool in llm_settings.get("tools", [])
-                            if isinstance(tool, dict)
-                        ):
-                            publish_progress(
-                                "Submitting the analysis request with web search enabled…"
-                            )
-                        else:
-                            publish_progress("Submitting the analysis request…")
                         ai_result = request_llm(
-                            llm_settings,
+                            get_llm_settings("stock_analysis"),
                             request_prompt,
                             on_text_delta=publish_delta,
                             on_progress=publish_progress,
@@ -784,44 +753,13 @@ class TableCallback:
 
                 # Keep header, analysis and submitted prompt separate for rich rendering.
                 with cache_lock:
-                    previous_task = AI_TASK_CACHE.get(key) or {}
-                    unseen_progress = previous_task.get(
-                        "progress_version", 0
-                    ) > previous_task.get("progress_version_seen", 0)
-                    has_search_progress = any(
-                        any(
-                            marker in message.lower()
-                            for marker in (
-                                "searching the web",
-                                "search complete",
-                                "reading source pages",
-                                "source review complete",
-                                "web search step",
-                            )
-                        )
-                        for message in progress_messages
-                    )
-                    progress_was_missed = unseen_progress and has_search_progress
                     AI_TASK_CACHE[key] = {
-                        "status": (
-                            "success_pending_progress"
-                            if progress_was_missed
-                            else "success"
-                        ),
+                        "status": "success",
                         "result": {
                             "header": stock_header,
                             "body": ai_result,
                             "prompt": summarize_prompt(request_prompt),
                         },
-                        "pending_progress": (
-                            {
-                                "header": stock_header,
-                                "progress": progress_messages[-30:],
-                                "body": "",
-                            }
-                            if progress_was_missed
-                            else None
-                        ),
                         "prompt_summary": summarize_prompt(request_prompt),
                     }
 
@@ -863,31 +801,6 @@ class TableCallback:
 
             with cache_lock:
                 task_data = AI_TASK_CACHE.get(task_key)
-                if (
-                    task_data
-                    and task_data.get("status") == "loading"
-                    and task_data.get("partial_result")
-                ):
-                    task_data["progress_version_seen"] = task_data.get(
-                        "progress_version", 0
-                    )
-
-            if task_data and task_data.get("status") == "success_pending_progress":
-                with cache_lock:
-                    current_task = AI_TASK_CACHE.get(task_key)
-                    pending_progress = (current_task or {}).get("pending_progress")
-                    if current_task:
-                        current_task["status"] = "success"
-                        current_task["pending_progress"] = None
-
-                if pending_progress:
-                    return (
-                        _render_ai_summary(pending_progress),
-                        no_update,
-                        no_update,
-                        no_update,
-                        no_update,
-                    )
 
             if not task_data or task_data.get("status") == "loading":
                 if n_intervals > 120:  # 超时控制

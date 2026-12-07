@@ -1,9 +1,7 @@
 """Shared configuration and request helpers for LLM-backed features."""
 
 import copy
-import logging
 import os
-import time
 
 import httpx
 from dotenv import load_dotenv
@@ -14,7 +12,6 @@ from finance import FINANCE_ROOT
 
 
 LLM_CONFIG_PATH = FINANCE_ROOT / "conf" / "llm_config.yaml"
-logger = logging.getLogger(__name__)
 
 
 class LLMResponseError(ValueError):
@@ -343,332 +340,48 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                 search_count = 0
                 extractor_count = 0
                 reasoning_status_sent = False
-                search_call_keys = set()
-                finished_search_signatures = {}
-                anonymous_search_active = False
-                extractor_call_keys = set()
-                # Load .env here as well as in get_llm_settings so direct callers can
-                # enable the opt-in stream diagnostics consistently.
-                load_dotenv()
-                stream_debug_enabled = os.getenv("LLM_STREAM_DEBUG", "").strip().lower() in {
-                    "1", "true", "yes", "on"
-                }
-                stream_started_at = time.monotonic()
-                stream_event_count = 0
-                text_delta_count = 0
-
-                if stream_debug_enabled:
-                    tool_types = [
-                        str(_field(tool, "type", "unknown"))
-                        for tool in (settings.get("tools") or [])
-                        if isinstance(tool, dict)
-                    ]
-                    logger.warning(
-                        "llm_stream_debug start provider=%s model=%s api_type=responses "
-                        "tools=%s",
-                        settings.get("provider_name", "unknown"),
-                        settings.get("model", "unknown"),
-                        tool_types,
-                    )
-
-                def log_stream_event(event, event_type, item_type):
-                    nonlocal stream_event_count, text_delta_count
-                    if not stream_debug_enabled:
-                        return
-                    stream_event_count += 1
-                    delta_length = 0
-                    if event_type in {
-                        "response.output_text.delta",
-                        "response.refusal.delta",
-                        "response.reasoning_text.delta",
-                        "response.reasoning_summary_text.delta",
-                    }:
-                        text_delta_count += 1
-                        delta_length = len(str(_field(event, "delta", "") or ""))
-                        # Sample text deltas; never log their content.
-                        if text_delta_count != 1 and text_delta_count % 25:
-                            return
-                    response_obj = _field(event, "response")
-                    logger.warning(
-                        "llm_stream_debug event provider=%s model=%s elapsed=%.3fs "
-                        "event=%s item=%s item_status=%s output_index=%s "
-                        "response_status=%s delta_chars=%s event_count=%s text_delta_count=%s",
-                        settings.get("provider_name", "unknown"),
-                        settings.get("model", "unknown"),
-                        time.monotonic() - stream_started_at,
-                        event_type or "unknown",
-                        item_type or "-",
-                        _field(_field(event, "item"), "status", "-"),
-                        _field(event, "output_index", "-"),
-                        _field(response_obj, "status", "-"),
-                        delta_length,
-                        stream_event_count,
-                        text_delta_count,
-                    )
-
-                def call_key(event, item):
-                    for value in (
-                        _field(event, "output_index"),
-                        _field(item, "id"),
-                        _field(event, "item_id"),
-                        _field(event, "call_id"),
-                    ):
-                        if value is not None:
-                            return str(value)
-                    return None
-
-                def announce_search_start(event, item):
-                    nonlocal search_count, anonymous_search_active
-                    key = call_key(event, item)
-                    if key is not None:
-                        if key not in search_call_keys:
-                            search_count += 1
-                            search_call_keys.add(key)
-                    elif not anonymous_search_active:
-                        search_count += 1
-                        anonymous_search_active = True
-
-                    action = _field(item, "action", {}) or _field(event, "action", {}) or {}
-                    query = _field(action, "query", "") or _field(event, "query", "")
-                    if isinstance(query, list):
-                        query = "; ".join(str(value) for value in query)
-                    query = " ".join(str(query or "").split())[:120]
-                    message = f"Searching the web ({search_count})…"
-                    if query:
-                        message += f" Query: {query}"
-                    emit_progress(message)
-
-                def finish_search(event, item, item_has_details=False):
-                    nonlocal anonymous_search_active
-                    key = call_key(event, item)
-                    if key is None:
-                        anonymous_search_active = False
-
-                    result_item = item if (item_has_details or item is not None) else event
-                    action = (
-                        _field(result_item, "action", {})
-                        or _field(event, "action", {})
-                        or {}
-                    )
-                    sources = (
-                        _field(action, "sources", [])
-                        or _field(result_item, "sources", [])
-                        or _field(result_item, "pages", [])
-                        or _field(event, "sources", [])
-                        or _field(event, "pages", [])
-                        or []
-                    )
-                    if isinstance(sources, dict):
-                        sources = [sources]
-                    elif isinstance(sources, str):
-                        sources = [sources]
-                    elif not isinstance(sources, (list, tuple)):
-                        try:
-                            sources = list(sources)
-                        except TypeError:
-                            sources = []
-
-                    source_count = len(sources)
-                    source_labels = []
-                    source_title_count = 0
-                    source_url_count = 0
-                    for source in sources:
-                        source_url = (
-                            source
-                            if isinstance(source, str)
-                            else _field(source, "url", "")
-                            or _field(source, "link", "")
-                        )
-                        source_url = str(source_url or "").strip()
-                        if not source_url.startswith(("https://", "http://")):
-                            source_url = ""
-                        else:
-                            source_url_count += 1
-                        source_title = ""
-                        if not isinstance(source, str):
-                            source_title = str(
-                                _field(source, "title", "")
-                                or _field(source, "page_title", "")
-                                or _field(source, "name", "")
-                                or ""
-                            ).strip()
-                        if source_title:
-                            source_title_count += 1
-                        if source_title and source_url:
-                            source_labels.append(f"{source_title} — <{source_url}>")
-                        elif source_title:
-                            source_labels.append(source_title)
-                        elif source_url:
-                            source_labels.append(f"<{source_url}>")
-
-                    query = (
-                        _field(action, "query", "")
-                        or _field(result_item, "query", "")
-                        or _field(result_item, "queries", "")
-                    )
-                    if isinstance(query, list):
-                        query = "; ".join(str(value) for value in query)
-                    query = " ".join(str(query or "").split())[:120]
-
-                    # Some compatible Responses endpoints emit a sparse tool lifecycle
-                    # completion before the richer output_item.done event. Only suppress
-                    # identical results; allow the later event to add source details.
-                    signature = (query, source_count, tuple(source_labels))
-                    if key is not None:
-                        if finished_search_signatures.get(key) == signature:
-                            return
-                        finished_search_signatures[key] = signature
-
-                    if stream_debug_enabled:
-                        logger.warning(
-                            "llm_stream_debug search_result provider=%s model=%s "
-                            "elapsed=%.3fs event=%s output_index=%s query_present=%s "
-                            "sources=%s titled_sources=%s linked_sources=%s",
-                            settings.get("provider_name", "unknown"),
-                            settings.get("model", "unknown"),
-                            time.monotonic() - stream_started_at,
-                            _field(event, "type", "unknown"),
-                            _field(event, "output_index", "-"),
-                            bool(query),
-                            source_count,
-                            source_title_count,
-                            source_url_count,
-                        )
-
-                    if not source_count and not query and not item_has_details:
-                        emit_progress(
-                            f"Web search step {search_count or 1} completed."
-                        )
-                        return
-
-                    detail = f"Search complete: {query} " if query else "Search complete "
-                    detail += f"({source_count} sources)."
-                    if source_labels:
-                        shown_sources = source_labels[:10]
-                        detail += " Sources: " + " · ".join(shown_sources)
-                        if source_count > len(shown_sources):
-                            detail += f" · and {source_count - len(shown_sources)} more"
-                    emit_progress(detail)
-
-                def announce_extractor_start(event, item):
-                    nonlocal extractor_count
-                    key = call_key(event, item)
-                    if key is None or key not in extractor_call_keys:
-                        extractor_count += 1
-                        if key is not None:
-                            extractor_call_keys.add(key)
-                    emit_progress(f"Reading source pages ({extractor_count})…")
-
-                def finish_extractor(event, item):
-                    urls = _field(item, "urls", []) or _field(event, "urls", []) or []
-                    valid_urls = [
-                        str(url).strip()
-                        for url in urls
-                        if str(url).strip().startswith(("https://", "http://"))
-                    ]
-                    detail = f"Source review complete ({len(urls)} pages)."
-                    if valid_urls:
-                        shown_urls = valid_urls[:10]
-                        detail += " Opened: " + " · ".join(
-                            f"<{url}>" for url in shown_urls
-                        )
-                        if len(valid_urls) > len(shown_urls):
-                            detail += f" · and {len(valid_urls) - len(shown_urls)} more"
-                    emit_progress(detail)
-
                 for event in client.responses.create(**request):
-                    event_type = str(_field(event, "type", "") or "")
+                    event_type = _field(event, "type")
                     item = _field(event, "item")
                     item_type = _field(item, "type")
-                    log_stream_event(event, event_type, item_type)
-
-                    # Responses streams share lifecycle and output-item events. Server
-                    # tool lifecycle events vary by provider, so inspect the event name
-                    # generically instead of branching on model/provider identifiers.
-                    event_parts = event_type.split(".")
-                    if len(event_parts) == 3 and event_parts[0] == "response":
-                        tool_call_type = event_parts[1]
-                        tool_state = event_parts[2]
-                        if tool_call_type == "web_search_call":
-                            if tool_state in {"in_progress", "searching", "started"}:
-                                announce_search_start(event, item)
-                            elif tool_state in {"completed", "done", "succeeded"}:
-                                finish_search(event, item)
-                            elif tool_state in {"failed", "error"}:
-                                emit_progress(
-                                    f"Web search step {search_count or 1} failed; "
-                                    "continuing with available information…"
-                                )
-                        elif tool_call_type == "web_extractor_call":
-                            if tool_state in {"in_progress", "searching", "started"}:
-                                announce_extractor_start(event, item)
-                            elif tool_state in {"completed", "done", "succeeded"}:
-                                finish_extractor(event, item)
-                        elif tool_call_type.endswith("_call"):
-                            tool_label = tool_call_type.removesuffix("_call").replace("_", " ")
-                            if tool_state in {"in_progress", "searching", "interpreting", "started"}:
-                                emit_progress(f"Using {tool_label}…")
-                            elif tool_state in {"completed", "done", "succeeded"}:
-                                emit_progress(f"{tool_label.capitalize()} step complete.")
-                            elif tool_state in {"failed", "error"}:
-                                emit_progress(f"{tool_label.capitalize()} step failed.")
-
                     if event_type == "response.output_item.added":
                         if item_type == "web_search_call":
-                            announce_search_start(event, item)
+                            search_count += 1
+                            emit_progress(f"Searching the web ({search_count})…")
                         elif item_type == "web_extractor_call":
-                            announce_extractor_start(event, item)
+                            extractor_count += 1
+                            emit_progress(f"Reading source pages ({extractor_count})…")
                         elif item_type == "reasoning" and not reasoning_status_sent:
                             reasoning_status_sent = True
                             emit_progress("Reviewing retrieved information…")
-                        elif item_type and item_type.endswith("_call"):
-                            tool_label = item_type.removesuffix("_call").replace("_", " ")
-                            emit_progress(f"Using {tool_label}…")
                     elif event_type == "response.output_item.done":
                         if item_type == "web_search_call":
-                            finish_search(event, item, item_has_details=True)
+                            action = _field(item, "action", {}) or {}
+                            sources = _field(action, "sources", []) or []
+                            query = " ".join(
+                                str(_field(action, "query", "") or "").split()
+                            )[:120]
+                            detail = (
+                                f"Search complete: {query} "
+                                if query
+                                else "Search complete "
+                            )
+                            emit_progress(f"{detail}({len(sources)} sources).")
                         elif item_type == "web_extractor_call":
-                            finish_extractor(event, item)
-                        elif item_type and item_type.endswith("_call"):
-                            tool_label = item_type.removesuffix("_call").replace("_", " ")
-                            emit_progress(f"{tool_label.capitalize()} step complete.")
-                    elif event_type in {"response.created", "response.in_progress"}:
-                        emit_progress("Provider accepted the request; processing…")
-                    elif event_type in {
-                        "response.reasoning_text.delta",
-                        "response.reasoning_summary_text.delta",
-                    }:
-                        # Display only a phase marker; never expose private reasoning text.
+                            urls = _field(item, "urls", []) or []
+                            emit_progress(
+                                f"Source review complete ({len(urls)} pages)."
+                            )
+                    elif event_type == "response.reasoning_text.delta":
                         if not reasoning_status_sent:
                             reasoning_status_sent = True
                             emit_progress("Reviewing retrieved information…")
-                    elif event_type == "response.content_part.added":
-                        part = _field(event, "part")
-                        if _field(part, "type") in {"output_text", "text"}:
-                            emit_progress("Generating the answer…")
 
-                    if event_type in {
-                        "response.output_text.delta",
-                        "response.refusal.delta",
-                    }:
+                    if event_type == "response.output_text.delta":
                         delta = _field(event, "delta", "") or ""
                         if delta:
                             text_parts.append(delta)
                             on_text_delta(delta)
-                    elif event_type == "response.output_text.done" and not text_parts:
-                        # Preserve text when a compatible endpoint emits only the final
-                        # text event and omits incremental output_text.delta events.
-                        final_text = _field(event, "text", "") or ""
-                        if final_text:
-                            text_parts.append(final_text)
-                            on_text_delta(final_text)
-                    elif event_type == "error":
-                        error = _field(event, "error", {}) or {}
-                        error_message = _field(error, "message", "LLM stream error")
-                        raise LLMResponseError(
-                            f"LLM stream error (provider={settings.get('provider_name', 'unknown')}; "
-                            f"model={settings.get('model', 'unknown')}): {error_message}"
-                        )
                     elif event_type in {
                         "response.completed",
                         "response.incomplete",
@@ -680,38 +393,6 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                         "LLM stream ended without a final response "
                         f"(provider={settings.get('provider_name', 'unknown')}; "
                         f"model={settings.get('model', 'unknown')}; api_type={api_type})"
-                    )
-                if stream_debug_enabled:
-                    output_summary = []
-                    for output_item in _field(response, "output", []) or []:
-                        output_type = _field(output_item, "type", "unknown")
-                        output_status = _field(output_item, "status", "unknown")
-                        if output_type == "web_search_call":
-                            action = _field(output_item, "action", {}) or {}
-                            sources = _field(action, "sources", []) or []
-                            output_summary.append(
-                                f"{output_type}/{output_status}(sources={len(sources)})"
-                            )
-                        else:
-                            output_summary.append(f"{output_type}/{output_status}")
-                    usage = _field(response, "usage")
-                    tool_usage = (
-                        _field(response, "tool_usage")
-                        or _field(usage, "x_tools")
-                        or _field(usage, "server_tool_use")
-                        or "unavailable"
-                    )
-                    logger.warning(
-                        "llm_stream_debug complete provider=%s model=%s elapsed=%.3fs "
-                        "status=%s output_items=%s tool_usage=%s events=%s text_deltas=%s",
-                        settings.get("provider_name", "unknown"),
-                        settings.get("model", "unknown"),
-                        time.monotonic() - stream_started_at,
-                        _field(response, "status", "unknown"),
-                        output_summary,
-                        tool_usage,
-                        stream_event_count,
-                        text_delta_count,
                     )
                 text = "".join(text_parts) or getattr(response, "output_text", None)
             else:

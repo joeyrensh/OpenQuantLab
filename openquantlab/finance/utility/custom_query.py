@@ -1755,9 +1755,7 @@ def _selected_industry_peer_context(
         na_position="last",
         inplace=True,
     )
-    # peer_rows was sorted in place above; use its sorted helper column instead of
-    # aligning the pre-sort boolean Series against the reordered index.
-    complete_rows = peer_rows.loc[peer_rows["_complete_window"]].copy()
+    complete_rows = peer_rows[complete_mask].copy()
     selected_rows = complete_rows[complete_rows["symbol"].eq(selected_key)]
     selected_return = (
         float(selected_rows.iloc[0]["return_pct"])
@@ -2753,30 +2751,6 @@ def run_custom_query(
         )
         emit("Query planning used local fallback rules.")
 
-    scope_labels = {
-        "holdings": "holdings",
-        "industries": "industry members",
-        "none": "no local universe",
-    }
-    source_labels = {
-        "holdings_snapshot": "holdings snapshot",
-        "strategy_history": "position/trade history",
-        "industry_map": "industry map",
-        "market_history": "historical prices",
-        "corporate_actions": "corporate actions",
-        "industry_rank": "industry ranks",
-        "industry_performance": "industry performance",
-    }
-    planned_sources = [
-        source_labels.get(source, source) for source in plan.get("data_sources", [])
-    ]
-    plan_summary = (
-        f"Query plan ready: {scope_labels.get(plan.get('scope'), plan.get('scope'))}; "
-        f"{_window_label(plan)}; sources: "
-        f"{', '.join(planned_sources) if planned_sources else 'none'}."
-    )
-    emit(plan_summary)
-
     data_context = ""
     active_holdings = pd.DataFrame()
     backtest_symbols = None
@@ -2996,7 +2970,7 @@ def run_custom_query(
     )
     data_context = f"{data_context}\n\n{canonical_context}"
 
-    emit("Local data preparation complete; composing the answer…")
+    emit("Preparing the answer from available local data and relevant sources…")
     final_prompt = load_llm_prompt(
         "custom_query",
         query=query,
