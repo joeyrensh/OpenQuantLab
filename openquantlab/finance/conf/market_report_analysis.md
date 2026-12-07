@@ -18,9 +18,7 @@ If no reliable company-specific source is found, use a low `fundamental_score`, 
 
 ## Language
 
-Write `market_summary` in the supplied `report_language`.
-
-For `latest_financials`, `catalyst`, `outlook`, and `risks`, preserve the language of the cited source when summarizing it. Do not translate content based on whether the symbol is A-share or US-listed. When relevant sources use both Chinese and English, the returned text may retain both languages. Preserve company names, source titles, URLs, and quoted source wording as published.
+Write all narrative fields—`market_summary`, `latest_financials`, `catalyst`, `outlook`, and `risks`—in the supplied `report_language`, regardless of the market or source language. Summarize English-language evidence in Chinese when `report_language` is Simplified Chinese. Keep official company and product names, ticker symbols, source titles, and URLs in their published form; avoid copying source-language sentences into the narrative.
 
 ## Company assessment
 

@@ -1079,7 +1079,11 @@ class DynamicMarketReport:
 
         try:
             allowed_tags = self.analysis.get("categories", {}).get("fundamental_tags", [])
-            report_language = "简体中文" if self.base_market == "cn" else "English"
+            report_language = (
+                "简体中文"
+                if self.base_market == "cn" or self.market == "us_dynamic"
+                else "English"
+            )
             prompt = load_llm_prompt(
                 "market_report",
                 allowed_tags_json=json.dumps(allowed_tags, ensure_ascii=False),
