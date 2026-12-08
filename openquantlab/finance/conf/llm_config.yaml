@@ -106,6 +106,9 @@ features:
     prompt_file: prompts/stock_analysis.md
     timeout_seconds: 180
     max_output_tokens: 8000
+    request_params:
+      reasoning:
+        effort: low    
 
   custom_query_plan:
     prompt_file: prompts/custom_query_plan.md

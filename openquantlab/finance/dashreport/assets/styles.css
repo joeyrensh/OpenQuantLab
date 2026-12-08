@@ -1584,11 +1584,13 @@ input[type="radio"]:checked::before {
     text-align: left;
 }
 
+#page-content .ai-summary-progress pre,
 #page-content .ai-summary-response pre {
     max-width: 100%;
     overflow-x: auto;
 }
 
+#page-content .ai-summary-progress code,
 #page-content .ai-summary-response code {
     background-color: var(--kpi-background);
     border-color: var(--gridcolor);
