@@ -3,6 +3,7 @@
 import copy
 import os
 import sys
+from collections import Counter
 from threading import current_thread
 from time import monotonic
 
@@ -476,12 +477,16 @@ def request_llm(
                 stream_started = monotonic()
                 event_stream = client.responses.create(**request)
                 if debug_stream:
-                    stream_label = f"[LLM SSE] {current_thread().name} {settings['model']}"
+                    stage = os.path.basename(settings.get("prompt_file") or "request")
+                    stream_label = f"[LLM SSE] {current_thread().name} {stage} {settings['model']}"
                     headers = event_stream.response.headers
+                    tool_types = [_field(tool, "type") for tool in (request.get("tools") or [])]
+                    effort = _field(request.get("reasoning"), "effort")
                     print(
                         f"{stream_label} +{monotonic() - stream_started:.3f}s "
                         f"headers content-type={headers.get('content-type', '-')} "
-                        f"content-encoding={headers.get('content-encoding', 'identity')}",
+                        f"content-encoding={headers.get('content-encoding', 'identity')} "
+                        f"tools={tool_types} reasoning_effort={effort}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -731,6 +736,30 @@ def request_llm(
                         "response.failed",
                     }:
                         response = _field(event, "response")
+                        if debug_stream:
+                            output_counts = Counter(
+                                _field(output_item, "type", "unknown")
+                                for output_item in (_field(response, "output") or [])
+                            )
+                            usage = _field(response, "usage")
+                            reasoning_tokens = _field(
+                                _field(usage, "output_tokens_details"), "reasoning_tokens"
+                            )
+                            tool_usage = _field(response, "tool_usage") or _field(
+                                usage, "tool_usage"
+                            )
+                            search_usage = _field(tool_usage, "web_search")
+                            search_requests = _field(
+                                search_usage, "num_requests", _field(search_usage, "count")
+                            )
+                            print(
+                                f"{stream_label} +{monotonic() - stream_started:.3f}s "
+                                f"summary status={_field(response, 'status')} "
+                                f"output_items={dict(output_counts)} "
+                                f"reasoning_tokens={reasoning_tokens} search_requests={search_requests}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                 if response is None:
                     raise LLMResponseError(
                         "LLM stream ended without a final response "
