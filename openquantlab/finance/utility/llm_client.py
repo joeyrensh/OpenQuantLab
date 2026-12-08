@@ -2,6 +2,9 @@
 
 import copy
 import os
+import sys
+from threading import current_thread
+from time import monotonic
 
 import httpx
 from dotenv import load_dotenv
@@ -307,7 +310,10 @@ def request_llm(
     on_thinking_delta=None,
 ):
     """Call the configured API and emit available stream events to callbacks."""
-    streaming = on_text_delta is not None or on_thinking_delta is not None
+    streaming = any(
+        callback is not None
+        for callback in (on_text_delta, on_progress, on_thinking_delta)
+    )
 
     def emit_progress(message):
         if on_progress and message:
@@ -349,21 +355,28 @@ def request_llm(
             request.update(request_params)
             if streaming:
                 request["stream"] = True
+                request["extra_headers"] = httpx.Headers(request.get("extra_headers"))
+                request["extra_headers"].setdefault("Accept", "text/event-stream")
+                request["extra_headers"].setdefault("Accept-Encoding", "identity")
                 response = None
                 text_parts = []
                 search_count = 0
                 extractor_count = 0
                 reasoning_status_sent = False
+                reasoning_parts_with_text = set()
+                reasoning_items_with_text = set()
                 announced_tool_keys = set()
                 completed_tool_keys = set()
+                answer_status_sent = False
+                debug_stream = os.getenv("FINANCE_LLM_STREAM_DEBUG") == "1"
+                observed_events = set()
 
                 def event_tool_key(event, item):
-                    for field_name in ("output_index", "item_id", "call_id"):
-                        value = _field(event, field_name)
-                        if value is not None:
-                            return str(value)
-                    item_id = _field(item, "id")
-                    return str(item_id) if item_id is not None else None
+                    item_id = _field(event, "item_id") or _field(item, "id")
+                    if item_id:
+                        return item_id
+                    call_id = _field(event, "call_id")
+                    return call_id if call_id else _field(event, "output_index")
 
                 def as_list(value):
                     if value is None:
@@ -386,10 +399,13 @@ def request_llm(
                     part = _field(event, "part")
                     value = (
                         _field(action, "query")
+                        or _field(action, "queries")
                         or _field(item, "query")
                         or _field(event, "query")
                         or _field(part, "query")
                     )
+                    if isinstance(value, (list, tuple)):
+                        value = " / ".join(str(query) for query in value if query)
                     return " ".join(str(value or "").split())[:120]
 
                 def extract_sources(event, item):
@@ -424,8 +440,10 @@ def request_llm(
                 def emit_search_complete(event, item):
                     sources = extract_sources(event, item)
                     query = extract_query(event, item)
-                    detail = f"Search complete: {query} " if query else "Search complete "
-                    detail += f"({len(sources)} sources)."
+                    detail = f"Search complete: {query}" if query else "Search complete"
+                    if sources:
+                        detail += f" ({len(sources)} sources)"
+                    detail += "."
                     source_labels = []
                     for source in sources:
                         if isinstance(source, str):
@@ -455,11 +473,32 @@ def request_llm(
                             detail += f" · and {len(source_labels) - 5} more"
                     emit_progress(detail)
 
-                for event in client.responses.create(**request):
+                stream_started = monotonic()
+                event_stream = client.responses.create(**request)
+                if debug_stream:
+                    stream_label = f"[LLM SSE] {current_thread().name} {settings['model']}"
+                    headers = event_stream.response.headers
+                    print(
+                        f"{stream_label} +{monotonic() - stream_started:.3f}s "
+                        f"headers content-type={headers.get('content-type', '-')} "
+                        f"content-encoding={headers.get('content-encoding', 'identity')}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                for event in event_stream:
                     event_type = str(_field(event, "type", "") or "")
                     item = _field(event, "item")
                     item_type = _field(item, "type")
                     tool_key = event_tool_key(event, item)
+                    if debug_stream:
+                        label = f"{event_type} ({item_type})" if item_type else event_type
+                        if label not in observed_events:
+                            observed_events.add(label)
+                            print(
+                                f"{stream_label} +{monotonic() - stream_started:.3f}s {label}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                     event_parts = event_type.split(".")
                     event_tool_type = (
                         event_parts[-2]
@@ -468,7 +507,13 @@ def request_llm(
                     )
                     event_tool_status = event_parts[-1] if event_parts else ""
 
-                    if event_type == "response.output_item.added":
+                    if event_type == "response.created":
+                        emit_progress("Model response created.")
+                    elif event_type == "response.queued":
+                        emit_progress("Model response queued.")
+                    elif event_type == "response.in_progress":
+                        emit_progress("Model response in progress.")
+                    elif event_type == "response.output_item.added":
                         if item_type == "web_search_call":
                             search_count += 1
                             query = extract_query(event, item)
@@ -485,7 +530,7 @@ def request_llm(
                                 announced_tool_keys.add(tool_key)
                         elif item_type == "reasoning" and not reasoning_status_sent:
                             reasoning_status_sent = True
-                            emit_progress("Reviewing retrieved information…")
+                            emit_progress("Model reasoning started…")
                         elif item_type and item_type.endswith("_call"):
                             if tool_key is None or tool_key not in announced_tool_keys:
                                 if tool_key is not None:
@@ -527,6 +572,20 @@ def request_llm(
                                     if len(valid_urls) > 5:
                                         detail += f" · and {len(valid_urls) - 5} more"
                                 emit_progress(detail)
+                        elif (
+                            item_type == "reasoning"
+                            and tool_key not in reasoning_items_with_text
+                        ):
+                            parts = _field(item, "summary") or _field(item, "content") or []
+                            summary = "\n\n".join(
+                                text
+                                for part in parts
+                                if _field(part, "type") in {"summary_text", "reasoning_text"}
+                                and (text := _field(part, "text"))
+                            )
+                            if summary:
+                                reasoning_items_with_text.add(tool_key)
+                                emit_thinking(summary)
                         elif item_type and item_type.endswith("_call"):
                             if tool_key is None or tool_key not in completed_tool_keys:
                                 if tool_key is not None:
@@ -587,12 +646,23 @@ def request_llm(
                     elif event_type in {
                         "response.reasoning_text.delta",
                         "response.reasoning_summary_text.delta",
+                        "response.reasoning_text.done",
+                        "response.reasoning_summary_text.done",
                     }:
                         if not reasoning_status_sent:
                             reasoning_status_sent = True
-                            emit_progress("Reviewing retrieved information…")
+                            emit_progress("Model reasoning started…")
+                        part_index = _field(
+                            event, "summary_index", _field(event, "content_index", 0)
+                        )
+                        reasoning_key = (tool_key, part_index)
                         delta = _field(event, "delta") or _field(event, "text") or ""
-                        if delta:
+                        if delta and (
+                            event_type.endswith(".delta")
+                            or reasoning_key not in reasoning_parts_with_text
+                        ):
+                            reasoning_parts_with_text.add(reasoning_key)
+                            reasoning_items_with_text.add(tool_key)
                             emit_thinking(delta)
                     elif event_type == "response.output_item.delta":
                         delta = _field(event, "delta")
@@ -607,17 +677,23 @@ def request_llm(
                         }:
                             if not reasoning_status_sent:
                                 reasoning_status_sent = True
-                                emit_progress("Reviewing retrieved information…")
+                                emit_progress("Model reasoning started…")
                             thinking_delta = (
                                 _field(delta, "text")
                                 or _field(delta, "delta")
                                 or (delta if isinstance(delta, str) else "")
                             )
                             if thinking_delta:
+                                reasoning_parts_with_text.add((tool_key, 0))
+                                reasoning_items_with_text.add(tool_key)
                                 emit_thinking(thinking_delta)
                     elif event_type == "response.content_part.added":
                         part = _field(event, "part")
-                        if _field(part, "type") in {"output_text", "text"}:
+                        if (
+                            _field(part, "type") in {"output_text", "text"}
+                            and not answer_status_sent
+                        ):
+                            answer_status_sent = True
                             emit_progress("Generating the answer…")
 
                     if event_type in {
@@ -626,6 +702,9 @@ def request_llm(
                     }:
                         delta = _field(event, "delta", "") or ""
                         if delta:
+                            if not answer_status_sent:
+                                answer_status_sent = True
+                                emit_progress("Model started streaming output…")
                             text_parts.append(delta)
                             if on_text_delta:
                                 on_text_delta(delta)
@@ -637,7 +716,11 @@ def request_llm(
                                 on_text_delta(final_text)
                     elif event_type == "error":
                         error = _field(event, "error", {}) or {}
-                        error_message = _field(error, "message", "LLM stream error")
+                        error_message = (
+                            _field(error, "message")
+                            or _field(event, "message")
+                            or "LLM stream error"
+                        )
                         raise LLMResponseError(
                             f"LLM stream error (provider={settings.get('provider_name', 'unknown')}; "
                             f"model={settings.get('model', 'unknown')}): {error_message}"

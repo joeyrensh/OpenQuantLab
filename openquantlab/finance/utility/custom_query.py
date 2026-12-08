@@ -2728,16 +2728,35 @@ def run_custom_query(
         f"Canonical rolling year = {trading_days_per_year()} trading sessions."
     )
 
-    def emit(message):
-        if on_progress:
-            on_progress(message)
+    def report_planning_event(message):
+        on_progress(f"Query planner · {message}")
 
-    emit("Planning a local data query…")
+    planning_reasoning_seen = False
+
+    def report_planning_reasoning(delta):
+        nonlocal planning_reasoning_seen
+        if not planning_reasoning_seen:
+            planning_reasoning_seen = True
+            delta = f"**Query planner**\n\n{delta}"
+        on_thinking_delta(delta)
+
+    def report_answer_reasoning(delta):
+        nonlocal planning_reasoning_seen
+        if planning_reasoning_seen:
+            planning_reasoning_seen = False
+            delta = f"\n\n**Answer model**\n\n{delta}"
+        on_thinking_delta(delta)
+
     try:
         planner_prompt = load_llm_prompt(
             "custom_query_plan", query=query, page_context=page_context
         )
-        raw_plan = request_llm(get_llm_settings("custom_query_plan"), planner_prompt)
+        raw_plan = request_llm(
+            get_llm_settings("custom_query_plan"),
+            planner_prompt,
+            on_progress=report_planning_event if on_progress else None,
+            on_thinking_delta=report_planning_reasoning if on_thinking_delta else None,
+        )
         plan = _parse_plan(
             raw_plan,
             query,
@@ -2750,14 +2769,12 @@ def run_custom_query(
             active_page=active_strategy,
             selected_symbol=selected_symbol,
         )
-        emit("Query planning used local fallback rules.")
 
     data_context = ""
     active_holdings = pd.DataFrame()
     backtest_symbols = None
     base_snapshot_loaded = False
     trade_date = "unavailable"
-    emit("Loading the data sources selected by the query plan…")
     try:
         trade_date = _latest_trade_date(
             market, query_context.get("date") if is_backtest else None
@@ -2971,7 +2988,6 @@ def run_custom_query(
     )
     data_context = f"{data_context}\n\n{canonical_context}"
 
-    emit("Preparing the answer from available local data and relevant sources…")
     final_prompt = load_llm_prompt(
         "custom_query",
         query=query,
@@ -2984,5 +3000,5 @@ def run_custom_query(
         final_prompt,
         on_text_delta=on_text_delta,
         on_progress=on_progress,
-        on_thinking_delta=on_thinking_delta,
+        on_thinking_delta=report_answer_reasoning if on_thinking_delta else None,
     )

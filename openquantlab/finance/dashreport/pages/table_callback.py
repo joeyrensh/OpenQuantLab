@@ -1,7 +1,15 @@
 # finance/dashreport/table_callback.py
 
+import hashlib
+import json
+import os
 import re
+import sys
 import threading
+from pathlib import Path
+from tempfile import gettempdir
+from time import monotonic, time
+from uuid import uuid4
 
 import httpx
 from dash import (
@@ -18,6 +26,7 @@ from dash import (
     dcc,
 )
 from flask import session
+from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
 from finance.dashreport.pages.common_prompt_presets import common_prompt_for_value
@@ -28,26 +37,30 @@ from finance.utility.llm_client import (
 )
 from finance.utility.custom_query import run_custom_query
 
-AI_TASK_CACHE = {}
-cache_lock = threading.Lock()
+AI_TASK_TTL = 600
+AI_SNAPSHOT_INTERVAL = 0.25
+_cache_namespace = hashlib.sha256(str(FINANCE_ROOT).encode()).hexdigest()[:16]
+_cache_user = getattr(os, "getuid", lambda: "local")()
+AI_TASK_DIR = Path(gettempdir()) / f"openquantlab-dash-ai-{_cache_user}-{_cache_namespace}"
 
 
-def summarize_prompt(prompt, max_length=180):
-    """Return a compact first-sentence preview of the prompt shown to the user."""
-    prompt = (prompt or "").strip()
-    if not prompt:
-        return ""
+def _write_ai_task(task_path, snapshot):
+    # Each task has one writer. Atomic replacement lets other workers read a complete snapshot.
+    temporary_path = task_path.with_suffix(".tmp")
+    temporary_path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    temporary_path.replace(task_path)
 
-    sentence_end = re.search(r"[。.!?！？]", prompt)
-    if sentence_end:
-        prompt = prompt[: sentence_end.end()]
-    else:
-        prompt = prompt.splitlines()[0]
 
-    prompt = re.sub(r"\s+", " ", prompt).strip()
-    if len(prompt) > max_length:
-        prompt = prompt[: max_length - 1].rstrip() + "…"
-    return prompt
+def _expire_ai_tasks():
+    cutoff = time() - AI_TASK_TTL
+    for path in AI_TASK_DIR.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{32}\.(json|tmp)", path.name):
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
 
 
 _AI_NUMBER_RE = re.compile(
@@ -218,30 +231,33 @@ def _render_ai_summary(summary):
     children = []
     header = summary.get("header")
     body = summary.get("body")
-    prompt = summary.get("prompt")
+    progress = summary.get("progress")
+    thinking = summary.get("thinking")
 
     if header:
         children.append(html.Div(header, className="ai-summary-stock-header"))
-    if body:
-        if header:
-            body = _stock_analysis_markdown(body)
-        children.append(_markdown_component(body))
-    if prompt:
+    if progress:
         children.append(
-            html.Div(
-                [
-                    html.Div(
-                        "Submitted Prompt (summary):",
-                        className="ai-summary-prompt-label",
-                    ),
-                    html.Div(
-                        f"{prompt}",
-                        className="ai-summary-prompt-text",
-                    ),
-                ],
-                className="ai-summary-prompt",
+            dcc.Markdown(
+                "\n".join(f"- {message}" for message in progress),
+                className="ai-summary-progress",
+                link_target="_blank",
+                dangerously_allow_html=False,
             )
         )
+    if thinking:
+        children.append(
+            dcc.Markdown(
+                f"**Model reasoning**\n\n{thinking}",
+                className="ai-summary-progress",
+                link_target="_blank",
+                dangerously_allow_html=False,
+            )
+        )
+    if body:
+        if summary.get("stock_analysis"):
+            body = _stock_analysis_markdown(body)
+        children.append(_markdown_component(body))
     return children
 
 
@@ -665,26 +681,21 @@ class TableCallback:
 
             symbol = cell_info.get("symbol", "")
             name = cell_info.get("name", "")
-            task_key = f"{symbol}"
+            task_key = uuid4().hex
 
             if is_manual_request:
                 prompt = edited_text
             else:
                 prompt = load_llm_prompt("stock_analysis", symbol=symbol)
 
-            # 使用线程锁安全地写入初始化状态
-            with cache_lock:
-                AI_TASK_CACHE[task_key] = {
-                    "status": "loading",
-                    "result": None,
-                    "partial_result": None,
-                    "prompt_summary": summarize_prompt(prompt),
-                }
+            AI_TASK_DIR.mkdir(mode=0o700, exist_ok=True)
+            _expire_ai_tasks()
+            task_path = AI_TASK_DIR / f"{task_key}.json"
+            _write_ai_task(task_path, {"status": "loading"})
 
             def async_llm_worker(
                 sym,
                 nm,
-                key,
                 request_prompt,
                 include_stock_header,
                 page,
@@ -693,55 +704,46 @@ class TableCallback:
             ):
                 streamed_parts = []
                 progress_messages = []
-                thinking_text = ""
-                answer_started = False
+                thinking_parts = []
+                next_snapshot_at = 0.0
                 stock_header = (
                     f"Symbol: {sym} Name: {nm.strip('88+')}:"
                     if include_stock_header
                     else ""
                 )
 
-                def publish_progress(message):
-                    if answer_started or not message:
+                def publish_snapshot(*, force=False):
+                    nonlocal next_snapshot_at
+                    now = monotonic()
+                    if not force and now < next_snapshot_at:
                         return
-                    if not progress_messages or progress_messages[-1] != message:
-                        progress_messages.append(message)
-                    with cache_lock:
-                        task = AI_TASK_CACHE.get(key)
-                        if task and task.get("status") == "loading":
-                            task["partial_result"] = {
-                                "header": stock_header,
-                                "body": "\n".join(progress_messages[-5:]),
-                            }
+                    _write_ai_task(
+                        task_path,
+                        {
+                            "status": "loading",
+                            "header": stock_header,
+                            "progress": progress_messages,
+                            "thinking": "".join(thinking_parts),
+                        },
+                    )
+                    next_snapshot_at = now + AI_SNAPSHOT_INTERVAL
+
+                def publish_progress(message):
+                    if not message or (
+                        progress_messages and progress_messages[-1] == message
+                    ):
+                        return
+                    progress_messages.append(message)
+                    publish_snapshot(force=True)
 
                 def publish_thinking_delta(delta):
-                    nonlocal thinking_text
-                    if answer_started or not delta:
-                        return
-                    thinking_text += str(delta)
-                    process_text = "\n".join(progress_messages[-5:])
-                    partial_body = "\n".join(
-                        part for part in (process_text, thinking_text) if part
-                    )
-                    with cache_lock:
-                        task = AI_TASK_CACHE.get(key)
-                        if task and task.get("status") == "loading":
-                            task["partial_result"] = {
-                                "header": stock_header,
-                                "body": partial_body,
-                            }
+                    if delta:
+                        thinking_parts.append(str(delta))
+                        publish_snapshot(force=len(thinking_parts) == 1)
 
                 def publish_delta(delta):
-                    nonlocal answer_started
-                    answer_started = True
-                    streamed_parts.append(delta)
-                    with cache_lock:
-                        task = AI_TASK_CACHE.get(key)
-                        if task and task.get("status") == "loading":
-                            task["partial_result"] = {
-                                "header": stock_header,
-                                "body": "".join(streamed_parts),
-                            }
+                    if delta:
+                        streamed_parts.append(delta)
 
                 try:
                     if is_custom_query:
@@ -771,25 +773,22 @@ class TableCallback:
                     if streamed_parts:
                         ai_result = "".join(streamed_parts) + "\n\n" + ai_result
 
-                # Keep header, analysis and submitted prompt separate for rich rendering.
-                with cache_lock:
-                    AI_TASK_CACHE[key] = {
+                _write_ai_task(
+                    task_path,
+                    {
                         "status": "success",
-                        "result": {
-                            "header": stock_header,
-                            "body": ai_result,
-                            "prompt": summarize_prompt(request_prompt),
-                        },
-                        "prompt_summary": summarize_prompt(request_prompt),
-                    }
+                        "body": ai_result,
+                        "stock_analysis": include_stock_header,
+                    },
+                )
 
             # 异步启动
             thread = threading.Thread(
                 target=async_llm_worker,
+                name=f"ai-{task_key[:8]}",
                 args=(
                     symbol,
                     name,
-                    task_key,
                     prompt,
                     not is_manual_request,
                     cell_info.get("page", ""),
@@ -800,8 +799,7 @@ class TableCallback:
             thread.daemon = True
             thread.start()
 
-            message = "Performing analysis, please wait..."
-            return html.Div(message), "", None, True, 0, False
+            return None, "", None, task_key, 0, False
 
         @callback(
             Output("ai_summary_display", "children", allow_duplicate=True),
@@ -810,80 +808,47 @@ class TableCallback:
             Output("ai_polling_timer", "disabled", allow_duplicate=True),
             Output("ai_summary_done", "data", allow_duplicate=True),
             Input("ai_polling_timer", "n_intervals"),
-            State("store_selected_cell_info", "data"),
+            State("ai_is_loading", "data"),
             prevent_initial_call=True,
         )
-        def poll_ai_status(n_intervals, cell_info):
-            if not cell_info or not ctx.triggered_id:
+        def poll_ai_status(n_intervals, task_key):
+            if (
+                not ctx.triggered_id
+                or not isinstance(task_key, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", task_key)
+            ):
                 return (no_update,) * 5
 
-            task_key = f"{cell_info.get('symbol', '')}"
-
-            with cache_lock:
-                task_data = AI_TASK_CACHE.get(task_key)
-                if (
-                    task_data
-                    and task_data.get("status") == "loading"
-                    and task_data.get("partial_result")
-                ):
-                    task_data["progress_version_seen"] = task_data.get(
-                        "progress_version", 0
-                    )
-
-            if task_data and task_data.get("status") == "success_pending_progress":
-                with cache_lock:
-                    current_task = AI_TASK_CACHE.get(task_key)
-                    pending_progress = (current_task or {}).get("pending_progress")
-                    if current_task:
-                        current_task["status"] = "success"
-                        current_task["pending_progress"] = None
-                        task_data = current_task
-
-                if pending_progress:
-                    return (
-                        _render_ai_summary(pending_progress),
-                        no_update,
-                        no_update,
-                        no_update,
-                        no_update,
-                    )
-
-            if not task_data or task_data.get("status") == "loading":
-                if n_intervals > 120:  # 超时控制
-                    timeout_text = (
-                        "⚠️ Analysis timed out; please check and try again.\n\n"
-                        f"Submitted Prompt (summary):\n"
-                        f"{(task_data or {}).get('prompt_summary', '')}"
-                    )
-                    return (
-                        _render_ai_summary({"body": timeout_text}),
-                        None,
-                        False,
-                        True,
-                        False,
-                    )
-
-                partial_result = (task_data or {}).get("partial_result", "")
-                if partial_result:
-                    return (
-                        _render_ai_summary(partial_result),
-                        no_update,
-                        no_update,
-                        no_update,
-                        no_update,
-                    )
-
-                return (no_update,) * 5
-
+            task_path = AI_TASK_DIR / f"{task_key}.json"
+            try:
+                task_data = json.loads(task_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                task_data = {}
+            if os.getenv("FINANCE_LLM_STREAM_DEBUG") == "1":
+                print(
+                    f"[Dash AI] ai-{task_key[:8]} poll={n_intervals} "
+                    f"status={task_data.get('status', 'missing')} "
+                    f"events={len(task_data.get('progress', []))} "
+                    f"reasoning_chars={len(task_data.get('thinking', ''))}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if task_data.get("status") == "success":
-                final_summary = task_data.get("result") or {
-                    "body": "No valid content obtained"
-                }
+                task_path.unlink(missing_ok=True)
+                return _render_ai_summary(task_data), None, False, True, True
 
-                with cache_lock:
-                    AI_TASK_CACHE.pop(task_key, None)
+            if n_intervals > 120:
+                timeout_text = "⚠️ Analysis timed out; please check and try again."
+                return _render_ai_summary({"body": timeout_text}), None, False, True, False
 
-                return _render_ai_summary(final_summary), None, False, True, True
+            if task_data.get("progress") or task_data.get("thinking"):
+                return (
+                    _render_ai_summary(task_data),
+                    no_update,
+                    no_update,
+                    no_update,
+                    no_update,
+                )
 
             return (no_update,) * 5
 
