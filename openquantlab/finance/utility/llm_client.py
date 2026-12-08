@@ -340,48 +340,231 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                 search_count = 0
                 extractor_count = 0
                 reasoning_status_sent = False
+                announced_tool_keys = set()
+                completed_tool_keys = set()
+
+                def event_tool_key(event, item):
+                    for field_name in ("output_index", "item_id", "call_id"):
+                        value = _field(event, field_name)
+                        if value is not None:
+                            return str(value)
+                    item_id = _field(item, "id")
+                    return str(item_id) if item_id is not None else None
+
+                def as_list(value):
+                    if value is None:
+                        return []
+                    if isinstance(value, (list, tuple)):
+                        return list(value)
+                    return [value]
+
+                def emit_search_complete(event, item):
+                    action = (
+                        _field(item, "action")
+                        or _field(event, "action")
+                        or {}
+                    )
+                    sources = as_list(
+                        _field(action, "sources")
+                        or _field(event, "sources")
+                    )
+                    query = " ".join(
+                        str(
+                            _field(action, "query")
+                            or _field(event, "query")
+                            or ""
+                        ).split()
+                    )[:120]
+                    detail = f"Search complete: {query} " if query else "Search complete "
+                    detail += f"({len(sources)} sources)."
+                    source_labels = []
+                    for source in sources:
+                        if isinstance(source, str):
+                            url = source.strip()
+                            title = ""
+                        else:
+                            url = str(
+                                _field(source, "url", "")
+                                or _field(source, "link", "")
+                            ).strip()
+                            title = str(
+                                _field(source, "title", "")
+                                or _field(source, "page_title", "")
+                                or _field(source, "name", "")
+                            ).strip()
+                        if not url.startswith(("https://", "http://")):
+                            url = ""
+                        if title and url:
+                            source_labels.append(f"{title} — <{url}>")
+                        elif title:
+                            source_labels.append(title)
+                        elif url:
+                            source_labels.append(f"<{url}>")
+                    if source_labels:
+                        detail += " Sources: " + " · ".join(source_labels[:5])
+                        if len(source_labels) > 5:
+                            detail += f" · and {len(source_labels) - 5} more"
+                    emit_progress(detail)
+
                 for event in client.responses.create(**request):
-                    event_type = _field(event, "type")
+                    event_type = str(_field(event, "type", "") or "")
                     item = _field(event, "item")
                     item_type = _field(item, "type")
+                    tool_key = event_tool_key(event, item)
+                    event_parts = event_type.split(".")
+                    event_tool_type = (
+                        event_parts[-2]
+                        if len(event_parts) >= 3 and event_parts[0] == "response"
+                        else ""
+                    )
+                    event_tool_status = event_parts[-1] if event_parts else ""
+
                     if event_type == "response.output_item.added":
                         if item_type == "web_search_call":
                             search_count += 1
-                            emit_progress(f"Searching the web ({search_count})…")
+                            action = _field(item, "action", {}) or {}
+                            query = _field(action, "query", "") or ""
+                            query = " ".join(str(query).split())[:120]
+                            message = f"Searching the web ({search_count})…"
+                            if query:
+                                message += f" Query: {query}"
+                            emit_progress(message)
+                            if tool_key is not None:
+                                announced_tool_keys.add(tool_key)
                         elif item_type == "web_extractor_call":
                             extractor_count += 1
                             emit_progress(f"Reading source pages ({extractor_count})…")
+                            if tool_key is not None:
+                                announced_tool_keys.add(tool_key)
                         elif item_type == "reasoning" and not reasoning_status_sent:
                             reasoning_status_sent = True
                             emit_progress("Reviewing retrieved information…")
+                        elif item_type and item_type.endswith("_call"):
+                            if tool_key is None or tool_key not in announced_tool_keys:
+                                if tool_key is not None:
+                                    announced_tool_keys.add(tool_key)
+                                tool_name = str(
+                                    _field(item, "name", "") or item_type
+                                ).replace("_", " ")
+                                emit_progress(f"Using {tool_name}…")
                     elif event_type == "response.output_item.done":
                         if item_type == "web_search_call":
-                            action = _field(item, "action", {}) or {}
-                            sources = _field(action, "sources", []) or []
-                            query = " ".join(
-                                str(_field(action, "query", "") or "").split()
-                            )[:120]
-                            detail = (
-                                f"Search complete: {query} "
-                                if query
-                                else "Search complete "
-                            )
-                            emit_progress(f"{detail}({len(sources)} sources).")
+                            if tool_key is None or tool_key not in completed_tool_keys:
+                                if tool_key is not None:
+                                    completed_tool_keys.add(tool_key)
+                                emit_search_complete(event, item)
                         elif item_type == "web_extractor_call":
-                            urls = _field(item, "urls", []) or []
+                            if tool_key is None or tool_key not in completed_tool_keys:
+                                if tool_key is not None:
+                                    completed_tool_keys.add(tool_key)
+                                urls = as_list(_field(item, "urls"))
+                                goal = str(_field(item, "goal", "") or "").strip()
+                                detail = f"Source review complete ({len(urls)} pages)."
+                                if goal:
+                                    detail += f" Goal: {goal[:120]}"
+                                valid_urls = [
+                                    str(url).strip()
+                                    for url in urls
+                                    if str(url).strip().startswith(("https://", "http://"))
+                                ]
+                                if valid_urls:
+                                    detail += " Opened: " + " · ".join(
+                                        f"<{url}>" for url in valid_urls[:5]
+                                    )
+                                    if len(valid_urls) > 5:
+                                        detail += f" · and {len(valid_urls) - 5} more"
+                                emit_progress(detail)
+                        elif item_type and item_type.endswith("_call"):
+                            if tool_key is None or tool_key not in completed_tool_keys:
+                                if tool_key is not None:
+                                    completed_tool_keys.add(tool_key)
+                                tool_name = str(
+                                    _field(item, "name", "") or item_type
+                                ).replace("_", " ")
+                                emit_progress(
+                                    f"{tool_name.capitalize()} step complete."
+                                )
+                    elif event_tool_type == "web_search_call":
+                        if event_tool_status in {"in_progress", "searching"}:
+                            if tool_key is None or tool_key not in announced_tool_keys:
+                                search_count += 1
+                                query = " ".join(
+                                    str(_field(event, "query", "") or "").split()
+                                )[:120]
+                                message = f"Searching the web ({search_count})…"
+                                if query:
+                                    message += f" Query: {query}"
+                                emit_progress(message)
+                                if tool_key is not None:
+                                    announced_tool_keys.add(tool_key)
+                        elif event_tool_status in {"completed", "done"}:
+                            if tool_key is None or tool_key not in completed_tool_keys:
+                                emit_search_complete(event, item)
+                    elif event_tool_type == "web_extractor_call":
+                        if event_tool_status in {"in_progress", "extracting"}:
+                            if tool_key is None or tool_key not in announced_tool_keys:
+                                extractor_count += 1
+                                emit_progress(f"Reading source pages ({extractor_count})…")
+                                if tool_key is not None:
+                                    announced_tool_keys.add(tool_key)
+                        elif event_tool_status in {"completed", "done"}:
+                            if tool_key is None or tool_key not in completed_tool_keys:
+                                urls = as_list(_field(event, "urls"))
+                                goal = str(_field(event, "goal", "") or "").strip()
+                                detail = f"Source review complete ({len(urls)} pages)."
+                                if goal:
+                                    detail += f" Goal: {goal[:120]}"
+                                emit_progress(detail)
+                    elif event_type.startswith("response.") and event_type.endswith(".in_progress"):
+                        generic_tool = event_type[len("response.") : -len(".in_progress")]
+                        if generic_tool.endswith("_call") and (
+                            tool_key is None or tool_key not in announced_tool_keys
+                        ):
+                            if tool_key is not None:
+                                announced_tool_keys.add(tool_key)
+                            emit_progress(f"Using {generic_tool.replace('_', ' ')}…")
+                    elif event_type.startswith("response.") and event_type.endswith(".completed"):
+                        generic_tool = event_type[len("response.") : -len(".completed")]
+                        if generic_tool.endswith("_call") and (
+                            tool_key is None or tool_key not in completed_tool_keys
+                        ):
+                            if tool_key is not None:
+                                completed_tool_keys.add(tool_key)
                             emit_progress(
-                                f"Source review complete ({len(urls)} pages)."
+                                f"{generic_tool.replace('_', ' ').capitalize()} step complete."
                             )
-                    elif event_type == "response.reasoning_text.delta":
+                    elif event_type in {
+                        "response.reasoning_text.delta",
+                        "response.reasoning_summary_text.delta",
+                    }:
                         if not reasoning_status_sent:
                             reasoning_status_sent = True
                             emit_progress("Reviewing retrieved information…")
+                    elif event_type == "response.content_part.added":
+                        part = _field(event, "part")
+                        if _field(part, "type") in {"output_text", "text"}:
+                            emit_progress("Generating the answer…")
 
-                    if event_type == "response.output_text.delta":
+                    if event_type in {
+                        "response.output_text.delta",
+                        "response.refusal.delta",
+                    }:
                         delta = _field(event, "delta", "") or ""
                         if delta:
                             text_parts.append(delta)
                             on_text_delta(delta)
+                    elif event_type == "response.output_text.done" and not text_parts:
+                        final_text = _field(event, "text", "") or ""
+                        if final_text:
+                            text_parts.append(final_text)
+                            on_text_delta(final_text)
+                    elif event_type == "error":
+                        error = _field(event, "error", {}) or {}
+                        error_message = _field(error, "message", "LLM stream error")
+                        raise LLMResponseError(
+                            f"LLM stream error (provider={settings.get('provider_name', 'unknown')}; "
+                            f"model={settings.get('model', 'unknown')}): {error_message}"
+                        )
                     elif event_type in {
                         "response.completed",
                         "response.incomplete",

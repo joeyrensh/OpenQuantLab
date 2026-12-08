@@ -801,6 +801,32 @@ class TableCallback:
 
             with cache_lock:
                 task_data = AI_TASK_CACHE.get(task_key)
+                if (
+                    task_data
+                    and task_data.get("status") == "loading"
+                    and task_data.get("partial_result")
+                ):
+                    task_data["progress_version_seen"] = task_data.get(
+                        "progress_version", 0
+                    )
+
+            if task_data and task_data.get("status") == "success_pending_progress":
+                with cache_lock:
+                    current_task = AI_TASK_CACHE.get(task_key)
+                    pending_progress = (current_task or {}).get("pending_progress")
+                    if current_task:
+                        current_task["status"] = "success"
+                        current_task["pending_progress"] = None
+                        task_data = current_task
+
+                if pending_progress:
+                    return (
+                        _render_ai_summary(pending_progress),
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                    )
 
             if not task_data or task_data.get("status") == "loading":
                 if n_intervals > 120:  # 超时控制
