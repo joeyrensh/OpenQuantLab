@@ -2688,6 +2688,7 @@ def run_custom_query(
     query_context=None,
     on_text_delta=None,
     on_progress=None,
+    on_thinking_delta=None,
 ):
     """Plan a local query, retrieve only approved datasets, then ask the LLM to explain."""
     query_context = query_context if isinstance(query_context, dict) else {}
@@ -2983,4 +2984,5 @@ def run_custom_query(
         final_prompt,
         on_text_delta=on_text_delta,
         on_progress=on_progress,
+        on_thinking_delta=on_thinking_delta,
     )

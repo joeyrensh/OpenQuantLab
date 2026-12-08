@@ -299,13 +299,27 @@ def _empty_response_diagnostics(response, settings, api_type, request):
     return "; ".join(details)
 
 
-def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
-    """Call the configured API; optionally emit visible answer text as it streams."""
-    streaming = on_text_delta is not None
+def request_llm(
+    settings,
+    prompt,
+    on_text_delta=None,
+    on_progress=None,
+    on_thinking_delta=None,
+):
+    """Call the configured API and emit available stream events to callbacks."""
+    streaming = on_text_delta is not None or on_thinking_delta is not None
 
     def emit_progress(message):
         if on_progress and message:
             on_progress(message)
+
+    def emit_thinking(delta):
+        if not delta:
+            return
+        if on_thinking_delta:
+            on_thinking_delta(str(delta))
+        elif on_progress:
+            on_progress(str(delta))
 
     timeout = float(settings.get("timeout_seconds", 120))
     client_kwargs = {
@@ -358,23 +372,58 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                         return list(value)
                     return [value]
 
-                def emit_search_complete(event, item):
-                    action = (
+                def event_action(event, item):
+                    part = _field(event, "part")
+                    return (
                         _field(item, "action")
                         or _field(event, "action")
+                        or _field(part, "action")
                         or {}
                     )
-                    sources = as_list(
-                        _field(action, "sources")
-                        or _field(event, "sources")
+
+                def extract_query(event, item):
+                    action = event_action(event, item)
+                    part = _field(event, "part")
+                    value = (
+                        _field(action, "query")
+                        or _field(item, "query")
+                        or _field(event, "query")
+                        or _field(part, "query")
                     )
-                    query = " ".join(
-                        str(
-                            _field(action, "query")
-                            or _field(event, "query")
-                            or ""
-                        ).split()
-                    )[:120]
+                    return " ".join(str(value or "").split())[:120]
+
+                def extract_sources(event, item):
+                    action = event_action(event, item)
+                    part = _field(event, "part")
+                    value = (
+                        _field(action, "sources")
+                        or _field(item, "sources")
+                        or _field(event, "sources")
+                        or _field(part, "sources")
+                        or _field(action, "results")
+                        or _field(item, "results")
+                        or _field(event, "results")
+                        or _field(action, "urls")
+                        or _field(item, "urls")
+                        or _field(event, "urls")
+                    )
+                    return as_list(value)
+
+                def extract_urls(event, item):
+                    action = event_action(event, item)
+                    part = _field(event, "part")
+                    value = (
+                        _field(item, "urls")
+                        or _field(event, "urls")
+                        or _field(part, "urls")
+                        or _field(action, "urls")
+                        or _field(action, "sources")
+                    )
+                    return as_list(value)
+
+                def emit_search_complete(event, item):
+                    sources = extract_sources(event, item)
+                    query = extract_query(event, item)
                     detail = f"Search complete: {query} " if query else "Search complete "
                     detail += f"({len(sources)} sources)."
                     source_labels = []
@@ -422,9 +471,7 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                     if event_type == "response.output_item.added":
                         if item_type == "web_search_call":
                             search_count += 1
-                            action = _field(item, "action", {}) or {}
-                            query = _field(action, "query", "") or ""
-                            query = " ".join(str(query).split())[:120]
+                            query = extract_query(event, item)
                             message = f"Searching the web ({search_count})…"
                             if query:
                                 message += f" Query: {query}"
@@ -457,16 +504,22 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                             if tool_key is None or tool_key not in completed_tool_keys:
                                 if tool_key is not None:
                                     completed_tool_keys.add(tool_key)
-                                urls = as_list(_field(item, "urls"))
+                                urls = extract_urls(event, item)
                                 goal = str(_field(item, "goal", "") or "").strip()
                                 detail = f"Source review complete ({len(urls)} pages)."
                                 if goal:
                                     detail += f" Goal: {goal[:120]}"
-                                valid_urls = [
-                                    str(url).strip()
-                                    for url in urls
-                                    if str(url).strip().startswith(("https://", "http://"))
-                                ]
+                                valid_urls = []
+                                for source in urls:
+                                    url = (
+                                        source
+                                        if isinstance(source, str)
+                                        else _field(source, "url")
+                                        or _field(source, "link")
+                                    )
+                                    url = str(url or "").strip()
+                                    if url.startswith(("https://", "http://")):
+                                        valid_urls.append(url)
                                 if valid_urls:
                                     detail += " Opened: " + " · ".join(
                                         f"<{url}>" for url in valid_urls[:5]
@@ -488,9 +541,7 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                         if event_tool_status in {"in_progress", "searching"}:
                             if tool_key is None or tool_key not in announced_tool_keys:
                                 search_count += 1
-                                query = " ".join(
-                                    str(_field(event, "query", "") or "").split()
-                                )[:120]
+                                query = extract_query(event, item)
                                 message = f"Searching the web ({search_count})…"
                                 if query:
                                     message += f" Query: {query}"
@@ -509,7 +560,7 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                                     announced_tool_keys.add(tool_key)
                         elif event_tool_status in {"completed", "done"}:
                             if tool_key is None or tool_key not in completed_tool_keys:
-                                urls = as_list(_field(event, "urls"))
+                                urls = extract_urls(event, item)
                                 goal = str(_field(event, "goal", "") or "").strip()
                                 detail = f"Source review complete ({len(urls)} pages)."
                                 if goal:
@@ -540,6 +591,30 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                         if not reasoning_status_sent:
                             reasoning_status_sent = True
                             emit_progress("Reviewing retrieved information…")
+                        delta = _field(event, "delta") or _field(event, "text") or ""
+                        if delta:
+                            emit_thinking(delta)
+                    elif event_type == "response.output_item.delta":
+                        delta = _field(event, "delta")
+                        delta_type = _field(delta, "type")
+                        delta_item_type = (
+                            _field(event, "item_type")
+                            or _field(_field(event, "item"), "type")
+                        )
+                        if delta_item_type == "reasoning" or delta_type in {
+                            "reasoning_text",
+                            "reasoning_summary_text",
+                        }:
+                            if not reasoning_status_sent:
+                                reasoning_status_sent = True
+                                emit_progress("Reviewing retrieved information…")
+                            thinking_delta = (
+                                _field(delta, "text")
+                                or _field(delta, "delta")
+                                or (delta if isinstance(delta, str) else "")
+                            )
+                            if thinking_delta:
+                                emit_thinking(thinking_delta)
                     elif event_type == "response.content_part.added":
                         part = _field(event, "part")
                         if _field(part, "type") in {"output_text", "text"}:
@@ -552,12 +627,14 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                         delta = _field(event, "delta", "") or ""
                         if delta:
                             text_parts.append(delta)
-                            on_text_delta(delta)
+                            if on_text_delta:
+                                on_text_delta(delta)
                     elif event_type == "response.output_text.done" and not text_parts:
                         final_text = _field(event, "text", "") or ""
                         if final_text:
                             text_parts.append(final_text)
-                            on_text_delta(final_text)
+                            if on_text_delta:
+                                on_text_delta(final_text)
                     elif event_type == "error":
                         error = _field(event, "error", {}) or {}
                         error_message = _field(error, "message", "LLM stream error")
@@ -614,9 +691,11 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                     choice = choices[0]
                     delta_content = _field(choice, "delta")
                     reasoning = _field(delta_content, "reasoning_content")
-                    if reasoning and not reasoning_status_sent:
-                        reasoning_status_sent = True
-                        emit_progress("Reviewing retrieved information…")
+                    if reasoning:
+                        if not reasoning_status_sent:
+                            reasoning_status_sent = True
+                            emit_progress("Reviewing retrieved information…")
+                        emit_thinking(reasoning)
 
                     tool_calls = _field(delta_content, "tool_calls", []) or []
                     for tool_call in tool_calls:
@@ -629,7 +708,8 @@ def request_llm(settings, prompt, on_text_delta=None, on_progress=None):
                     delta = _field(delta_content, "content") or ""
                     if delta:
                         text_parts.append(delta)
-                        on_text_delta(delta)
+                        if on_text_delta:
+                            on_text_delta(delta)
                     if _field(choice, "finish_reason") == "tool_calls":
                         emit_progress("Tool step complete; continuing analysis…")
                 response = None

@@ -39,6 +39,7 @@ providers:
     request_params:
       reasoning:
         effort: low
+        summary: auto
 
   token_plan_deepseek_flash:
     api_type: responses
@@ -81,6 +82,7 @@ providers:
     request_params:
       reasoning:
         effort: low
+        summary: auto
 
   # Keep the OpenAI provider available as a separate configuration target.
   openai:

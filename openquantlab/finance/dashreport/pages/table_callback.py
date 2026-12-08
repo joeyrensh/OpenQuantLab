@@ -693,6 +693,7 @@ class TableCallback:
             ):
                 streamed_parts = []
                 progress_messages = []
+                thinking_text = ""
                 answer_started = False
                 stock_header = (
                     f"Symbol: {sym} Name: {nm.strip('88+')}:"
@@ -711,6 +712,23 @@ class TableCallback:
                             task["partial_result"] = {
                                 "header": stock_header,
                                 "body": "\n".join(progress_messages[-5:]),
+                            }
+
+                def publish_thinking_delta(delta):
+                    nonlocal thinking_text
+                    if answer_started or not delta:
+                        return
+                    thinking_text += str(delta)
+                    process_text = "\n".join(progress_messages[-5:])
+                    partial_body = "\n".join(
+                        part for part in (process_text, thinking_text) if part
+                    )
+                    with cache_lock:
+                        task = AI_TASK_CACHE.get(key)
+                        if task and task.get("status") == "loading":
+                            task["partial_result"] = {
+                                "header": stock_header,
+                                "body": partial_body,
                             }
 
                 def publish_delta(delta):
@@ -734,6 +752,7 @@ class TableCallback:
                             query_context=query_context,
                             on_text_delta=publish_delta,
                             on_progress=publish_progress,
+                            on_thinking_delta=publish_thinking_delta,
                         )
                     else:
                         ai_result = request_llm(
@@ -741,6 +760,7 @@ class TableCallback:
                             request_prompt,
                             on_text_delta=publish_delta,
                             on_progress=publish_progress,
+                            on_thinking_delta=publish_thinking_delta,
                         )
                 except httpx.TimeoutException:
                     ai_result = "web search timed out; please try again later."
