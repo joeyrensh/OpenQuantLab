@@ -1097,113 +1097,63 @@ class DynamicMarketReport:
             self._progress(f"LLM 提示词准备失败：{exc}")
             return self._research_failure(exc, retries=0)
 
-        # Keep valid symbol results and retry only the unresolved subset.
         retry_count = max(0, int(settings.get("retry_count", 1)))
-        pending_shortlist = shortlist
-        researched = {}
-        incomplete = {}
-        market_summary = ""
+        retry_batch_size = max(1, int(settings.get("retry_batch_size", 1)))
+        search_budget = settings.get("search_budget") or {}
+        pending_batches = [shortlist]
+        researched, incomplete, summaries = {}, {}, []
+        retry_requests = 0
         last_error = None
+
         for attempt in range(retry_count + 1):
-            public_symbols = [
-                {"symbol": item["symbol"], "name": item["name"]}
-                for item in pending_shortlist
-            ]
-            request_prompt = prompt.replace(
-                "[[public_symbols_json]]",
-                json.dumps(public_symbols, ensure_ascii=False),
-            ).replace(
-                "[[retry_context]]",
-                (
-                    "Retry only the symbols listed above; results for other symbols "
-                    "have already been accepted. Return only these retry symbols."
-                    if attempt
-                    else ""
-                ),
-            )
-            try:
-                response_schema = self._market_report_schema(pending_shortlist)
-                request_settings, output_mode = configure_structured_output(
-                    settings, response_schema
-                )
-            except Exception as exc:
-                self._progress(f"LLM 结构化输出配置失败：{exc}")
-                return self._research_failure(exc, retries=attempt)
-
-            request_params = dict(request_settings.get("request_params", {}))
-            if request_params.get("max_tool_calls") is not None:
-                request_params["max_tool_calls"] = min(
-                    int(request_params["max_tool_calls"]),
-                    max(2, 2 * len(pending_shortlist)),
-                )
-                request_settings["request_params"] = request_params
-            if output_mode == "unsupported-by-provider":
-                self._progress(
-                    f"{settings.get('provider_name')} 的 {settings.get('api_type')} "
-                    "未声明 JSON Schema 支持；本次不发送结构化输出参数，仍按本地 Schema 校验。"
-                )
-            elif output_mode not in ("disabled", "explicit-config"):
-                self._progress(f"本次启用结构化输出：{output_mode}。")
-            request_started = time.perf_counter()
-            self._progress(
-                f"LLM 请求中（第 {attempt + 1}/{retry_count + 1} 次，"
-                f"本次 {len(pending_shortlist)} 只标的，"
-                f"HTTP 空闲超时 {settings.get('timeout_seconds', 180)} 秒，"
-                f"SDK 自动重试 {settings.get('sdk_max_retries', 2)} 次；）。"
-            )
-            try:
-                response_text = request_llm(request_settings, request_prompt)
-                self._progress(
-                    f"LLM 已返回内容：{len(response_text)} 个字符，耗时 {time.perf_counter() - request_started:.1f}s；正在校验结果。"
-                )
-                response_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", response_text)
-                found, unresolved, summary, salvaged_response = self._parse_research_response(
-                    response_text, pending_shortlist, response_schema
-                )
-                if salvaged_response:
-                    self._progress(
-                        f"响应 JSON 结构不完整，已提取 {len(found)} 个完整候选对象；"
-                        "缺失或字段不全的标的将单独重试。"
+            next_batches = []
+            budget_key = "retry_max_tool_calls" if attempt else "initial_max_tool_calls"
+            for pending in pending_batches:
+                if attempt:
+                    retry_requests += 1
+                request_started = time.perf_counter()
+                try:
+                    found, unresolved, summary = self._request_research_batch(
+                        settings, prompt, pending, attempt, retry_count,
+                        search_budget.get(budget_key),
                     )
+                except Exception as exc:
+                    last_error = exc
+                    self._progress(
+                        f"LLM 第 {attempt + 1}/{retry_count + 1} 次请求失败，"
+                        f"耗时 {time.perf_counter() - request_started:.1f}s：{exc}"
+                    )
+                    exhausted_output = isinstance(exc, LLMResponseError) and not exc.retryable
+                    issue = "response_incomplete" if exhausted_output else "retry_request_failed"
+                    for item in pending:
+                        incomplete[item["symbol"]] = issue
+                    if not exhausted_output:
+                        # A failed request supplied no per-symbol result to split.
+                        next_batches.append(pending)
+                    continue
+
                 researched.update(found)
-                for item in pending_shortlist:
-                    if item["symbol"] in found:
-                        incomplete.pop(item["symbol"], None)
+                for symbol in found:
+                    incomplete.pop(symbol, None)
                 incomplete.update(unresolved)
-                market_summary = summary or market_summary
-                if incomplete and attempt < retry_count:
-                    pending_symbols = set(incomplete)
-                    pending_shortlist = [
-                        item for item in pending_shortlist
-                        if item["symbol"] in pending_symbols
-                    ]
+                if summary:
+                    summaries.append(summary)
+                if unresolved and attempt < retry_count:
+                    missing = [item for item in pending if item["symbol"] in unresolved]
                     self._progress(
-                        f"{len(pending_shortlist)} 只标的缺少结果或字段；保留已有有效结果，"
-                        f"仅重试：{', '.join(item['symbol'] for item in pending_shortlist)}。"
+                        f"{len(missing)} 只标的缺少结果或字段；保留有效结果，"
+                        f"按每次最多 {retry_batch_size} 只重试："
+                        f"{', '.join(item['symbol'] for item in missing)}。"
                     )
-                    continue
+                    next_batches.extend(
+                        missing[index : index + retry_batch_size]
+                        for index in range(0, len(missing), retry_batch_size)
+                    )
+            pending_batches = next_batches
+            if not pending_batches:
                 break
-            except Exception as exc:
-                last_error = exc
-                self._progress(
-                    f"LLM 第 {attempt + 1}/{retry_count + 1} 次请求失败，耗时 {time.perf_counter() - request_started:.1f}s：{exc}"
-                )
-                if isinstance(exc, LLMResponseError) and not exc.retryable:
-                    self._progress("响应因输出 token 上限而未完成；相同请求重试不会增加可用输出，停止重试并使用量化回退。")
-                    for item in pending_shortlist:
-                        incomplete.setdefault(item["symbol"], "response_incomplete")
-                    break
-                if attempt < retry_count:
-                    self._progress(
-                        f"即将重试当前 {len(pending_shortlist)} 只标的；"
-                        f"已保留 {len(researched)} 只通过校验的结果。"
-                    )
-                    for item in pending_shortlist:
-                        incomplete.setdefault(item["symbol"], "retry_request_failed")
-                    continue
-                for item in pending_shortlist:
-                    incomplete.setdefault(item["symbol"], "retry_request_failed")
 
+        market_summary = " ".join(dict.fromkeys(summaries))
         partial_items = [
             f"{symbol}({fields})" for symbol, fields in incomplete.items()
         ]
@@ -1215,21 +1165,69 @@ class DynamicMarketReport:
         if researched:
             self._progress(
                 f"LLM 研判结束：{len(researched)}/{len(shortlist)} 只有效结果；"
-                f"已使用重试 {attempt} 次。"
+                f"已发送 {retry_requests} 个重试请求。"
             )
             return {
                 "market_summary": market_summary,
                 "candidates": researched,
                 "error": partial_error,
-                "retries": attempt,
+                "retries": retry_requests,
             }
 
         details = "; ".join(partial_items[:10])
         if details:
             last_error = f"{last_error or 'LLM response 未包含有效个股研判结果'}；{details}"
         return self._research_failure(
-            last_error, retries=attempt, api_key=settings.get("api_key")
+            last_error, retries=retry_requests, api_key=settings.get("api_key")
         )
+
+    def _request_research_batch(self, settings, prompt, batch, attempt, retry_count, tool_budget):
+        public_symbols = [
+            {"symbol": item["symbol"], "name": item["name"]} for item in batch
+        ]
+        request_prompt = prompt.replace(
+            "[[public_symbols_json]]", json.dumps(public_symbols, ensure_ascii=False)
+        ).replace(
+            "[[retry_context]]",
+            (
+                "Retry only the symbols listed above. Return exactly one result "
+                "for each listed symbol and no other symbols."
+                if attempt
+                else ""
+            ),
+        )
+        response_schema = self._market_report_schema(batch)
+        request_settings, output_mode = configure_structured_output(settings, response_schema)
+        request_params = request_settings["request_params"]
+        if tool_budget is not None:
+            request_params["max_tool_calls"] = int(tool_budget)
+        if output_mode == "unsupported-by-provider":
+            self._progress(
+                f"{settings.get('provider_name')} 的 {settings.get('api_type')} "
+                "未声明 JSON Schema 支持；本次不发送结构化输出参数，仍按本地 Schema 校验。"
+            )
+        elif output_mode not in ("disabled", "explicit-config"):
+            self._progress(f"本次启用结构化输出：{output_mode}。")
+
+        request_started = time.perf_counter()
+        self._progress(
+            f"LLM 请求中（第 {attempt + 1}/{retry_count + 1} 次，"
+            f"本次 {len(batch)} 只标的，工具调用上限 "
+            f"{request_params.get('max_tool_calls', '由服务商决定')}，"
+            f"HTTP 空闲超时 {settings.get('timeout_seconds', 180)} 秒，"
+            f"SDK 自动重试 {settings.get('sdk_max_retries', 2)} 次）。"
+        )
+        response_text = request_llm(request_settings, request_prompt)
+        self._progress(
+            f"LLM 已返回内容：{len(response_text)} 个字符，"
+            f"耗时 {time.perf_counter() - request_started:.1f}s；正在校验结果。"
+        )
+        found, unresolved, summary, salvaged_response = self._parse_research_response(
+            response_text, batch, response_schema
+        )
+        if salvaged_response:
+            self._progress(f"响应 JSON 结构不完整，已提取 {len(found)} 个完整候选对象。")
+        return found, unresolved, summary
 
     @staticmethod
     def _research_failure(exc, retries, api_key=None):

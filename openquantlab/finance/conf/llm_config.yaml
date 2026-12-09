@@ -140,6 +140,12 @@ features:
     max_candidates: 20
     batch_size: 5
     retry_count: 1
+    # Symbols with missing or invalid results per retry request.
+    retry_batch_size: 1
+    search_budget:
+      # Each limit applies per request to all web tool calls, including extraction.
+      initial_max_tool_calls: 10
+      retry_max_tool_calls: 6
     structured_output:
       # auto applies JSON Schema only when the provider declares route support.
       # Explicit request_params.text.format always takes precedence.
@@ -148,4 +154,3 @@ features:
     request_params:
       reasoning:
         effort: low
-      max_tool_calls: 24
