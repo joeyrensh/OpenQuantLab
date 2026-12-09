@@ -44,18 +44,30 @@ def make_figure(view, kind, run_id, symbol, industries, theme, days):
                 raise ValueError("No K-line data is available for this stock")
             frame["datetime"] = pd.to_datetime(frame["datetime"])
             frame = frame.sort_values("datetime")
-            cutoff = frame["datetime"].max() - pd.Timedelta(
-                days=days or ToolKit.get_config("chart_display.min_kline_time_range", default=200) * 2
-            )
+            trades = [row for row in result["tr"] if row.get("symbol") == symbol]
+            if days is not None:
+                start = frame["datetime"].max() - pd.Timedelta(days=days)
+            else:
+                # The saved price history can include warm-up bars before the run.
+                sessions = pd.to_datetime(result.get("pnl", {}).get("index", []))
+                trade_dates = pd.to_datetime([row["date"] for row in trades], errors="coerce")
+                start = sessions.union(trade_dates).dropna().min()
+                if pd.isna(start):
+                    start = frame["datetime"].min()
             figure = builder.kl_fig(
-                his=frame[frame["datetime"] >= cutoff],
-                trades=[row for row in result["tr"] if row.get("symbol") == symbol],
+                his=frame[frame["datetime"] >= start],
+                trades=trades,
                 pos_detail=[row for row in result["pos_detail"] if row.get("symbol") == symbol],
                 actions=[row for row in result["actions"] if row.get("symbol") == symbol],
                 market=result["market"], symbol=symbol, theme=theme, client_width=width,
             )
         else:
             raise ValueError("Backtest charts support annual_return and kline")
+        figure.update_layout(meta={
+            **(figure.layout.meta or {}),
+            "mcp_backtest_chart": kind,
+            "mcp_backtest_theme": theme,
+        })
         return figure, result.get("date")
 
     validate_view(view)
