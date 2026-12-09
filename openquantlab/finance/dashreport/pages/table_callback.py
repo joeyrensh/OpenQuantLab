@@ -34,6 +34,7 @@ from finance.utility.llm_client import (
     get_llm_settings,
     load_llm_prompt,
     request_llm,
+    show_full_dash_process,
 )
 from finance.utility.custom_query import run_custom_query
 
@@ -231,29 +232,43 @@ def _render_ai_summary(summary):
     children = []
     header = summary.get("header")
     body = summary.get("body")
-    progress = summary.get("progress")
-    thinking = summary.get("thinking")
+    progress = summary.get("progress") or []
+    thinking = summary.get("thinking") or ""
 
     if header:
         children.append(html.Div(header, className="ai-summary-stock-header"))
-    if progress:
+    if (progress or thinking) and summary.get("show_full_process"):
+        full_text = []
+        if progress:
+            full_text.append("\n".join(f"- {message}" for message in progress))
+        if thinking:
+            full_text.append(f"**Model reasoning**\n\n{thinking}")
         children.append(
-            dcc.Markdown(
-                "\n".join(f"- {message}" for message in progress),
-                className="ai-summary-progress",
-                link_target="_blank",
-                dangerously_allow_html=False,
+            html.Div(
+                dcc.Markdown(
+                    "\n\n".join(full_text),
+                    link_target="_blank",
+                    dangerously_allow_html=False,
+                ),
+                className="ai-summary-progress ai-summary-activity-log",
+                role="region",
+                tabIndex=0,
+                **{"aria-label": "Full model activity"},
             )
         )
-    if thinking:
-        children.append(
-            dcc.Markdown(
-                f"**Model reasoning**\n\n{thinking}",
-                className="ai-summary-progress",
-                link_target="_blank",
-                dangerously_allow_html=False,
+    elif progress or thinking:
+        preview = []
+        for message in progress[-3:]:
+            text = re.split(r" (?:Sources|Opened): ", message, maxsplit=1)[0]
+            preview.append(html.Span(text, className="ai-summary-event-preview"))
+        if thinking:
+            excerpt = " ".join(thinking.split())
+            excerpt = f"…{excerpt[-300:]}" if len(excerpt) > 300 else excerpt
+            preview.append(
+                html.Span(f"Reasoning: {excerpt}", className="ai-summary-reasoning-preview")
             )
-        )
+
+        children.append(html.Div(preview, className="ai-summary-progress"))
     if body:
         if summary.get("stock_analysis"):
             body = _stock_analysis_markdown(body)
@@ -724,6 +739,7 @@ class TableCallback:
                             "header": stock_header,
                             "progress": progress_messages,
                             "thinking": "".join(thinking_parts),
+                            "show_full_process": show_full_process,
                         },
                     )
                     next_snapshot_at = now + AI_SNAPSHOT_INTERVAL
@@ -746,6 +762,7 @@ class TableCallback:
                         streamed_parts.append(delta)
 
                 try:
+                    show_full_process = show_full_dash_process()
                     if is_custom_query:
                         ai_result = run_custom_query(
                             request_prompt,

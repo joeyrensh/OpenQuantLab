@@ -1484,6 +1484,27 @@ input[type="radio"]:checked::before {
     line-height: 1.4;
 }
 
+#page-content .ai-summary-event-preview {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#page-content .ai-summary-reasoning-preview {
+    display: -webkit-box;
+    margin-top: 0.2em;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+}
+
+#page-content .ai-summary-activity-log {
+    max-height: min(24rem, 45vh);
+    overflow-y: auto;
+    scrollbar-width: thin !important;
+}
+
 #page-content .ai-summary-progress p {
     margin: 0;
 }

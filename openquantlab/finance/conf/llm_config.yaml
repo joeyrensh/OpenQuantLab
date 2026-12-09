@@ -1,5 +1,9 @@
 default_provider: token_plan_qwen38_flash
 
+dash:
+  # Use true to display the complete model activity while a request is running.
+  show_full_process: false
+
 providers:
   token_plan_qwen37:
     api_type: responses

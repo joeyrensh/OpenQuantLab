@@ -30,6 +30,12 @@ def _load_config():
     return YAML(typ="safe").load(LLM_CONFIG_PATH.read_text(encoding="utf-8"))
 
 
+def show_full_dash_process():
+    """Return whether Dash should show the complete in-flight model activity."""
+    dash_settings = _load_config().get("dash") or {}
+    return dash_settings.get("show_full_process") is True
+
+
 def _deep_merge(base, override):
     """Merge nested configuration maps while letting the feature override a provider."""
     merged = copy.deepcopy(base)
