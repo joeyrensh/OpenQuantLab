@@ -1402,13 +1402,16 @@ input[type="radio"]:checked::before {
 
 /* --- AI分析按钮及大模型文本框面板 --- */
 .ai-analysis-panel {
+    --ai-summary-font-size: 1.3rem;
+    --ai-summary-progress-font-size: 1.2rem;
+    --ai-summary-code-font-size: 1.15rem;
     position: relative;
     border: 1px solid var(--dash-table-border-color);
     padding: 6px 2px;
     min-height: 80px;
     background: transparent;
     color: var(--text-color);
-    font-size: 1.3rem;
+    font-size: var(--ai-summary-font-size);
     margin-bottom: 0px;
 }
 
@@ -1426,7 +1429,7 @@ input[type="radio"]:checked::before {
     background: transparent;
     color: var(--text-color) !important;
     font-family: var(--font-family);
-    font-size: 1.3rem;
+    font-size: var(--ai-summary-font-size);
     line-height: 1.25;
     margin-bottom: 0;
     outline: none;
@@ -1462,7 +1465,7 @@ input[type="radio"]:checked::before {
     min-width: 0;
     color: var(--text-color);
     font-family: inherit;
-    font-size: 1.3rem;
+    font-size: var(--ai-summary-font-size);
     line-height: inherit;
     overflow-wrap: anywhere;
 }
@@ -1480,7 +1483,7 @@ input[type="radio"]:checked::before {
     padding: 0.35em 0.55em;
     border-left: 3px solid var(--blue-line-color);
     background-color: var(--kpi-background);
-    font-size: 0.9em;
+    font-size: var(--ai-summary-progress-font-size);
     line-height: 1.4;
 }
 
@@ -1615,6 +1618,7 @@ input[type="radio"]:checked::before {
     background-color: var(--kpi-background);
     border-color: var(--gridcolor);
     color: var(--text-color);
+    font-size: var(--ai-summary-code-font-size);
 }
 
 #page-content .ai-summary-response a {
@@ -1657,7 +1661,7 @@ input[type="radio"]:checked::before {
     color: var(--text-color);
     cursor: pointer;
     font-family: var(--font-family);
-    font-size: 1.3rem;
+    font-size: var(--ai-summary-font-size);
     font-weight: 300;
     letter-spacing: normal !important;
     line-height: 1;
@@ -1689,7 +1693,7 @@ input[type="radio"]:checked::before {
     height: 38px !important;
     margin: 0 !important;
     padding: 0 14px !important;
-    font-size: 1.3rem;
+    font-size: var(--ai-summary-font-size);
     line-height: 38px;
     font-family: var(--font-family) !important;
     font-weight: 400;
@@ -2220,7 +2224,6 @@ input[type="radio"]:checked::before {
   }
 
   .ai-analysis-btn {
-    font-size: 1.05rem;
     padding: 0 10px !important;
     line-height: 30px;
     bottom: 4px !important;
@@ -2229,11 +2232,9 @@ input[type="radio"]:checked::before {
   }
   
   .ai-analysis-panel {
-    font-size: 1.05rem;
-  }
-
-  #page-content .ai-summary-response {
-    font-size: 1.05rem;
+    --ai-summary-font-size: 1.05rem;
+    --ai-summary-progress-font-size: 0.95rem;
+    --ai-summary-code-font-size: 0.95rem;
   }
 
   #page-content .ai-summary-response h1,
@@ -2258,13 +2259,11 @@ input[type="radio"]:checked::before {
   }
 
   #page-content .ai-summary-editor {
-    font-size: 1.05rem;
     min-height: 28px;
   }
 
   #page-content .ai-summary-prompt-chip {
     padding: 5px 8px;
-    font-size: 1.05rem;
   }
 
   input,
