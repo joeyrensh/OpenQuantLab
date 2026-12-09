@@ -1502,7 +1502,6 @@ input[type="radio"]:checked::before {
 #page-content .ai-summary-activity-log {
     max-height: min(24rem, 45vh);
     overflow-y: auto;
-    scrollbar-width: thin !important;
 }
 
 #page-content .ai-summary-progress p {
