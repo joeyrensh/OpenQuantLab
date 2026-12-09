@@ -1,0 +1,352 @@
+"""Adapters for the existing Dash report, settings, analysis, and backtest services."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+from datetime import date, datetime
+from pathlib import Path
+from typing import Literal
+
+from finance import FINANCE_ROOT
+
+VIEWS = ("cn", "us", "cn_dynamic", "us_dynamic")
+MAIN_CHARTS = (
+    "annual_return", "industry_strength", "strategy", "trade",
+    "pnl_trend", "industry_position", "industry_profit",
+)
+VIEWS_CHARTS = {view: MAIN_CHARTS if "_" not in view else ("annual_return",) for view in VIEWS}
+TABLES = {
+    "cn": ("category", "detail", "detail_short", "cn_etf"),
+    "us": ("category", "detail", "detail_short"),
+    "cn_dynamic": ("detail",),
+    "us_dynamic": ("detail",),
+}
+CONFIG = FINANCE_ROOT / "utility" / "scoring_weights.json"
+DEFAULT_CONFIG = CONFIG.with_name("default_scoring_weights.json")
+WRITABLE = {
+    "weights", "sub_weights", "stock_filter", "chart_display",
+    "grouping_settings_cn", "grouping_settings_us", "grouping_settings_etf",
+    "backtest_settings",
+}
+SELECTION_KEYS = {"weights", "sub_weights", "stock_filter"}
+CRON = {
+    "cn_stock": ("cnstock_main.py", None),
+    "us_stock": ("usstock_main.py", None),
+    "cn_proxy": ("proxy/fetch_cn_proxies.py", None),
+    "overseas_proxy": ("proxy/fetch_overseas_proxies.py", None),
+    "cn_actions": ("fetch_symbol_actions.py", "cn"),
+    "us_actions": ("fetch_symbol_actions.py", "us"),
+}
+STRATEGIES = {
+    "cn_stock": ("cn", "cnetf", "cn_dynamic", "all"),
+    "us_stock": ("us", "us_dynamic", "all"),
+}
+SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,15}")
+CRON_FIELDS = {
+    "cn_stock": {"skip_crawl", "force_run", "trade_date_offset", "strategies"},
+    "us_stock": {"skip_crawl", "force_run", "trade_date_offset", "strategies"},
+    "cn_proxy": {"target", "workers", "timeout", "max_pages"},
+    "overseas_proxy": {"target", "workers", "timeout", "skip_verify"},
+    "cn_actions": {"batch", "start_date", "force_refresh", "incremental", "lookback", "symbols"},
+    "us_actions": {"batch", "start_date", "force_refresh", "incremental", "lookback", "symbols"},
+}
+BOOL_FLAGS = {"skip_crawl", "force_run", "skip_verify", "force_refresh", "incremental"}
+LIST_FLAGS = {"strategies", "symbols"}
+INT_LIMITS = {
+    "trade_date_offset": (0, 365), "target": (1, 2000), "workers": (1, 50),
+    "timeout": (1, 30), "max_pages": (1, 10), "batch": (1, 300),
+}
+
+
+def chart_views() -> dict:
+    return {
+        "views": [{"view": view, "charts": list(VIEWS_CHARTS[view]), "tables": list(TABLES[view])} for view in VIEWS],
+        "backtest": {"charts": ["annual_return", "kline"], "sections": ["summary", "trades", "positions"]},
+    }
+
+
+def validate_view(view: str) -> None:
+    if view not in VIEWS:
+        raise ValueError("view must be cn, us, cn_dynamic, or us_dynamic")
+
+
+def validate_symbols(values: list[str], maximum: int = 100) -> list[str]:
+    symbols = list(dict.fromkeys(value.strip().upper() for value in values))
+    if not 1 <= len(symbols) <= maximum or any(not SYMBOL.fullmatch(symbol) for symbol in symbols):
+        raise ValueError(f"Supply 1–{maximum} distinct stock symbols in the format used by Dash")
+    return symbols
+
+
+def scalar(value):
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if hasattr(value, "item"):
+        return scalar(value.item())
+    return str(value)
+
+
+def records(frame, start: int = 0, limit: int = 50) -> list[dict]:
+    view = frame.iloc[start : start + limit]
+    return json.loads(view.to_json(orient="records", date_format="iso", force_ascii=False))
+
+
+def dashboard(view: str) -> dict:
+    validate_view(view)
+    from finance.dashreport.data_loader import ReportDataLoader
+
+    overall = ReportDataLoader.load(view, ("overall",), copy_data=False)["overall"]
+    recent = records(overall, limit=2)
+    return {
+        "view": view, "as_of": recent[0].get("end_date") if recent else None,
+        "currency": "CNY" if view.startswith("cn") else "USD",
+        "latest": recent[0] if recent else None, "previous": recent[1] if len(recent) == 2 else None,
+        "charts": list(VIEWS_CHARTS[view]), "tables": list(TABLES[view]),
+    }
+
+
+def table_rows(view: str, table: str, symbol: str | None, industry: str | None,
+               offset: int, limit: int) -> dict:
+    validate_view(view)
+    if table not in TABLES[view] or not 0 <= offset or not 1 <= limit <= 200:
+        raise ValueError("Unknown table or invalid pagination")
+    from finance.dashreport.data_loader import ReportDataLoader
+
+    frame = ReportDataLoader.load(view, (table,), copy_data=False)[table]["df"]
+    if symbol and not frame.empty:
+        if "SYMBOL" not in frame:
+            raise ValueError("This table does not have a stock symbol column")
+        frame = frame[frame["SYMBOL"].astype(str).str.upper() == validate_symbols([symbol])[0]]
+    if industry and not frame.empty:
+        if "IND" not in frame:
+            raise ValueError("This table does not have an industry column")
+        frame = frame[frame["IND"].astype(str).str.contains(industry, regex=False)]
+    return {
+        "view": view, "table": table, "as_of": dashboard(view)["as_of"],
+        "total": len(frame), "offset": offset, "rows": records(frame, offset, limit),
+        "next_offset": offset + limit if offset + limit < len(frame) else None,
+    }
+
+
+def backtest_result(run_id: str) -> dict:
+    from finance.dashreport.backtest_tasks import get_backtest_task
+
+    state = get_backtest_task(run_id)
+    if state.get("status") != "done":
+        raise ValueError(f"Backtest is {state.get('status', 'not_found')}")
+    return state["result"]
+
+
+def settings(source: Literal["active", "default"] = "active") -> dict:
+    path = CONFIG if source == "active" else DEFAULT_CONFIG
+    raw = path.read_bytes()
+    return {
+        "source": source, "revision": hashlib.sha256(raw).hexdigest(),
+        "parameters": json.loads(raw), "writable_sections": sorted(WRITABLE),
+    }
+
+
+def _merge(before: dict, patch: dict, prefix: tuple = ()) -> dict:
+    after = before.copy()
+    for key, value in patch.items():
+        name = ".".join((*prefix, key))
+        if key not in before:
+            raise ValueError(f"Unknown configuration field: {name}")
+        previous = before[key]
+        if isinstance(previous, dict):
+            if not isinstance(value, dict):
+                raise ValueError(f"{name} needs an object")
+            value = _merge(previous, value, (*prefix, key))
+        elif value is None or isinstance(value, (dict, list)):
+            raise ValueError(f"{name} needs a scalar")
+        elif isinstance(previous, bool):
+            if not isinstance(value, bool):
+                raise ValueError(f"{name} needs a boolean")
+        elif isinstance(previous, (int, float)):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{name} needs a finite number")
+            if isinstance(previous, int) and int(value) != value:
+                raise ValueError(f"{name} needs an integer")
+            if prefix and prefix[0] in {"weights", "sub_weights"} and not 0 <= value <= 1:
+                raise ValueError(f"{name} must be between 0 and 1")
+            if key == "quantile" and not 0 <= value <= 1:
+                raise ValueError(f"{name} must be between 0 and 1")
+            if "cash_multipliers" in prefix and value <= 0:
+                raise ValueError(f"{name} must be positive")
+            if prefix and prefix[0] == "chart_display" and not 1 <= value <= 5000:
+                raise ValueError(f"{name} must be between 1 and 5000")
+        elif isinstance(previous, str) and not isinstance(value, str):
+            raise ValueError(f"{name} needs a string")
+        after[key] = value
+    return after
+
+
+def save_settings(patch: dict, expected_revision: str) -> dict:
+    old = settings()
+    if old["revision"] != expected_revision:
+        raise ValueError("Active settings changed; call get_settings again before updating")
+    if not patch or set(patch) - WRITABLE:
+        raise ValueError("Only the listed writable strategy, chart, and backtest sections can be updated")
+    after = _merge(old["parameters"], patch)
+    changed = sorted(key for key in patch if old["parameters"][key] != after[key])
+    if not changed:
+        return {"status": "unchanged", "revision": old["revision"], "changed_sections": []}
+
+    raw = (json.dumps(after, ensure_ascii=False, indent=4, allow_nan=False) + "\n").encode()
+    original_mode = CONFIG.stat().st_mode & 0o777
+    replaced = False
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=CONFIG.parent, prefix=".mcp-settings-", delete=False) as file:
+            temporary = Path(file.name)
+            file.write(raw)
+            file.flush()
+            os.fsync(file.fileno())
+        temporary.chmod(original_mode)
+        if settings()["revision"] != expected_revision:
+            raise ValueError("Active settings changed while preparing the update")
+        temporary.replace(CONFIG)
+        replaced = True
+    finally:
+        if not replaced and temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+    response = {"status": "saved", "revision": hashlib.sha256(raw).hexdigest(), "changed_sections": changed}
+    if SELECTION_KEYS.intersection(changed):
+        try:
+            from finance.dashreport.pages.settings import export_dynamic_list
+
+            export_dynamic_list()
+            response["dynamic_candidates"] = "refresh_requested"
+        except Exception:
+            response["dynamic_candidates"] = "refresh_failed"
+    return response
+
+
+def _parse_cron_flags(tokens: list[str]) -> dict:
+    parsed = {}
+    i = 0
+    while i < len(tokens):
+        flag = tokens[i]
+        if flag.startswith("--"):
+            key = flag[2:].replace("-", "_")
+        else:
+            raise ValueError("Unsupported token in the configured cron arguments")
+        i += 1
+        if key in BOOL_FLAGS:
+            parsed[key] = True
+        elif key in LIST_FLAGS:
+            start = i
+            while i < len(tokens) and not tokens[i].startswith("--"):
+                i += 1
+            parsed[key] = tokens[start:i]
+        elif i < len(tokens) and not tokens[i].startswith("--"):
+            parsed[key] = int(tokens[i]) if key in INT_LIMITS else tokens[i]
+            i += 1
+        else:
+            raise ValueError(f"Missing configured value for --{key.replace('_', '-')}")
+    return parsed
+
+
+def configured_cron() -> dict:
+    result = subprocess.run(
+        ["/usr/bin/crontab", "-l"], capture_output=True, text=True, timeout=5,
+    )
+    if result.returncode:
+        raise ValueError("The service account's crontab could not be read")
+    jobs = {}
+    for line in result.stdout.splitlines():
+        parts = line.strip().split(None, 5)
+        if not parts or parts[0].startswith("#") or len(parts) != 6 or "=" in parts[0]:
+            continue
+        lexer = shlex.shlex(parts[5], posix=True, punctuation_chars=";&|<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        for name, (script, market) in CRON.items():
+            script_at = next((i for i, token in enumerate(tokens) if Path(token).name == Path(script).name), None)
+            if script_at is None or script_at == 0:
+                continue
+            tail = []
+            for token in tokens[script_at + 1:]:
+                if re.fullmatch(r"[;&|<>]+", token):
+                    if ">" in token and tail and tail[-1].isdigit() and (
+                        len(tail) == 1 or not tail[-2].startswith("--")
+                    ):
+                        tail.pop()
+                    break
+                tail.append(token)
+            try:
+                arguments = _parse_cron_flags(tail)
+            except ValueError:
+                continue
+            if arguments.pop("market", None) != market:
+                continue
+            executable_at = script_at - 1
+            while executable_at > 0 and tokens[executable_at] in {"-u", "-B"}:
+                executable_at -= 1
+            executable = tokens[executable_at]
+            if not Path(executable).is_absolute() or not re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(executable).name):
+                continue
+            if Path(tokens[script_at]).resolve() != (FINANCE_ROOT / script).resolve():
+                continue
+            jobs[name] = {"schedule": " ".join(parts[:5]), "defaults": arguments, "python": executable}
+    return jobs
+
+
+def cron_arguments(name: str, overrides: dict) -> tuple[list[str], dict]:
+    jobs = configured_cron()
+    if name not in jobs:
+        raise ValueError("This named job is not available in the current crontab")
+    if set(overrides) - CRON_FIELDS[name]:
+        raise ValueError(f"Allowed arguments for {name}: {', '.join(sorted(CRON_FIELDS[name]))}")
+    job = jobs[name]
+    args = {**job["defaults"], **overrides}
+    script, market = CRON[name]
+    command = [job["python"], "-u", str(FINANCE_ROOT / script)]
+    if market:
+        command += ["--market", market]
+    for key, value in args.items():
+        option = "--" + key.replace("_", "-")
+        if key not in CRON_FIELDS[name]:
+            raise ValueError(f"Unsupported argument in current cron: {key}")
+        if key in BOOL_FLAGS:
+            if type(value) is not bool:
+                raise ValueError(f"{key} must be boolean")
+            if value:
+                command.append(option)
+        elif key in INT_LIMITS:
+            minimum, maximum = INT_LIMITS[key]
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{key} must be an integer in {minimum}–{maximum}")
+            command += [option, str(value)]
+        elif key == "strategies":
+            if not isinstance(value, list) or not value or any(item not in STRATEGIES[name] for item in value):
+                raise ValueError(f"strategies must be drawn from {STRATEGIES[name]}")
+            if "all" in value and len(value) != 1:
+                raise ValueError("all cannot be combined with other strategies")
+            command += [option, *value]
+        elif key == "symbols":
+            if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+                raise ValueError("symbols must be a list of stock symbols")
+            command += [option, *validate_symbols(value)]
+        elif key == "start_date":
+            command += [option, date.fromisoformat(value).isoformat()]
+        elif key == "lookback":
+            if value not in ("1w", "2w", "3w", "1m", "2m"):
+                raise ValueError("lookback must be 1w, 2w, 3w, 1m, or 2m")
+            command += [option, value]
+    return command, args

@@ -1,0 +1,27 @@
+[Unit]
+Description=OpenQuantLab MCP over private loopback
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/openquantlab
+Environment=PYTHONPATH=/root/openquantlab/finance/mcp_service:/root/openquantlab
+Environment=PATH=/root/miniconda3/envs/dash_env/bin:/usr/local/bin:/usr/bin:/bin
+Environment=OPENQUANT_MCP_STATE=/var/lib/openquantlab-mcp
+Environment=OPENQUANT_MCP_TOKENS=/etc/openquantlab-mcp/tokens.json
+Environment=OPENQUANT_MCP_CLIENT_URL=http://127.0.0.1:8765
+EnvironmentFile=-/etc/openquantlab-mcp/public.env
+ExecStart=/root/openquantlab/finance/mcp_service/.venv/bin/python -m uvicorn server:app --app-dir /root/openquantlab/finance/mcp_service --host 127.0.0.1 --port 8765 --workers 1 --no-proxy-headers
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectKernelTunables=true
+PrivateTmp=false
+UMask=0077
+StateDirectory=openquantlab-mcp
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

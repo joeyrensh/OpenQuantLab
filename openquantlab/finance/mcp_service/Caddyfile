@@ -1,0 +1,26 @@
+{
+	admin off
+	auto_https disable_redirects
+	default_sni {$OPENQUANT_MCP_PUBLIC_IP}
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$OPENQUANT_MCP_PUBLIC_IP} {
+	tls {
+		issuer acme {
+			profile shortlived
+			disable_http_challenge
+		}
+	}
+	@mcp path /mcp /charts/* /assets/plotly.min.js
+	handle @mcp {
+		reverse_proxy 127.0.0.1:8765 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}

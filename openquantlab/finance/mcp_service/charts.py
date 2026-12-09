@@ -1,0 +1,161 @@
+"""Build Plotly charts with the dashboard's existing figure builders."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import threading
+from contextlib import redirect_stdout
+import re
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from operations import VIEWS_CHARTS, backtest_result, dashboard, validate_view
+
+
+def make_figure(view, kind, run_id, symbol, industries, theme, days):
+    import pandas as pd
+
+    from finance.dashreport.chart_builder import ChartBuilder
+    from finance.dashreport.data_loader import ReportDataLoader
+    from finance.utility.toolkit import ToolKit
+
+    builder = ChartBuilder()
+    width = 1200
+    if view == "backtest":
+        if not run_id:
+            raise ValueError("run_id is required for a backtest chart")
+        result = backtest_result(run_id)
+        if kind == "annual_return":
+            pnl = pd.Series(result["pnl"]["values"], index=pd.to_datetime(result["pnl"]["index"]))
+            figure = builder.annual_return(
+                page="backtest", pnl=pnl, theme=theme, client_width=width,
+                chart_time_range=days or ToolKit.get_config("chart_display.chart_time_range", default=120),
+            )
+        elif kind == "kline":
+            symbols = list(result["s"])
+            symbol = symbol or (symbols[0] if symbols else None)
+            if symbol not in symbols:
+                raise ValueError("The requested stock is not present in this backtest")
+            frame = pd.DataFrame(result["h"][symbols.index(symbol)])
+            if frame.empty:
+                raise ValueError("No K-line data is available for this stock")
+            frame["datetime"] = pd.to_datetime(frame["datetime"])
+            frame = frame.sort_values("datetime")
+            cutoff = frame["datetime"].max() - pd.Timedelta(
+                days=days or ToolKit.get_config("chart_display.min_kline_time_range", default=200) * 2
+            )
+            figure = builder.kl_fig(
+                his=frame[frame["datetime"] >= cutoff],
+                trades=[row for row in result["tr"] if row.get("symbol") == symbol],
+                pos_detail=[row for row in result["pos_detail"] if row.get("symbol") == symbol],
+                actions=[row for row in result["actions"] if row.get("symbol") == symbol],
+                market=result["market"], symbol=symbol, theme=theme, client_width=width,
+            )
+        else:
+            raise ValueError("Backtest charts support annual_return and kline")
+        return figure, result.get("date")
+
+    validate_view(view)
+    if kind != "heatmap" and kind not in VIEWS_CHARTS[view]:
+        raise ValueError(f"{kind} is not available in the {view} view")
+    data = ReportDataLoader.load(view, (kind,), copy_data=False).get(kind)
+    if kind == "annual_return":
+        if data is None:
+            raise ValueError("No annual return data is available")
+        figure = builder.annual_return(
+            page=view, pnl=data[0], theme=theme, client_width=width,
+            chart_time_range=days or ToolKit.get_config("chart_display.chart_time_range", default=120),
+        )
+    else:
+        if data is None or data.empty:
+            raise ValueError("No chart data is available")
+        # Some Plotly builders mutate temporary data while adding derived display columns.
+        frame = data.copy()
+        if days and kind in {"strategy", "trade", "pnl_trend"}:
+            key = "date" if kind == "strategy" else "buy_date"
+            frame = ReportDataLoader._filter_by_date_range(frame, key, days)
+        methods = {
+            "heatmap": builder.calendar_heatmap,
+            "industry_strength": builder.industry_strength_chart,
+            "strategy": builder.strategy_chart,
+            "trade": builder.trade_info_chart,
+            "pnl_trend": builder.industry_pnl_trend,
+            "industry_position": builder.industry_position_treemap,
+            "industry_profit": builder.industry_profit_treemap,
+        }
+        options = {"selected_industries": industries} if kind == "pnl_trend" else {}
+        figure = methods[kind](page=view, df=frame, theme=theme, client_width=width, **options)
+    return figure, dashboard(view)["as_of"]
+
+
+class ChartArtifacts:
+    """Short-lived chart views reached over the same private MCP tunnel."""
+
+    def __init__(self, directory: Path, client_url: str):
+        self.directory = directory
+        self.client_url = client_url.rstrip("/")
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def put(self, payload: dict) -> tuple[str, dict]:
+        cutoff = time.time() - 900
+        for path in self.directory.glob("*.json"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+        while len(existing := sorted(self.directory.glob("*.json"), key=lambda path: path.name)) >= 24:
+            oldest = min(existing, key=lambda path: path.stat().st_mtime)
+            oldest.unlink(missing_ok=True)
+        chart_id = uuid4().hex
+        (self.directory / f"{chart_id}.json").write_text(
+            json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8",
+        )
+        return f"{self.client_url}/charts/{chart_id}", payload
+
+    def get(self, chart_id: str):
+        if not re.fullmatch(r"[0-9a-f]{32}", chart_id):
+            return None
+        path = self.directory / f"{chart_id}.json"
+        try:
+            if path.stat().st_mtime < time.time() - 900:
+                return None
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+
+
+_RENDER_SLOT = threading.BoundedSemaphore(1)
+
+
+def render_in_worker(*arguments):
+    if not _RENDER_SLOT.acquire(blocking=False):
+        raise ValueError("Another chart is rendering; retry shortly")
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve())],
+            input=json.dumps(arguments), text=True, stdout=subprocess.PIPE,
+            timeout=90, check=False,
+        )
+        if completed.returncode:
+            raise ValueError("The chart worker failed; see the MCP journal")
+        outcome = json.loads(completed.stdout)
+        if "error" in outcome:
+            raise ValueError(outcome["error"])
+        return outcome["figure"], outcome["as_of"]
+    finally:
+        _RENDER_SLOT.release()
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    try:
+        with redirect_stdout(sys.stderr):
+            figure, as_of = make_figure(*request)
+        response = {"figure": json.loads(figure.to_json()), "as_of": as_of}
+    except ValueError as exc:
+        response = {"error": str(exc)}
+    print(json.dumps(response, ensure_ascii=False, allow_nan=False, default=str))

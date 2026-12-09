@@ -65,7 +65,7 @@ h11==0.16.0
 html5lib==1.1
 httpcore==1.0.9
 httpx==0.28.1
-idna==3.7
+idna==3.21
 ImageIO==2.37.2
 imageio-ffmpeg==0.6.0
 importlib_metadata==8.7.0
@@ -142,10 +142,10 @@ pyarrow==21.0.0
 pycares==4.11.0
 pycosat==0.6.6
 pycparser==2.21
-pydantic==2.11.7
+pydantic==2.14.4
 pydantic-settings==2.6.1
-pydantic_core==2.33.2
-pyee==14.0.0
+pydantic_core==2.50.5
+pyee==13.0.0
 pyfolio-reloaded==0.9.9
 Pygments==2.19.1
 PyJWT==2.10.1
@@ -203,8 +203,8 @@ trio==0.31.0
 trio-websocket==0.12.2
 truststore==0.10.1
 typer==0.9.0
-typing-inspection==0.4.0
-typing_extensions==4.15.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
 tzdata==2025.2
 urllib3==2.7.0
 vulture==2.16
@@ -224,3 +224,8 @@ zipp==3.23.0
 zope.event==6.0
 zope.interface==8.0.1
 zstandard==0.23.0
+
+# OpenQuantLab MCP (private Streamable HTTP)
+mcp==2.3.0
+starlette==1.10.0
+uvicorn==0.56.0

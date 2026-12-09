@@ -1,0 +1,84 @@
+"""Keep long-running MCP operations off the HTTP request thread."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from uuid import uuid4
+
+
+class Jobs:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.instance = uuid4().hex
+        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="openquant-mcp")
+        self.slots = {kind: threading.BoundedSemaphore(1) for kind in ("analysis", "cron")}
+
+    def start(self, kind, owner, operation):
+        if not self.slots[kind].acquire(blocking=False):
+            raise ValueError(f"Another {kind} job is running")
+        job_id = uuid4().hex
+        path = self.directory / f"{job_id}.json"
+        state = {"job_id": job_id, "kind": kind, "owner": owner, "status": "queued",
+                 "progress": [], "instance": self.instance}
+
+        def publish():
+            pending = path.with_suffix(".tmp")
+            pending.write_text(json.dumps(state, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            pending.replace(path)
+
+        def progress(message):
+            if message:
+                state["progress"] = (state["progress"] + [str(message)[:1200]])[-30:]
+                publish()
+
+        def run():
+            try:
+                state["status"] = "running"
+                publish()
+                state["result"] = operation(job_id, progress)
+                state["status"] = "done"
+            except Exception as exc:
+                logging.getLogger(__name__).exception("%s job failed: %s", kind, job_id)
+                state["status"] = "failed"
+                state["error"] = str(exc)[:350] if isinstance(exc, ValueError) else f"{type(exc).__name__}; see service journal"
+            finally:
+                try:
+                    publish()
+                finally:
+                    self.slots[kind].release()
+
+        try:
+            cutoff = time.time() - 86400
+            for saved in self.directory.iterdir():
+                if saved.is_file() and saved.suffix in {".log", ".json", ".tmp"}:
+                    try:
+                        if saved.stat().st_mtime < cutoff:
+                            saved.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+            publish()
+            self.executor.submit(run)
+        except Exception:
+            self.slots[kind].release()
+            raise
+        return {"job_id": job_id, "kind": kind, "status": "queued"}
+
+    def get(self, job_id, owner):
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise ValueError("Invalid job ID")
+        try:
+            result = json.loads((self.directory / f"{job_id}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"status": "not_found"}
+        if result.pop("owner") != owner:
+            return {"status": "not_found"}
+        if result.pop("instance") != self.instance and result["status"] in ("queued", "running"):
+            result["status"] = "failed"
+            result["error"] = "Service restarted before the job completed"
+        return result

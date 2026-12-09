@@ -43,3 +43,7 @@ check_logs.sh*
 !screenshots/summary-dark.png
 !screenshots/settings-light.png
 !screenshots/settings-dark.png
+
+#MCP部署
+!mcp_service/
+!mcp_service/**

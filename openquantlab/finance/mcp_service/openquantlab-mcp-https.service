@@ -1,0 +1,25 @@
+[Unit]
+Description=Public HTTPS for OpenQuantLab MCP
+After=network-online.target openquantlab-mcp.service
+Wants=network-online.target openquantlab-mcp.service
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/openquantlab-mcp/public.env
+Environment=XDG_DATA_HOME=/var/lib/openquantlab-mcp-https
+Environment=XDG_CONFIG_HOME=/var/lib/openquantlab-mcp-https
+StateDirectory=openquantlab-mcp-https
+StateDirectoryMode=0700
+LoadCredential=Caddyfile:/root/openquantlab/finance/mcp_service/Caddyfile
+ExecStart=/usr/local/libexec/openquantlab-mcp-caddy run --config ${CREDENTIALS_DIRECTORY}/Caddyfile --adapter caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

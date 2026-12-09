@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenQuantLab 图表</title>
+<style>
+html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:system-ui,sans-serif}
+#chart {width:100%; min-height:380px}
+#status {margin:1rem}
+@media(prefers-color-scheme:dark){html,body{color:#e8edf4;background:#151a22}}
+</style>
+<script src="https://cdn.plot.ly/plotly-__PLOTLY_VERSION__.min.js"></script>
+</head>
+<body>
+<div id="chart" role="img" aria-label="OpenQuantLab 图表"></div>
+<div id="status" role="status">正在获取图表</div>
+<script>
+const chart = document.getElementById("chart");
+const status = document.getElementById("status");
+
+function update(result) {
+  const figure = result?._meta?.figure || result?.structuredContent?.figure || result?.figure;
+  if (!figure) return;
+  const target = result?.structuredContent?.view_url;
+  if (!window.Plotly) {
+    status.textContent = "Plotly 加载失败。";
+    if (target) {
+      const anchor = document.createElement("a");
+      anchor.href = target;
+      anchor.textContent = "在浏览器中查看图表";
+      status.append(" ", anchor);
+    }
+    return;
+  }
+  Plotly.react(chart, figure.data, figure.layout, {responsive: true, displaylogo: false})
+    .then(function () {
+      status.hidden = true;
+      if (window.parent !== window) {
+        rpc("ui/notifications/size-changed", {height: document.body.scrollHeight});
+      }
+    }).catch(function () { status.textContent = "无法渲染图表。"; });
+}
+
+function rpc(method, params, id) {
+  const message = {jsonrpc: "2.0", method, params};
+  if (id !== undefined) message.id = id;
+  window.parent.postMessage(message, "*");
+}
+
+const payload = __STANDALONE_JSON__;
+if (payload) {
+  update({figure: payload});
+} else if (window.parent !== window) {
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    const message = event.data;
+    if (message?.id === 1 && message.result) {
+      rpc("ui/notifications/initialized", {});
+    } else if (message?.method === "ui/notifications/tool-result") {
+      update(message.params);
+    }
+  });
+  rpc("ui/initialize", {
+    appInfo: {name: "OpenQuantLab Chart", version: "1.0.0"},
+    appCapabilities: {},
+    protocolVersion: "2026-01-26"
+  }, 1);
+}
+</script>
+</body>
+</html>

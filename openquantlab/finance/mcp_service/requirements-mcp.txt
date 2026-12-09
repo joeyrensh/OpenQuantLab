@@ -1,0 +1,9 @@
+mcp==2.3.0
+starlette==1.10.0
+uvicorn==0.56.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+pyee==13.0.0
+idna==3.21
