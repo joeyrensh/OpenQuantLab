@@ -42,18 +42,19 @@ class PageLayout:
         }
 
         # 数据加载
-        self.data = (
-            ReportDataLoader.load(prefix=prefix, datasets=("pnl_trend",))
+        pnl_trend = (
+            ReportDataLoader.load(
+                prefix=prefix, datasets=("pnl_trend",), copy_data=False
+            ).get("pnl_trend")
             if "pnl_trend" in self.show_charts
-            else {}
+            else None
         )
 
         self.cb = ChartBuilder()
-        pnl_trend = self.data.get("pnl_trend")
         self.earnings_industry_options = []
         self.earnings_industry_color_maps = {"light": {}, "dark": {}}
         if pnl_trend is not None and not pnl_trend.empty:
-            industry_pnl = pnl_trend.copy()
+            industry_pnl = pnl_trend[["buy_date", "industry", "pnl"]].copy()
             industry_pnl["buy_date"] = pd.to_datetime(
                 industry_pnl["buy_date"], errors="coerce"
             )

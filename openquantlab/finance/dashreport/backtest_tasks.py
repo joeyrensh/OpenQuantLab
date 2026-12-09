@@ -1,0 +1,200 @@
+"""Run the dashboard's single backtest in an on-demand Python process."""
+
+import hashlib
+import json
+import os
+import pickle
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+from tempfile import gettempdir
+from threading import Thread
+from time import time
+from uuid import uuid4
+
+import psutil
+
+from finance import FINANCE_ROOT
+
+
+_RESULT_TTL = 24 * 60 * 60
+_NAMESPACE = hashlib.sha256(str(FINANCE_ROOT.resolve()).encode()).hexdigest()[:16]
+_UID = os.getuid() if hasattr(os, "getuid") else "local"
+_TASK_DIR = Path(gettempdir()) / f"openquantlab-backtest-v1-{_UID}-{_NAMESPACE}"
+_DB = _TASK_DIR / "tasks.sqlite3"
+
+
+def _connect():
+    db = sqlite3.connect(_DB, timeout=5)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def _prepare_storage():
+    _TASK_DIR.mkdir(mode=0o700, exist_ok=True)
+    info = _TASK_DIR.lstat()
+    if not stat.S_ISDIR(info.st_mode) or (
+        os.name == "posix" and (info.st_uid != _UID or info.st_mode & 0o077)
+    ):
+        raise RuntimeError("Backtest state directory must be private to the service user")
+
+
+def _process_is_running(task):
+    try:
+        process = psutil.Process(task["pid"])
+        return (
+            process.create_time() == task["process_started"]
+            and process.status() != psutil.STATUS_ZOMBIE
+        )
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
+
+
+def _record_lost_worker(db, task_id):
+    db.execute(
+        """
+        UPDATE tasks SET status='failed', error=?, finished_at=?, request=NULL
+        WHERE id=? AND status='running'
+        """,
+        ("The backtest worker exited before saving a result.", time(), task_id),
+    )
+
+
+def start_backtest_task(stocks, date, market):
+    """Return the new task ID, or None if another backtest is still running."""
+    _prepare_storage()
+    process = None
+    try:
+        with closing(_connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    pid INTEGER NOT NULL,
+                    process_started REAL NOT NULL,
+                    request TEXT,
+                    error TEXT,
+                    finished_at REAL
+                )
+                """
+            )
+            running = db.execute(
+                "SELECT * FROM tasks WHERE status='running'"
+            ).fetchone()
+            if running is not None:
+                if _process_is_running(running):
+                    return None
+                _record_lost_worker(db, running["id"])
+
+            for expired in db.execute(
+                "SELECT id FROM tasks WHERE finished_at < ?", (time() - _RESULT_TTL,)
+            ).fetchall():
+                expired_id = expired["id"]
+                try:
+                    (_TASK_DIR / f"{expired_id}.pkl").unlink(missing_ok=True)
+                    (_TASK_DIR / f"{expired_id}.tmp").unlink(missing_ok=True)
+                except OSError:
+                    continue
+                db.execute("DELETE FROM tasks WHERE id=?", (expired_id,))
+
+            task_id = uuid4().hex
+            process = subprocess.Popen(
+                [sys.executable, "-m", "finance.dashreport.backtest_tasks", task_id],
+                stdin=subprocess.DEVNULL,
+            )
+            db.execute(
+                """
+                INSERT INTO tasks (id, status, pid, process_started, request)
+                VALUES (?, 'running', ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    process.pid,
+                    psutil.Process(process.pid).create_time(),
+                    json.dumps([stocks, date, market]),
+                ),
+            )
+    finally:
+        if process is not None:
+            Thread(target=process.wait, name="backtest-reaper", daemon=True).start()
+    return task_id
+
+
+def get_backtest_task(task_id):
+    """Return an owned task's status and load a completed result on demand."""
+    if not isinstance(task_id, str) or not re.fullmatch(r"[0-9a-f]{32}", task_id):
+        return {}
+    if not _DB.is_file():
+        return {}
+    _prepare_storage()
+
+    with closing(_connect()) as db, db:
+        task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task is None:
+            return {}
+        if task["finished_at"] is not None and task["finished_at"] < time() - _RESULT_TTL:
+            return {}
+        if task["status"] == "running" and not _process_is_running(task):
+            _record_lost_worker(db, task_id)
+            task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+
+    if task["status"] == "done":
+        try:
+            with (_TASK_DIR / f"{task_id}.pkl").open("rb") as result:
+                return {"status": "done", "result": pickle.load(result)}
+        except (OSError, EOFError, pickle.UnpicklingError, ImportError):
+            return {"status": "failed", "error": "The saved backtest result could not be read."}
+    return {"status": task["status"], "error": task["error"]}
+
+
+def _run_worker(task_id):
+    _prepare_storage()
+    with closing(_connect()) as db, db:
+        # The launcher holds this lock until the job reservation is committed.
+        db.execute("BEGIN IMMEDIATE")
+        task = db.execute(
+            "SELECT request FROM tasks WHERE id=? AND pid=? AND status='running'",
+            (task_id, os.getpid()),
+        ).fetchone()
+    if task is None:
+        return
+
+    status = "done"
+    error = None
+    temporary = _TASK_DIR / f"{task_id}.tmp"
+    try:
+        from finance.dashreport.pages.backtest_page import run_bt_task
+
+        with temporary.open("wb") as result:
+            pickle.dump(run_bt_task(*json.loads(task["request"])), result)
+        temporary.replace(_TASK_DIR / f"{task_id}.pkl")
+    except Exception as exc:
+        temporary.unlink(missing_ok=True)
+        status = "failed"
+        error = str(exc) or type(exc).__name__
+        import traceback
+
+        traceback.print_exc()
+
+    with closing(_connect()) as db, db:
+        db.execute(
+            """
+            UPDATE tasks SET status=?, error=?, finished_at=?, request=NULL
+            WHERE id=? AND status='running'
+            """,
+            (status, error, time(), task_id),
+        )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or not re.fullmatch(r"[0-9a-f]{32}", sys.argv[1]):
+        raise SystemExit("A valid backtest task ID is required.")
+    _run_worker(sys.argv[1])

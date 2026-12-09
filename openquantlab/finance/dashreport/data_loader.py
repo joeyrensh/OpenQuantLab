@@ -1,12 +1,12 @@
 from __future__ import annotations
+from collections import OrderedDict
 import pickle
 import pandas as pd
 from typing import Dict, Iterable, Optional, Tuple
-from functools import lru_cache
 import copy
-import os
+from sys import getsizeof
+from threading import Lock
 from finance import FINANCE_ROOT
-import json
 from finance.utility.toolkit import ToolKit
 
 
@@ -17,6 +17,11 @@ class ReportDataLoader:
 
     DATA_PATH = FINANCE_ROOT / "data"
     CACHE_PATH = FINANCE_ROOT / "cache"
+    MAX_CACHED_DATASETS = 24
+    MAX_DATASET_CACHE_BYTES = 64 * 1024**2
+
+    _dataset_cache = OrderedDict()
+    _dataset_cache_lock = Lock()
 
     # =========================
     # Table schemas（唯一真源）
@@ -184,45 +189,21 @@ class ReportDataLoader:
         }
 
     # =========================================================
-    # 对外入口（不缓存，返回 deepcopy）
+    # 对外入口（默认返回调用方独立的数据副本）
     # =========================================================
     @staticmethod
     def load(
         prefix: str,
         datasets: Optional[Iterable[str]] = None,
+        *,
+        copy_data: bool = True,
     ) -> Dict[str, object]:
-
+        """Load datasets. Use copy_data=False only when the caller never mutates them."""
         datasets_key = ReportDataLoader._normalize_datasets(datasets)
-        mtime_sig = ReportDataLoader._mtime_signature(prefix, datasets_key)
-
-        chart_time_range = ToolKit.get_config(
-            "chart_display.chart_time_range", default=120
-        )
-
-        data = ReportDataLoader._load_cached(
-            prefix, datasets_key, mtime_sig, chart_time_range
-        )
-
-        # 防止外部修改污染缓存
-        return copy.deepcopy(data)
-
-    # =========================================================
-    # mtime-aware LRU（真正缓存点）
-    # =========================================================
-    @staticmethod
-    @lru_cache(maxsize=24)
-    def _load_cached(
-        prefix: str,
-        datasets: Tuple[str, ...],
-        mtime_sig: Tuple[Tuple[str, float], ...],
-        chart_time_range: int,
-    ) -> Dict[str, object]:
-
         loaders = {
             "overall": ReportDataLoader._load_overall,
             "annual_return": ReportDataLoader._load_annual_return,
             "heatmap": ReportDataLoader._load_heatmap,
-            "industry_strength": ReportDataLoader._load_heatmap,  # 注意：复用 heatmap 的文件和 loader
             "strategy": ReportDataLoader._load_strategy,
             "trade": ReportDataLoader._load_trade_info,
             "pnl_trend": ReportDataLoader._load_pnl_trend,
@@ -233,19 +214,64 @@ class ReportDataLoader:
             "detail_short": ReportDataLoader._load_detail_short,
             "cn_etf": ReportDataLoader._load_cnetf,
         }
-        print("PID:", os.getpid(), "loading CSV")
+        ranged_datasets = {"strategy", "trade", "pnl_trend"}
+        chart_time_range = None
+        if ranged_datasets.intersection(datasets_key):
+            chart_time_range = ToolKit.get_config(
+                "chart_display.chart_time_range", default=120
+            )
 
         result: Dict[str, object] = {}
-
-        for name in datasets:
-            loader = loaders.get(name)
-            if loader:
-                if name in ("strategy", "trade", "pnl_trend"):
-                    result[name] = loader(prefix, limit=chart_time_range)
-                else:
-                    result[name] = loader(prefix)
-
+        for name in datasets_key:
+            source = "heatmap" if name == "industry_strength" else name
+            if source in loaders:
+                kwargs = {"limit": chart_time_range} if source in ranged_datasets else {}
+                data = ReportDataLoader._load_dataset(
+                    prefix, source, loaders[source], kwargs
+                )
+                result[name] = copy.deepcopy(data) if copy_data else data
         return result
+
+    @classmethod
+    def _load_dataset(cls, prefix, dataset, loader, kwargs):
+        key = (prefix, dataset)
+        with cls._dataset_cache_lock:
+            signature = (cls._mtime_signature(prefix, dataset), kwargs)
+            cached = cls._dataset_cache.pop(key, None)
+            if cached is not None and cached[0] == signature:
+                cls._dataset_cache[key] = cached
+                return cached[1]
+            del cached
+
+            data = loader(prefix, **kwargs)
+            size = cls._dataset_bytes(data)
+            if size <= cls.MAX_DATASET_CACHE_BYTES:
+                total = size + sum(entry[2] for entry in cls._dataset_cache.values())
+                while cls._dataset_cache and (
+                    len(cls._dataset_cache) >= cls.MAX_CACHED_DATASETS
+                    or total > cls.MAX_DATASET_CACHE_BYTES
+                ):
+                    _, (_, _, removed_size) = cls._dataset_cache.popitem(last=False)
+                    total -= removed_size
+                cls._dataset_cache[key] = (signature, data, size)
+            return data
+
+    @staticmethod
+    def _dataset_bytes(data):
+        if isinstance(data, pd.DataFrame):
+            return int(data.memory_usage(deep=True).sum())
+        if isinstance(data, pd.Series):
+            return int(data.memory_usage(deep=True))
+        if isinstance(data, dict):
+            return getsizeof(data) + sum(
+                getsizeof(key) + ReportDataLoader._dataset_bytes(value)
+                for key, value in data.items()
+            )
+        if isinstance(data, (list, tuple)):
+            return getsizeof(data) + sum(
+                ReportDataLoader._dataset_bytes(value) for value in data
+            )
+        return getsizeof(data)
 
     # =========================================================
     # datasets 规范化
@@ -283,24 +309,18 @@ class ReportDataLoader:
     @staticmethod
     def _mtime_signature(
         prefix: str,
-        datasets: Tuple[str, ...],
-    ) -> Tuple[Tuple[str, float], ...]:
-
-        files = []
-
-        config_path = FINANCE_ROOT / "utility" / "scoring_weights.json"
-        if config_path.exists():
-            files.append(config_path)
-
-        for ds in datasets:
-            files.extend(ReportDataLoader._dataset_files(prefix, ds))
+        dataset: str,
+    ) -> Tuple[Tuple[str, int, int], ...]:
+        files = [FINANCE_ROOT / "utility" / "scoring_weights.json"]
+        files.extend(ReportDataLoader._dataset_files(prefix, dataset))
 
         sig = []
         for path in files:
             try:
-                sig.append((path.name, path.stat().st_mtime))
+                file_stat = path.stat()
+                sig.append((str(path), file_stat.st_mtime_ns, file_stat.st_size))
             except FileNotFoundError:
-                sig.append((path.name, -1))
+                sig.append((str(path), -1, -1))
 
         return tuple(sorted(sig))
 

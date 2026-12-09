@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""回测分析页面 - 异步轮询版（单任务，30秒轮询，页面刷新状态恢复）"""
+"""回测分析页面，支持后台单任务与页面刷新后的状态恢复。"""
 
 from dash import dcc, html, Input, Output, State, callback, no_update, callback_context
 import dash_bootstrap_components as dbc
 import pandas as pd
 import numpy as np
 from datetime import datetime
-import multiprocessing
-from multiprocessing import Manager
 
+from finance.dashreport.backtest_tasks import get_backtest_task, start_backtest_task
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.utils import Header, make_dash_format_table
@@ -18,21 +17,7 @@ from finance.utility.tickerinfo import TickerInfo
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.pages.common_prompt_presets import common_prompt_buttons
-from threading import Lock
 from collections import defaultdict
-
-BACKTEST_LOCK = Lock()
-
-# 固定任务ID (单任务模式)
-SINGLE_TASK_ID = "SINGLE_BACKTEST_TASK"
-
-# 跨进程任务状态存储 (使用 Manager)
-_manager = Manager()
-task_state = _manager.dict()
-task_state["status"] = "idle"  # idle, running, done, failed
-task_state["result"] = None
-task_state["error"] = None
-
 
 # ---------- 统一排序工具函数 ----------
 def sort_symbols_by_sector_pe(symbol_list, market, date_str):
@@ -127,60 +112,52 @@ def sort_symbols_by_sector_pe(symbol_list, market, date_str):
 
 # ---------- 耗时任务函数 ----------
 def run_bt_task(stock_list, date_str, market):
-    """在子进程中执行回测并更新 task_state"""
-    try:
-        pnl, c, tv = run_bt(stock_list, date_str, market)
-        tr, pos_detail_df = load_logs(stock_list, date_str, market)
+    """Build the backtest result in the short-lived worker."""
+    stock_list = sort_symbols_by_sector_pe(stock_list, market, date_str)
+    pnl, c, tv = run_bt(stock_list, date_str, market)
+    tr, pos_detail_df = load_logs(stock_list, date_str, market)
 
-        hist_data = load_hist(stock_list, date_str, market)
-        # 加载分红/拆股 actions 数据
-        actions_data = load_actions_history(stock_list, date_str, market)
+    hist_data = load_hist(stock_list, date_str, market)
+    # 加载分红/拆股 actions 数据
+    actions_data = load_actions_history(stock_list, date_str, market)
 
-        pnl_data = (
-            {
-                "index": [str(x) for x in pnl.index.tolist()],
-                "values": pnl.values.tolist(),
-            }
-            if pnl is not None and len(pnl) > 0
-            else {}
-        )
-        returns = (
-            ((1 + pnl).cumprod().iloc[-1] - 1) * 100
-            if pnl is not None and len(pnl) > 0
-            else 0
-        )
-        # 先构建 symbol -> 数据 的字典
-        hist_dict = {df["symbol"].iloc[0]: df for df in hist_data if not df.empty}
-        data = {
-            "pnl": pnl_data,
-            "tr": tr,
-            "pos_detail": (
-                pos_detail_df.to_dict("records") if not pos_detail_df.empty else []
-            ),
-            "actions": actions_data,  # 传入 actions 数组
-            "h": [
-                (
-                    hist_dict[sym].iloc[:-1].to_dict("records")
-                    if sym in hist_dict and len(hist_dict[sym]) > 1
-                    else []
-                )
-                for sym in stock_list
-            ],
-            "s": stock_list,
-            "c": c,
-            "tv": tv,
-            "returns": returns,
-            "market": market,
-            "date": date_str,
+    pnl_data = (
+        {
+            "index": [str(x) for x in pnl.index.tolist()],
+            "values": pnl.values.tolist(),
         }
-        task_state["status"] = "done"
-        task_state["result"] = data
-    except Exception as e:
-        import traceback
-
-        traceback.print_exc()
-        task_state["status"] = "failed"
-        task_state["error"] = str(e)
+        if pnl is not None and len(pnl) > 0
+        else {}
+    )
+    returns = (
+        ((1 + pnl).cumprod().iloc[-1] - 1) * 100
+        if pnl is not None and len(pnl) > 0
+        else 0
+    )
+    # 先构建 symbol -> 数据 的字典
+    hist_dict = {df["symbol"].iloc[0]: df for df in hist_data if not df.empty}
+    return {
+        "pnl": pnl_data,
+        "tr": tr,
+        "pos_detail": (
+            pos_detail_df.to_dict("records") if not pos_detail_df.empty else []
+        ),
+        "actions": actions_data,  # 传入 actions 数组
+        "h": [
+            (
+                hist_dict[sym].iloc[:-1].to_dict("records")
+                if sym in hist_dict and len(hist_dict[sym]) > 1
+                else []
+            )
+            for sym in stock_list
+        ],
+        "s": stock_list,
+        "c": c,
+        "tv": tv,
+        "returns": returns,
+        "market": market,
+        "date": date_str,
+    }
 
 
 # ---------- 原有业务函数（保持不变）----------
@@ -345,7 +322,7 @@ def load_actions_history(stocks, dt, m):
 
 
 def get_end_date_from_prefix(prefix: str) -> str:
-    data = ReportDataLoader.load(prefix=prefix, datasets=("overall",))
+    data = ReportDataLoader.load(prefix=prefix, datasets=("overall",), copy_data=False)
     df_overall = data.get("overall")
     if df_overall is not None and not df_overall.empty:
         end_date = df_overall.at[0, "end_date"]
@@ -513,18 +490,16 @@ class BacktestPage:
                 Output("backtest-data", "data"),
             ],
             Input("backtest-recover-trigger", "n_intervals"),
+            State("backtest-task-id", "data"),
             prevent_initial_call=False,
         )
-        def recover_state(n):
-            status = task_state.get("status", "idle")
-            # 锁清理：如果任务不在运行中，但锁被意外占用，则强制释放
-            if status != "running" and BACKTEST_LOCK.locked():
-                BACKTEST_LOCK.release()
-                print("WARNING: Residual lock detected; forcibly released.")
+        def recover_state(n, stored_task_id):
+            task = get_backtest_task(stored_task_id)
+            status = task.get("status", "idle")
             if status == "running":
                 # 任务仍在运行中
                 return (
-                    SINGLE_TASK_ID,
+                    stored_task_id,
                     True,
                     "Backtesting…",
                     "btn btn-primary backtest-label progress-btn running",
@@ -534,14 +509,12 @@ class BacktestPage:
                     None,
                 )
             elif status == "done":
-                result = task_state.get("result")
+                result = task.get("result")
                 if result:
                     returns = result.get("returns", 0)
                     status_text = f"Backtest completed | Return: {returns:+.2f}% | Cash: {result['c']:,.0f} | Total: {result['tv']:,.0f}"
-                    # 任务已完成，重置状态为 idle（便于下次提交）
-                    task_state["status"] = "idle"
                     return (
-                        None,
+                        stored_task_id,
                         False,
                         "Run Backtest",
                         "btn btn-primary backtest-label progress-btn",
@@ -551,8 +524,7 @@ class BacktestPage:
                         result,
                     )
             elif status == "failed":
-                error = task_state.get("error", "unknown error")
-                task_state["status"] = "idle"
+                error = task.get("error", "unknown error")
                 return (
                     None,
                     False,
@@ -605,23 +577,8 @@ class BacktestPage:
                     no_update,
                     no_update,
                 )
-            # 防御：如果锁被占用但任务状态不是 running，强制释放锁
-            if BACKTEST_LOCK.locked() and task_state.get("status") != "running":
-                BACKTEST_LOCK.release()
-                print("WARNING: Clean up residual locks before committing.")
-            if not BACKTEST_LOCK.acquire(blocking=False):
-                return (
-                    None,
-                    False,
-                    "Run Backtest",
-                    "btn btn-primary backtest-label progress-btn",
-                    {"display": "none"},
-                    "System is currently running backtest, please wait",
-                    True,
-                )
             stock_list = [s.strip().upper() for s in stocks.split(",") if s.strip()]
             if not stock_list:
-                BACKTEST_LOCK.release()
                 return (
                     None,
                     False,
@@ -634,20 +591,19 @@ class BacktestPage:
             try:
                 date_obj = datetime.strptime(date, "%Y-%m-%d")
                 date_str = date_obj.strftime("%Y%m%d")
-                # 按照统一规则对输入列表做一次排序
-                stock_list = sort_symbols_by_sector_pe(stock_list, market, date)
-                # 重置任务状态
-                task_state["status"] = "running"
-                task_state["result"] = None
-                task_state["error"] = None
-                # 启动子进程
-                p = multiprocessing.Process(
-                    target=run_bt_task, args=(stock_list, date_str, market)
-                )
-                p.start()
-                # 注意：锁不释放，等待任务完成后释放
+                task_id = start_backtest_task(stock_list, date_str, market)
+                if task_id is None:
+                    return (
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                        "System is currently running backtest, please wait",
+                        no_update,
+                    )
                 return (
-                    SINGLE_TASK_ID,
+                    task_id,
                     True,
                     "Backtesting…",
                     "btn btn-primary backtest-label progress-btn running",
@@ -656,7 +612,6 @@ class BacktestPage:
                     False,
                 )
             except Exception as e:
-                BACKTEST_LOCK.release()
                 print(f"Failed to submit task: {e}")
                 return (
                     None,
@@ -668,7 +623,7 @@ class BacktestPage:
                     True,
                 )
 
-        # ---------- 6. 轮询任务状态（30秒）----------
+        # ---------- 6. 轮询任务状态 ----------
         @callback(
             [
                 Output("backtest-data", "data", allow_duplicate=True),
@@ -685,28 +640,16 @@ class BacktestPage:
             prevent_initial_call=True,
         )
         def poll_backtest_result(n_intervals, stored_task_id):
-            if stored_task_id != SINGLE_TASK_ID:
-                return (
-                    None,
-                    "",
-                    False,
-                    "Run Backtest",
-                    "btn btn-primary backtest-label progress-btn",
-                    {"display": "none"},
-                    True,
-                    no_update,
-                )
-            status = task_state.get("status", "idle")
+            task = get_backtest_task(stored_task_id)
+            status = task.get("status", "idle")
             if status == "running":
                 # 任务未完成：无需更新任何前端组件（提示文本保持不变）
                 return [no_update] * 8
             elif status == "done":
-                result = task_state.get("result")
+                result = task.get("result")
                 if result:
                     returns = result.get("returns", 0)
                     status_text = f"Backtest completed | Return: {returns:+.2f}% | Cash: {result['c']:,.0f} | Total: {result['tv']:,.0f}"
-                    BACKTEST_LOCK.release()
-                    task_state["status"] = "idle"
                     return (
                         result,
                         status_text,
@@ -715,12 +658,10 @@ class BacktestPage:
                         "btn btn-primary backtest-label progress-btn",
                         {"display": "none"},
                         True,
-                        None,
+                        stored_task_id,
                     )
             elif status == "failed":
-                error = task_state.get("error", "Unknown error")
-                BACKTEST_LOCK.release()
-                task_state["status"] = "idle"
+                error = task.get("error", "Unknown error")
                 return (
                     None,
                     f"Backtest failed: {error}",
