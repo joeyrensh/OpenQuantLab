@@ -4,7 +4,7 @@ Quantitative research, stock backtesting, and portfolio analytics for **China A-
 
 [Features](#features) · [Quick start](#quick-start) · [Built-in AI analysis](#built-in-ai-analysis) · [MCP service](#mcp-service) · [简体中文](#简体中文)
 
-![OpenQuantLab dashboard showing portfolio metrics and strategy charts](openquantlab/finance/screenshots/dashboard-dark-screenshot.png)
+![OpenQuantLab dashboard showing portfolio metrics and strategy charts](openquantlab/finance/screenshots/dashboard-dark.png)
 
 ## Features
 
