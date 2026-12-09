@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from tempfile import gettempdir
 from threading import Thread
@@ -66,8 +66,11 @@ def _record_lost_worker(db, task_id):
     )
 
 
-def start_backtest_task(stocks, date, market):
+def start_backtest_task(stocks, date, market, *, configuration=None):
     """Return the new task ID, or None if another backtest is still running."""
+    arguments = [stocks, date, market]
+    request = {"arguments": arguments, "configuration": configuration} if configuration else arguments
+    payload = json.dumps(request, allow_nan=False)
     _prepare_storage()
     process = None
     try:
@@ -119,7 +122,7 @@ def start_backtest_task(stocks, date, market):
                     task_id,
                     process.pid,
                     psutil.Process(process.pid).create_time(),
-                    json.dumps([stocks, date, market]),
+                    payload,
                 ),
             )
     finally:
@@ -171,10 +174,27 @@ def _run_worker(task_id):
     error = None
     temporary = _TASK_DIR / f"{task_id}.tmp"
     try:
-        from finance.dashreport.pages.backtest_page import run_bt_task
+        request = json.loads(task["request"])
+        # Earlier requests store just the original positional arguments.
+        configuration = request["configuration"] if isinstance(request, dict) else None
+        arguments = request["arguments"] if configuration else request
+        scope = nullcontext()
+        if configuration:
+            from finance.utility.toolkit import use_config_snapshot
 
+            scope = use_config_snapshot(configuration["snapshot"])
+
+        with scope:
+            from finance.dashreport.pages.backtest_page import run_bt_task
+
+            outcome = run_bt_task(*arguments)
+        if configuration:
+            outcome.update(
+                parameter_overrides=configuration["parameter_overrides"],
+                base_config_revision=configuration["base_config_revision"],
+            )
         with temporary.open("wb") as result:
-            pickle.dump(run_bt_task(*json.loads(task["request"])), result)
+            pickle.dump(outcome, result)
         temporary.replace(_TASK_DIR / f"{task_id}.pkl")
     except Exception as exc:
         temporary.unlink(missing_ok=True)

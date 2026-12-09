@@ -157,8 +157,16 @@ def list_backtest_candidates(market: Literal["cn", "us"], limit: int = 100) -> d
 
 
 @public_tool(annotations=WRITE)
-def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date: str) -> dict[str, Any]:
-    """Start a stock backtest with the online Dash parameters. Returns a run_id."""
+def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date: str,
+                    parameter_overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Start a stock backtest and return a run_id.
+
+    By default use online Dash settings. To override parameters only for this
+    run, supply a nested patch such as
+    {"backtest_settings": {"window_metrics": {"risk_window": 30}}}.
+    Read get_settings for the available backtest_settings keys. Do not call
+    update_settings for a temporary run. Chart ranges are supplied to get_chart.
+    """
     from finance.dashreport.backtest_tasks import start_backtest_task
 
     date_string = date.fromisoformat(trade_date).strftime("%Y%m%d")
@@ -167,12 +175,19 @@ def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date:
         if not JOBS.slots["cron"].acquire(blocking=False):
             raise ValueError("An MCP cron job is running; retry after it finishes")
         JOBS.slots["cron"].release()
-        run_id = start_backtest_task(normalized, date_string, market)
+        configuration = ops.backtest_configuration(parameter_overrides)
+        run_id = start_backtest_task(normalized, date_string, market, configuration=configuration)
         if run_id is None:
             return {"status": "busy"}
         (OWNER_DIR / run_id).write_text(IDENTITY.get().name, encoding="utf-8")
-    return {"status": "running", "run_id": run_id, "market": market, "symbols": normalized,
-            "trade_date": trade_date}
+    result = {"status": "running", "run_id": run_id, "market": market, "symbols": normalized,
+              "trade_date": trade_date}
+    if configuration:
+        result.update(
+            parameter_overrides=configuration["parameter_overrides"],
+            base_config_revision=configuration["base_config_revision"],
+        )
+    return result
 
 
 @public_tool()
@@ -190,10 +205,16 @@ def get_backtest(run_id: str, section: Literal["summary", "trades", "positions",
         return {"run_id": run_id, "status": status, "error": task.get("error")}
     result = task["result"]
     if section == "summary":
-        return {"run_id": run_id, "status": status, "symbols": result["s"],
-                "market": result["market"], "date": result["date"],
-                "cash": ops.scalar(result["c"]), "total_value": ops.scalar(result["tv"]),
-                "return_pct": ops.scalar(result["returns"]), "charts": ["annual_return", "kline"]}
+        summary = {"run_id": run_id, "status": status, "symbols": result["s"],
+                   "market": result["market"], "date": result["date"],
+                   "cash": ops.scalar(result["c"]), "total_value": ops.scalar(result["tv"]),
+                   "return_pct": ops.scalar(result["returns"]), "charts": ["annual_return", "kline"]}
+        if "parameter_overrides" in result:
+            summary.update(
+                parameter_overrides=result["parameter_overrides"],
+                base_config_revision=result["base_config_revision"],
+            )
+        return summary
     if section == "returns":
         rows = [{"date": timestamp, "return": value} for timestamp, value in zip(
             result["pnl"]["index"], result["pnl"]["values"], strict=True)]

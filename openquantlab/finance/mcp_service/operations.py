@@ -191,6 +191,61 @@ def _merge(before: dict, patch: dict, prefix: tuple = ()) -> dict:
     return after
 
 
+def backtest_configuration(overrides: dict | None) -> dict | None:
+    """Validate job-only overrides and capture a snapshot without writing config."""
+    if not overrides:
+        return None
+    if set(overrides) != {"backtest_settings"}:
+        raise ValueError("Temporary overrides must be nested under backtest_settings")
+    patch = overrides["backtest_settings"]
+    if not isinstance(patch, dict):
+        raise ValueError("backtest_settings needs an object")
+    if not patch:
+        return None
+
+    active = settings()
+    base = active["parameters"]
+    backtest = base["backtest_settings"]
+    applied = {}
+    for group, changes in patch.items():
+        if group not in backtest:
+            raise ValueError(f"Unknown configuration field: backtest_settings.{group}")
+        if not isinstance(changes, dict):
+            raise ValueError(f"backtest_settings.{group} needs an object")
+        if group == "cash_multipliers" and "main_strategy" in changes:
+            raise ValueError("Stock backtests use cash_multipliers.dynamic_backtest")
+        # Periods are whole numbers. Exit ratios and cash multipliers can be
+        # fractional even when their current JSON values happen to be integers.
+        reference = {
+            key: int(value) if key.endswith(("_period", "_window", "_days")) else float(value)
+            for key, value in backtest[group].items()
+        }
+        validated = _merge(reference, changes, ("backtest_settings", group))
+        for key in changes:
+            value = validated[key]
+            if isinstance(reference[key], int):
+                minimum = 0 if key == "ma_convergence_min_days" else 1
+                if value < minimum:
+                    raise ValueError(f"backtest_settings.{group}.{key} must be at least {minimum}")
+                value = int(value)
+            applied.setdefault(group, {})[key] = value
+
+    if not applied:
+        return None
+    snapshot = {
+        **base,
+        "backtest_settings": {
+            **backtest,
+            **{group: {**backtest[group], **changes} for group, changes in applied.items()},
+        },
+    }
+    return {
+        "snapshot": snapshot,
+        "base_config_revision": active["revision"],
+        "parameter_overrides": {"backtest_settings": applied},
+    }
+
+
 def save_settings(patch: dict, expected_revision: str) -> dict:
     old = settings()
     if old["revision"] != expected_revision:

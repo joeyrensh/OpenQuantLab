@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: UTF-8 -*-
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime, timedelta
 import re
 from base64 import b64encode
@@ -14,6 +17,19 @@ import os
 from finance import FINANCE_ROOT
 import json
 from typing import Any
+
+
+_config_snapshot: ContextVar[dict | None] = ContextVar("config_snapshot", default=None)
+
+
+@contextmanager
+def use_config_snapshot(snapshot: dict):
+    """Use an in-memory settings snapshot for the duration of a backtest."""
+    token = _config_snapshot.set(snapshot)
+    try:
+        yield
+    finally:
+        _config_snapshot.reset(token)
 
 
 class ToolKit:
@@ -751,32 +767,28 @@ class ToolKit:
 
     @staticmethod
     def get_config(path: str = None, default: Any = None) -> Any:
-        try:
-            config_path = FINANCE_ROOT / "utility" / "scoring_weights.json"
-
-            if not config_path.exists():
+        snapshot = _config_snapshot.get()
+        if snapshot is None:
+            try:
+                config_path = FINANCE_ROOT / "utility" / "scoring_weights.json"
+                if not config_path.exists():
+                    return default if path else {}
+                with config_path.open(encoding="utf-8") as file:
+                    config = json.load(file)
+            except Exception as e:
+                print(f"[ToolKit] 读取配置文件失败: {e}")
                 return default if path else {}
+        else:
+            config = snapshot
 
-            with open(config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
+        if path:
+            for key in path.split("."):
+                if not isinstance(config, dict) or key not in config:
+                    return default
+                config = config[key]
 
-        except Exception as e:
-            print(f"[ToolKit] 读取配置文件失败: {e}")
-            return default if path else {}
-
-        # 1. 不传 path，直接返回完整字典
-        if not path:
-            return cfg
-
-        # 2. 按点号解析层级 key
-        curr = cfg
-        for k in path.split("."):
-            if isinstance(curr, dict) and k in curr:
-                curr = curr[k]
-            else:
-                return default
-
-        return curr
+        # Disk reads return fresh objects. Keep the same behavior in a snapshot.
+        return deepcopy(config) if snapshot is not None else config
 
     @staticmethod
     def score_and_select_symbols(
