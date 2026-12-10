@@ -1902,6 +1902,9 @@ input[type="radio"]:checked::before {
     font-family: inherit;
     font-size: var(--ai-summary-font-size);
     line-height: inherit;
+    /* Dash 4.x emits whitespace between Markdown blocks. Collapse it even
+       when the summary panel uses pre-wrap. This also applies to Dash 3.x. */
+    white-space: normal;
     overflow-wrap: anywhere;
 }
 
@@ -1999,6 +2002,23 @@ input[type="radio"]:checked::before {
 #page-content .ai-summary-response blockquote {
     margin-top: 0;
     margin-bottom: 0.35em;
+}
+
+/* Use native list markers in Dash 3.x and 4.x so a paragraph in a list item
+   starts on the same line as its marker. Keep spacing local to the response. */
+#page-content .ai-summary-response :is(ul, ol) {
+    padding-inline-start: 1.6rem;
+}
+
+#page-content .ai-summary-response li {
+    list-style-type: revert;
+    list-style-position: outside;
+    font-size: inherit;
+    margin-bottom: 0.25rem;
+}
+
+#page-content .ai-summary-response li::before {
+    content: none;
 }
 
 #page-content .ai-summary-response hr {
