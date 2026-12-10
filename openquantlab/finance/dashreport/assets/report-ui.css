@@ -931,12 +931,13 @@
   min-height: 34px;
   border: 0 !important;
   border-radius: 0;
+  outline: none;
   background: transparent !important;
   box-shadow: none !important;
   color: var(--text-color) !important;
 }
 
-/* Dash 4.x 专用开始 · 新版触发按钮的尺寸、原生标签隐藏及键盘焦点。 */
+/* Dash 4.x 专用开始 · 新版触发按钮的尺寸及原生标签隐藏。 */
 #page-content .earnings-trend-select-overlay button.dash-dropdown {
   width: 100%;
   padding: 0;
@@ -945,10 +946,6 @@
 
 #page-content .earnings-trend-select-overlay .dash-dropdown-trigger {
   opacity: 0;
-}
-
-#page-content .earnings-trend-select-overlay .dash-dropdown-wrapper:has(.dash-dropdown-focus-target:focus-visible) > button {
-  outline: 1px solid var(--blue-line-color);
 }
 /* Dash 4.x 专用结束。 */
 
