@@ -777,20 +777,15 @@ class TableCallback:
             finally:
                 stopped.set()
 
-        @callback(
-            Output({"type": "auto-table-count", "page": ALL, "table": ALL}, "children"),
+        # Count the filtered rows before paging, entirely in this table's browser callback.
+        app.clientside_callback(
+            "indices => `Total ${Array.isArray(indices) ? indices.length : 0} Rows`",
+            Output({"type": "auto-table-count", "page": MATCH, "table": MATCH}, "children"),
             Input(
-                {"type": "auto-table", "page": ALL, "table": ALL},
+                {"type": "auto-table", "page": MATCH, "table": MATCH},
                 "derived_virtual_indices",
             ),
-            compress_payload=True,
-            compress_threshold=5_000,
         )
-        def update_row_count(indices_list):
-            return [
-                f"Total {len(idx) if idx is not None else 0} Rows"
-                for idx in indices_list
-            ]
 
         target_tables = [
             ("cn", "detail"),

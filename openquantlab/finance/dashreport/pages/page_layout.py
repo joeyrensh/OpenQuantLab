@@ -1,5 +1,6 @@
 from dash import html
 from dash import dcc
+from dash._utils import stringify_id
 import dash_bootstrap_components as dbc
 import pandas as pd
 from finance import FINANCE_ROOT
@@ -391,7 +392,12 @@ class PageLayout:
                 )
             )
 
-        # 3. 追加表格内容部分
+        table_content_id = {
+            "type": "dynamic-table",
+            "page": self.prefix,
+            "table": table_id,
+        }
+        # Only show loading while the table content itself is being rendered.
         div_children.append(
             html.Div(
                 [
@@ -399,14 +405,8 @@ class PageLayout:
                         type="circle",
                         delay_hide=1000,
                         color="var(--blue-line-color)",
-                        children=html.Div(
-                            id={
-                                "type": "dynamic-table",
-                                "page": self.prefix,
-                                "table": table_id,
-                            },
-                            className=table_class,
-                        ),
+                        target_components={stringify_id(table_content_id): "children"},
+                        children=html.Div(id=table_content_id, className=table_class),
                     )
                 ],
                 className="table_custom",

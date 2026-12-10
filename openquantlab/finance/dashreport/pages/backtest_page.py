@@ -1267,6 +1267,7 @@ class BacktestPage:
                                     type="circle",
                                     delay_hide=1000,
                                     color="var(--blue-line-color)",
+                                    target_components={"backtest-trade-table": "children"},
                                     children=html.Div(id="backtest-trade-table"),
                                 )
                             ],
