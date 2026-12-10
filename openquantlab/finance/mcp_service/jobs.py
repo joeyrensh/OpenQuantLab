@@ -1,6 +1,7 @@
 """Keep long-running MCP operations off the HTTP request thread."""
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 import logging
 import os
@@ -68,6 +69,16 @@ class Jobs:
             self.slots[kind].release()
             raise
         return {"job_id": job_id, "kind": kind, "status": "queued"}
+
+    async def watch(self, job_id, owner):
+        from finance.utility.task_stream import stream_state
+
+        filename = f"{job_id}.json"
+        async for state in stream_state(
+            self.directory, partial(self.get, job_id, owner),
+            active={"queued", "running"}, matches=lambda path: Path(path).name == filename,
+        ):
+            yield state
 
     def get(self, job_id, owner):
         if not re.fullmatch(r"[0-9a-f]{32}", job_id):

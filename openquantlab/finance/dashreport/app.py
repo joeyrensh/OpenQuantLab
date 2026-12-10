@@ -10,30 +10,10 @@ from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.pages.table_callback import TableCallback
 from finance.dashreport.pages.kpi_callback import KpiCallback
 from finance.dashreport.pages.backtest_page import BacktestPage
-from flask import Flask
-from flask_compress import Compress
-import configparser
-from flask import session
-import os
-from datetime import timedelta
-from finance import FINANCE_ROOT
-from werkzeug.security import check_password_hash
+from finance.dashreport.asgi import make_server, register_login, session_role
 from finance.dashreport.utils import Header
 
-server = Flask(__name__)
-Compress(
-    server,
-)
-server.config["COMPRESS_LEVEL"] = 6
-server.config["COMPRESS_MIN_SIZE"] = 1000
-
-# 读取配置文件
-config = configparser.ConfigParser()
-config.read(FINANCE_ROOT / "dashreport" / "login.ini")
-
-# 设置flask session的密钥和过期时间
-server.secret_key = os.urandom(24)
-server.permanent_session_lifetime = timedelta(minutes=1440)
+server = make_server()
 
 app = dash.Dash(
     __name__,
@@ -45,6 +25,7 @@ app = dash.Dash(
         }
     ],
     server=server,
+    websocket_callbacks=True,
     serve_locally=True,
 )
 app.title = "Financial Report"
@@ -71,18 +52,6 @@ app.index_string = """
     </body>
 </html>
 """
-
-# 列出应用中允许的页面路径，用于登录后验证并决定是否重定向
-ALLOWED_PATHS = {
-    "/dash-financial-report/overview",
-    "/dash-financial-report/a-share",
-    "/dash-financial-report/us-stock",
-    "/dash-financial-report/a-picks",
-    "/dash-financial-report/us-picks",
-    "/dash-financial-report/backtest",
-    "/dash-financial-report/settings",
-    "/dash-financial-report/full-view",
-}
 
 # Describe the layout/ UI of the app
 app.layout = html.Div(
@@ -322,100 +291,17 @@ app.clientside_callback(
 )
 
 
-@app.callback(
-    [
-        Output("output-state", "children"),
-        Output("login-page", "style"),
-        Output("main-page", "style"),
-        Output("auth-checked", "data"),
-        Output("url", "pathname"),
-    ],
-    [
-        Input("login-button", "n_clicks"),
-        State("username", "value"),
-        State("password", "value"),
-        State("auth-checked", "data"),
-        State("url", "pathname"),
-    ],
-)
-def handle_login(n_clicks, username, password, auth_checked, current_pathname):
-    # 页面首次加载或刷新时，n_clicks is None
-    if n_clicks is None and not auth_checked:
-        if session.get("logged_in"):
-            return (
-                "",
-                {"display": "none"},
-                {"display": "block"},
-                True,
-                dash.no_update,
-            )
-        else:
-            # 未登录，显示登录页面，不修改 URL
-            return (
-                "",
-                {"display": "flex"},
-                {"display": "none"},
-                True,
-                dash.no_update,
-            )
-
-    # 登录按钮被点击
-    # 1. 先检查超级管理员（superadmin 节）
-    if config.has_section("superadmin"):
-        for user, pwd in config.items("superadmin"):
-            if username == user and check_password_hash(pwd, password):
-                session.permanent = True
-                session["logged_in"] = True
-                session["role"] = "admin"
-                target = (
-                    current_pathname
-                    if current_pathname in ALLOWED_PATHS
-                    else dash.no_update
-                )
-                return (
-                    "",
-                    {"display": "none"},
-                    {"display": "block"},
-                    True,
-                    target,
-                )
-
-    # 2. 再检查普通用户（credentials 节）
-    if config.has_section("credentials"):
-        for user, pwd in config.items("credentials"):
-            if username == user and check_password_hash(pwd, password):
-                session.permanent = True
-                session["logged_in"] = True
-                session["role"] = "user"
-                target = (
-                    current_pathname
-                    if current_pathname in ALLOWED_PATHS
-                    else dash.no_update
-                )
-                return (
-                    "",
-                    {"display": "none"},
-                    {"display": "block"},
-                    True,
-                    target,
-                )
-
-    # 登录失败
-    session["logged_in"] = False
-    return (
-        html.Div("Invalid username or password", style={"color": "red"}),
-        {"display": "flex"},
-        {"display": "none"},
-        True,
-        dash.no_update,
-    )
+register_login(app)
 
 
 @app.callback(
     Output("page-content", "children"),
-    [Input("url", "pathname")],
+    Input("url", "pathname"),
+    Input("auth-checked", "data"),
 )
-def update_page_content(pathname):
+def update_page_content(pathname, authenticated):
+    if not authenticated or session_role() is None:
+        return None
     if pathname == "/dash-financial-report/overview":
         return page_creater(
             app,
@@ -640,14 +526,6 @@ def update_active_tab(pathname):
 
 
 if __name__ == "__main__":
-    app.run_server(
-        host="0.0.0.0",
-        port=80,
-        debug=True,
-        dev_tools_hot_reload=False,  # 禁用热重载，减少资源占用
-        dev_tools_ui=False,  # 禁用调试面板
-        processes=1,  # 核心：单进程，避免全局数据多进程重复加载
-        threaded=True,  # 开启多线程，处理并发请求（单进程下不影响全局数据）
-    )
+    import uvicorn
 
-    # app.run(host="0.0.0.0", port=8050, debug=True)
+    uvicorn.run(server, host="0.0.0.0", port=80, ws_max_size=10 * 1024 * 1024)

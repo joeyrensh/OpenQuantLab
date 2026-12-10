@@ -40,6 +40,20 @@ python -m pip install -r finance/requirements.txt
 2. Populate the local datasets for the markets you want to use. The update entry points are [`cnstock_main.py`](openquantlab/finance/cnstock_main.py) and [`usstock_main.py`](openquantlab/finance/usstock_main.py). Batch workflows may also require Java for Spark and market-data configuration.
 3. Run `python -m finance.dashreport.backtest_app` and open [the local A-share dashboard](http://127.0.0.1:8050/dash-financial-report/a-share).
 
+### Serving Dash
+
+The dashboard runs on FastAPI and Uvicorn. The production command
+`python -m finance.dashreport.dash_wsgi` still binds port 80. Dash sends server
+callbacks over WebSocket. The login form uses HTTP to set the signed session
+cookie. Existing Flask login cookies expire at the cutover, so users sign in again.
+Set `OPENQUANT_DASH_SECRET_KEY` to a stable private value if sessions should
+survive ASGI service restarts.
+
+The browser receives AI and backtest progress over WebSocket. Reopening the
+backtest page restores the result selected in that browser. Behind a proxy,
+forward the WebSocket upgrade for `/_dash-ws-callback` along with Dash's HTTP
+routes.
+
 ## Built-in AI analysis
 
 Configure your model provider in [`conf/llm_config.yaml`](openquantlab/finance/conf/llm_config.yaml) and set the environment variable referenced by its `api_key_env` before starting the service. Web research depends on the provider's enabled tools. Interactive analysis uses the Dash Superadmin role.

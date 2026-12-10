@@ -57,3 +57,12 @@ Codex 配置示例：
 cron 使用现有任务名和类型受限的参数，不执行自定义 shell。既有 crontab 本身继续运行。手动运行现有策略任务仍可能更新数据和发送它原本发送的报表。MCP 没有修改 cron 时间的接口。分析和 cron 用 get_job 读取结果；回测用 get_backtest 获取结果，并用 get_chart 展示图表。
 
 云端 Agent 需要支持自定义 Streamable HTTP MCP 及 Bearer 令牌，才能直接使用此地址。
+
+## 流式任务进度
+
+调用 `submit_backtest` 后，用 `watch_backtest(run_id)` 接收阶段消息和最终摘要。
+superadmin 调用 `submit_analysis` 或 `run_cron_task` 后，用
+`watch_job(job_id)` 接收进度和最终结果。订阅使用原有身份校验，不会重新执行任务。
+客户端可在 `tools/call` 的 `_meta.progressToken` 请求进度，服务端通过
+Streamable HTTP 的 SSE 响应发送 `notifications/progress`。需要立即查询状态或
+客户端没有进度展示时，继续使用 `get_backtest` 或 `get_job`。

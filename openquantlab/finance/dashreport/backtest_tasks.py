@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 from contextlib import closing, nullcontext
+from functools import partial
 from pathlib import Path
 from tempfile import gettempdir
 from threading import Thread
@@ -104,6 +105,8 @@ def start_backtest_task(stocks, date, market, *, configuration=None):
                 try:
                     (_TASK_DIR / f"{expired_id}.pkl").unlink(missing_ok=True)
                     (_TASK_DIR / f"{expired_id}.tmp").unlink(missing_ok=True)
+                    (_TASK_DIR / f"{expired_id}.progress.json").unlink(missing_ok=True)
+                    (_TASK_DIR / f"{expired_id}.progress.tmp").unlink(missing_ok=True)
                 except OSError:
                     continue
                 db.execute("DELETE FROM tasks WHERE id=?", (expired_id,))
@@ -155,7 +158,29 @@ def get_backtest_task(task_id):
                 return {"status": "done", "result": pickle.load(result)}
         except (OSError, EOFError, pickle.UnpicklingError, ImportError):
             return {"status": "failed", "error": "The saved backtest result could not be read."}
-    return {"status": task["status"], "error": task["error"]}
+    state = {"status": task["status"], "error": task["error"]}
+    if task["status"] == "running":
+        try:
+            state["progress"] = json.loads(
+                (_TASK_DIR / f"{task_id}.progress.json").read_text(encoding="utf-8")
+            )
+        except FileNotFoundError:
+            pass
+    return state
+
+
+async def stream_backtest(task_id):
+    from finance.utility.task_stream import stream_state
+
+    if not isinstance(task_id, str) or not re.fullmatch(r"[0-9a-f]{32}", task_id) or not _DB.is_file():
+        yield {}
+        return
+    filenames = {_DB.name, f"{_DB.name}-wal", f"{task_id}.progress.json"}
+    async for state in stream_state(
+        _TASK_DIR, partial(get_backtest_task, task_id),
+        active={"running"}, matches=lambda path: Path(path).name in filenames,
+    ):
+        yield state
 
 
 def _run_worker(task_id):
@@ -173,6 +198,11 @@ def _run_worker(task_id):
     status = "done"
     error = None
     temporary = _TASK_DIR / f"{task_id}.tmp"
+    def report_progress(message):
+        pending = _TASK_DIR / f"{task_id}.progress.tmp"
+        pending.write_text(json.dumps(message), encoding="utf-8")
+        pending.replace(_TASK_DIR / f"{task_id}.progress.json")
+
     try:
         request = json.loads(task["request"])
         # Earlier requests store just the original positional arguments.
@@ -187,7 +217,7 @@ def _run_worker(task_id):
         with scope:
             from finance.dashreport.pages.backtest_page import run_bt_task
 
-            outcome = run_bt_task(*arguments)
+            outcome = run_bt_task(*arguments, on_progress=report_progress)
         if configuration:
             outcome.update(
                 parameter_overrides=configuration["parameter_overrides"],

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
@@ -18,6 +18,7 @@ from threading import Lock
 from typing import Any, Literal
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, HTMLResponse, Response
@@ -225,6 +226,25 @@ def get_backtest(run_id: str, section: Literal["summary", "trades", "positions",
             "next_offset": offset + limit if offset + limit < len(rows) else None}
 
 
+@public_tool()
+async def watch_backtest(run_id: str, ctx: Context) -> dict[str, Any]:
+    """Wait for an existing backtest and stream stage notifications to MCP clients.
+
+    Call submit_backtest first. Clients that prefer immediate status can
+    continue to use get_backtest. The final result is the standard summary.
+    """
+    from finance.dashreport.backtest_tasks import stream_backtest
+
+    check_run(run_id)
+    async with aclosing(stream_backtest(run_id)) as states:
+        step = 0
+        async for state in states:
+            if state.get("status") == "running":
+                step += 1
+                await ctx.report_progress(step, message=state.get("progress") or "Backtest running")
+    return await asyncio.to_thread(get_backtest, run_id)
+
+
 @public_tool(meta={"ui": {"resourceUri": UI}})
 async def get_chart(view: View, kind: Chart = "annual_return", run_id: str | None = None,
                     symbol: str | None = None, industries: list[str] | None = None,
@@ -399,8 +419,34 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
 
 @admin_server.tool(annotations=READ)
 def get_job(job_id: str) -> dict[str, Any]:
-    """SUPERADMIN. Read the state and conclusion of an analysis or manually started cron task."""
+    """SUPERADMIN. Read current job status. Use watch_job for streamed progress."""
     return JOBS.get(job_id, admin().name)
+
+
+@admin_server.tool(annotations=READ)
+async def watch_job(job_id: str, ctx: Context) -> dict[str, Any]:
+    """SUPERADMIN. Stream analysis or cron progress and return the final job.
+
+    Call submit_analysis or run_cron_task first. Use get_job to read a
+    snapshot without waiting. Only the submitting account can watch a job.
+    """
+    step = 0
+    previous = []
+    async with aclosing(JOBS.watch(job_id, admin().name)) as states:
+        async for state in states:
+            messages = state.get("progress", [])
+            # The on-disk history is bounded. Match the overlapping tail so
+            # each new message has a monotonically increasing progress ID.
+            overlap = min(len(previous), len(messages))
+            while overlap and previous[-overlap:] != messages[:overlap]:
+                overlap -= 1
+            for message in messages[overlap:]:
+                step += 1
+                await ctx.report_progress(step, message=message)
+            previous = messages
+            if state.get("status") not in ("queued", "running"):
+                return state
+    raise RuntimeError("Job ended without a terminal state")
 
 
 transport_security = TransportSecuritySettings(
@@ -408,7 +454,7 @@ transport_security = TransportSecuritySettings(
 )
 APPS = {
     role: server.streamable_http_app(
-        stateless_http=True, json_response=True, transport_security=transport_security,
+        stateless_http=True, json_response=False, transport_security=transport_security,
     )
     for role, server in (("user", user_server), ("superadmin", admin_server))
 }

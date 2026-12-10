@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """回测分析页面，支持后台单任务与页面刷新后的状态恢复。"""
 
+import asyncio
+from contextlib import aclosing
+
 from dash import dcc, html, Input, Output, State, callback, no_update, callback_context
 import dash_bootstrap_components as dbc
 import pandas as pd
 import numpy as np
 from datetime import datetime
 
-from finance.dashreport.backtest_tasks import get_backtest_task, start_backtest_task
+from finance.dashreport.asgi import session_role
+from finance.dashreport.backtest_tasks import start_backtest_task, stream_backtest
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.utils import Header, make_dash_format_table
@@ -111,10 +115,16 @@ def sort_symbols_by_sector_pe(symbol_list, market, date_str):
 
 
 # ---------- 耗时任务函数 ----------
-def run_bt_task(stock_list, date_str, market):
+def run_bt_task(stock_list, date_str, market, *, on_progress=None):
     """Build the backtest result in the short-lived worker."""
+    if on_progress:
+        on_progress("Preparing market data and symbols…")
     stock_list = sort_symbols_by_sector_pe(stock_list, market, date_str)
+    if on_progress:
+        on_progress("Running strategy simulation…")
     pnl, c, tv = run_bt(stock_list, date_str, market)
+    if on_progress:
+        on_progress("Preparing returns, trades and charts…")
     tr, pos_detail_df = load_logs(stock_list, date_str, market)
 
     hist_data = load_hist(stock_list, date_str, market)
@@ -477,212 +487,65 @@ class BacktestPage:
             button_text = f"{start + 1}-{end} / {total}"
             return ",".join(current_stocks), next_page, button_text
 
-        # ---------- 4. 页面刷新恢复状态（单次触发）----------
+        # The local Store restores the selected run on page entry and starts
+        # one WebSocket stream when a new run ID is assigned.
         @callback(
-            [
-                Output("backtest-task-id", "data"),
-                Output("backtest-run", "disabled"),
-                Output("backtest-run", "children"),
-                Output("backtest-run", "className"),
-                Output("backtest-progress", "style"),
-                Output("backtest-status", "children"),
-                Output("backtest-poll-interval", "disabled"),
-                Output("backtest-data", "data"),
-            ],
-            Input("backtest-recover-trigger", "n_intervals"),
+            Output("backtest-run", "disabled"),
+            Output("backtest-run", "children"),
+            Output("backtest-run", "className"),
+            Output("backtest-progress", "style"),
+            Output("backtest-status", "children"),
+            Output("backtest-data", "data"),
+            Input("backtest-task-id", "modified_timestamp"),
             State("backtest-task-id", "data"),
-            prevent_initial_call=False,
         )
-        def recover_state(n, stored_task_id):
-            task = get_backtest_task(stored_task_id)
-            status = task.get("status", "idle")
-            if status == "running":
-                # 任务仍在运行中
-                return (
-                    stored_task_id,
-                    True,
-                    "Backtesting…",
-                    "btn btn-primary backtest-label progress-btn running",
-                    {"display": "block"},
-                    "Backtest task submitted, running in background...",
-                    False,
-                    None,
-                )
-            elif status == "done":
-                result = task.get("result")
-                if result:
-                    returns = result.get("returns", 0)
-                    status_text = f"Backtest completed | Return: {returns:+.2f}% | Cash: {result['c']:,.0f} | Total: {result['tv']:,.0f}"
-                    return (
-                        stored_task_id,
-                        False,
-                        "Run Backtest",
-                        "btn btn-primary backtest-label progress-btn",
-                        {"display": "none"},
-                        status_text,
-                        True,
-                        result,
-                    )
-            elif status == "failed":
-                error = task.get("error", "unknown error")
-                return (
-                    None,
-                    False,
-                    "Run Backtest",
-                    "btn btn-primary backtest-label progress-btn",
-                    {"display": "none"},
-                    f"Backtest failed: {error}",
-                    True,
-                    None,
-                )
-            # idle 或其他
-            return (
-                None,
-                False,
-                "Run Backtest",
-                "btn btn-primary backtest-label progress-btn",
-                {"display": "none"},
-                "",
-                True,
-                None,
-            )
+        async def watch_backtest(_modified, task_id):
+            if session_role() is None or not task_id:
+                return
 
-        # ---------- 5. 提交回测任务 ----------
+            button_class = "btn btn-primary backtest-label progress-btn"
+            async with aclosing(stream_backtest(task_id)) as states:
+                async for task in states:
+                    status = task.get("status")
+                    if status == "running":
+                        message = task.get("progress") or "Backtest task submitted, running in background..."
+                        yield True, "Backtesting…", button_class + " running", {"display": "block"}, message, None
+                        continue
+
+                    result = task.get("result")
+                    if status == "done" and result:
+                        returns = result.get("returns", 0)
+                        message = f"Backtest completed | Return: {returns:+.2f}% | Cash: {result['c']:,.0f} | Total: {result['tv']:,.0f}"
+                    elif status == "failed":
+                        message = f"Backtest failed: {task.get('error') or 'Unknown error'}"
+                    else:
+                        message = ""
+                    yield False, "Run Backtest", button_class, {"display": "none"}, message, result
+
         @callback(
-            [
-                Output("backtest-task-id", "data", allow_duplicate=True),
-                Output("backtest-run", "disabled", allow_duplicate=True),
-                Output("backtest-run", "children", allow_duplicate=True),
-                Output("backtest-run", "className", allow_duplicate=True),
-                Output("backtest-progress", "style", allow_duplicate=True),
-                Output("backtest-status", "children", allow_duplicate=True),
-                Output("backtest-poll-interval", "disabled", allow_duplicate=True),
-            ],
+            Output("backtest-task-id", "data"),
+            Output("backtest-status", "children", allow_duplicate=True),
             Input("backtest-run", "n_clicks"),
-            [
-                State("backtest-market", "value"),
-                State("backtest-date", "date"),
-                State("backtest-stocks", "value"),
-            ],
+            State("backtest-market", "value"),
+            State("backtest-date", "date"),
+            State("backtest-stocks", "value"),
             prevent_initial_call=True,
         )
-        def submit_backtest(n_clicks, market, date, stocks):
-            if not n_clicks or not stocks:
-                return (
-                    no_update,
-                    no_update,
-                    no_update,
-                    no_update,
-                    no_update,
-                    no_update,
-                    no_update,
-                )
+        async def submit_backtest(n_clicks, market, date, stocks):
+            if session_role() is None or not n_clicks or not stocks:
+                return no_update, no_update
             stock_list = [s.strip().upper() for s in stocks.split(",") if s.strip()]
             if not stock_list:
-                return (
-                    None,
-                    False,
-                    "Run Backtest",
-                    "btn btn-primary backtest-label progress-btn",
-                    {"display": "none"},
-                    "Please enter valid stock codes",
-                    True,
-                )
+                return no_update, "Please enter valid stock codes"
             try:
-                date_obj = datetime.strptime(date, "%Y-%m-%d")
-                date_str = date_obj.strftime("%Y%m%d")
-                task_id = start_backtest_task(stock_list, date_str, market)
+                date_str = datetime.strptime(date, "%Y-%m-%d").strftime("%Y%m%d")
+                task_id = await asyncio.to_thread(start_backtest_task, stock_list, date_str, market)
                 if task_id is None:
-                    return (
-                        no_update,
-                        no_update,
-                        no_update,
-                        no_update,
-                        no_update,
-                        "System is currently running backtest, please wait",
-                        no_update,
-                    )
-                return (
-                    task_id,
-                    True,
-                    "Backtesting…",
-                    "btn btn-primary backtest-label progress-btn running",
-                    {"display": "block"},
-                    "Backtest task submitted, running in background...",
-                    False,
-                )
-            except Exception as e:
-                print(f"Failed to submit task: {e}")
-                return (
-                    None,
-                    False,
-                    "Run Backtest",
-                    "btn btn-primary backtest-label progress-btn",
-                    {"display": "none"},
-                    f"Failed to submit task: {e}",
-                    True,
-                )
-
-        # ---------- 6. 轮询任务状态 ----------
-        @callback(
-            [
-                Output("backtest-data", "data", allow_duplicate=True),
-                Output("backtest-status", "children", allow_duplicate=True),
-                Output("backtest-run", "disabled", allow_duplicate=True),
-                Output("backtest-run", "children", allow_duplicate=True),
-                Output("backtest-run", "className", allow_duplicate=True),
-                Output("backtest-progress", "style", allow_duplicate=True),
-                Output("backtest-poll-interval", "disabled", allow_duplicate=True),
-                Output("backtest-task-id", "data", allow_duplicate=True),
-            ],
-            Input("backtest-poll-interval", "n_intervals"),
-            State("backtest-task-id", "data"),
-            prevent_initial_call=True,
-        )
-        def poll_backtest_result(n_intervals, stored_task_id):
-            task = get_backtest_task(stored_task_id)
-            status = task.get("status", "idle")
-            if status == "running":
-                # 任务未完成：无需更新任何前端组件（提示文本保持不变）
-                return [no_update] * 8
-            elif status == "done":
-                result = task.get("result")
-                if result:
-                    returns = result.get("returns", 0)
-                    status_text = f"Backtest completed | Return: {returns:+.2f}% | Cash: {result['c']:,.0f} | Total: {result['tv']:,.0f}"
-                    return (
-                        result,
-                        status_text,
-                        False,
-                        "Run Backtest",
-                        "btn btn-primary backtest-label progress-btn",
-                        {"display": "none"},
-                        True,
-                        stored_task_id,
-                    )
-            elif status == "failed":
-                error = task.get("error", "Unknown error")
-                return (
-                    None,
-                    f"Backtest failed: {error}",
-                    False,
-                    "Run Backtest",
-                    "btn btn-primary backtest-label progress-btn",
-                    {"display": "none"},
-                    True,
-                    None,
-                )
-            # 其他情况，禁用轮询
-            return (
-                None,
-                "",
-                False,
-                "Run Backtest",
-                "btn btn-primary backtest-label progress-btn",
-                {"display": "none"},
-                True,
-                no_update,
-            )
+                    return no_update, "System is currently running backtest, please wait"
+                return task_id, "Backtest task submitted, running in background..."
+            except Exception as exc:
+                print(f"Failed to submit task: {exc}")
+                return no_update, f"Failed to submit task: {exc}"
 
         # ---------- 7. 收益与回撤图表 ----------
         @callback(
@@ -1254,15 +1117,6 @@ class BacktestPage:
                         dcc.Store(
                             id="backtest-task-id", storage_type="local", data=None
                         ),
-                        dcc.Interval(
-                            id="backtest-poll-interval", interval=5000, disabled=True
-                        ),
-                        dcc.Interval(
-                            id="backtest-recover-trigger",
-                            interval=100,
-                            n_intervals=0,
-                            max_intervals=1,
-                        ),
                     ],
                     style={"display": "none"},
                 ),
@@ -1454,12 +1308,6 @@ class BacktestPage:
                 dcc.Store(id="store_selected_cell_info", data=None),
                 dcc.Store(id="ai_is_loading", data=False),
                 dcc.Store(id="ai_summary_done", data=False),
-                dcc.Interval(
-                    id="ai_polling_timer",
-                    interval=2000,
-                    n_intervals=0,
-                    disabled=True,  # 默认静默
-                ),
                 # ─── 3. 富文本回复与独立的自定义 prompt 输入 ───
                 html.Div(
                     id="ai_summary_container",

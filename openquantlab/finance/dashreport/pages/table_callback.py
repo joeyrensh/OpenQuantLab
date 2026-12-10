@@ -1,15 +1,11 @@
 # finance/dashreport/table_callback.py
 
-import hashlib
-import json
+import asyncio
 import os
 import re
 import sys
 import threading
-from pathlib import Path
-from tempfile import gettempdir
-from time import monotonic, time
-from uuid import uuid4
+from time import monotonic
 
 import httpx
 from dash import (
@@ -25,7 +21,7 @@ from dash import (
     callback_context,
     dcc,
 )
-from flask import session
+from finance.dashreport.asgi import session_role
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
@@ -38,30 +34,8 @@ from finance.utility.llm_client import (
 )
 from finance.utility.custom_query import run_custom_query
 
-AI_TASK_TTL = 600
 AI_SNAPSHOT_INTERVAL = 0.25
-_cache_namespace = hashlib.sha256(str(FINANCE_ROOT).encode()).hexdigest()[:16]
-_cache_user = getattr(os, "getuid", lambda: "local")()
-AI_TASK_DIR = Path(gettempdir()) / f"openquantlab-dash-ai-{_cache_user}-{_cache_namespace}"
-
-
-def _write_ai_task(task_path, snapshot):
-    # Each task has one writer. Atomic replacement lets other workers read a complete snapshot.
-    temporary_path = task_path.with_suffix(".tmp")
-    temporary_path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
-    temporary_path.replace(task_path)
-
-
-def _expire_ai_tasks():
-    cutoff = time() - AI_TASK_TTL
-    for path in AI_TASK_DIR.iterdir():
-        if not re.fullmatch(r"[0-9a-f]{32}\.(json|tmp)", path.name):
-            continue
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink(missing_ok=True)
-        except FileNotFoundError:
-            pass
+AI_TIMEOUT_SECONDS = 242
 
 
 _AI_NUMBER_RE = re.compile(
@@ -632,7 +606,7 @@ class TableCallback:
                 ai_summary_done = False
 
             # 权限和加载状态
-            if session.get("role") != "admin":
+            if session_role() != "admin":
                 return hide_wrapper, hide_btn, ai_summary_done
             if is_loading:
                 return show_wrapper, hide_btn, ai_summary_done
@@ -660,7 +634,7 @@ class TableCallback:
             hide_btn = {"display": "none"}
             show_btn = {"display": "inline-block", "cursor": "pointer"}
 
-            if session.get("role") != "admin" or not cell_info or is_loading:
+            if session_role() != "admin" or not cell_info or is_loading:
                 return hide_btn
 
             # The textarea now holds only a user-entered prompt, never the AI response.
@@ -675,8 +649,7 @@ class TableCallback:
             Output("ai_summary_box", "value", allow_duplicate=True),
             Output("ai_summary_loading_trigger", "children", allow_duplicate=True),
             Output("ai_is_loading", "data", allow_duplicate=True),
-            Output("ai_polling_timer", "n_intervals"),
-            Output("ai_polling_timer", "disabled", allow_duplicate=True),
+            Output("ai_summary_done", "data", allow_duplicate=True),
             Input("global_btn_ai_summary", "n_clicks"),
             State("store_selected_cell_info", "data"),
             State("ai_summary_box", "value"),
@@ -685,195 +658,124 @@ class TableCallback:
             compress_payload=True,
             compress_threshold=5_000,
         )
-        def start_ai(auto_clicks, cell_info, current_text, is_loading):
-            triggered_id = ctx.triggered_id
-
-            if is_loading:
-                return (no_update,) * 6
+        async def start_ai(auto_clicks, cell_info, current_text, is_loading):
+            if session_role() != "admin" or is_loading or not auto_clicks:
+                return
             if not cell_info:
-                message = "No valid cell selected"
-                return html.Div(message), "", None, False, 0, True
-
-            if triggered_id != "global_btn_ai_summary" or not auto_clicks:
-                return (no_update,) * 6
+                yield html.Div("No valid cell selected"), "", None, False, False
+                return
 
             edited_text = (current_text or "").strip()
-            is_manual_request = bool(edited_text)
-
+            is_custom_query = bool(edited_text)
             symbol = cell_info.get("symbol", "")
             name = cell_info.get("name", "")
-            task_key = uuid4().hex
+            prompt = edited_text or load_llm_prompt("stock_analysis", symbol=symbol)
+            loop = asyncio.get_running_loop()
+            snapshots = asyncio.Queue(maxsize=1)
+            stopped = threading.Event()
 
-            if is_manual_request:
-                prompt = edited_text
-            else:
-                prompt = load_llm_prompt("stock_analysis", symbol=symbol)
+            def replace_snapshot(snapshot):
+                if snapshots.full():
+                    snapshots.get_nowait()
+                snapshots.put_nowait(snapshot)
 
-            AI_TASK_DIR.mkdir(mode=0o700, exist_ok=True)
-            _expire_ai_tasks()
-            task_path = AI_TASK_DIR / f"{task_key}.json"
-            _write_ai_task(task_path, {"status": "loading"})
+            def send(snapshot):
+                # A slow browser only needs the latest rendered state. The
+                # LLM worker remains independent of WebSocket disconnects.
+                if not stopped.is_set():
+                    try:
+                        loop.call_soon_threadsafe(replace_snapshot, snapshot)
+                    except RuntimeError:
+                        pass
 
-            def async_llm_worker(
-                sym,
-                nm,
-                request_prompt,
-                include_stock_header,
-                page,
-                is_custom_query,
-                query_context,
-            ):
+            def llm_worker():
                 streamed_parts = []
                 progress_messages = []
                 thinking_parts = []
                 next_snapshot_at = 0.0
                 stock_header = (
-                    f"Symbol: {sym} Name: {nm.strip('88+')}:"
-                    if include_stock_header
+                    f"Symbol: {symbol} Name: {name.strip('88+')}:"
+                    if not is_custom_query
                     else ""
                 )
 
                 def publish_snapshot(*, force=False):
                     nonlocal next_snapshot_at
                     now = monotonic()
-                    if not force and now < next_snapshot_at:
-                        return
-                    _write_ai_task(
-                        task_path,
-                        {
+                    if force or now >= next_snapshot_at:
+                        send({
                             "status": "loading",
                             "header": stock_header,
-                            "progress": progress_messages,
+                            "progress": progress_messages.copy(),
                             "thinking": "".join(thinking_parts),
                             "show_full_process": show_full_process,
-                        },
-                    )
-                    next_snapshot_at = now + AI_SNAPSHOT_INTERVAL
+                        })
+                        next_snapshot_at = now + AI_SNAPSHOT_INTERVAL
 
                 def publish_progress(message):
-                    if not message or (
-                        progress_messages and progress_messages[-1] == message
-                    ):
-                        return
-                    progress_messages.append(message)
-                    publish_snapshot(force=True)
+                    if message and (not progress_messages or progress_messages[-1] != message):
+                        progress_messages.append(message)
+                        publish_snapshot(force=True)
 
                 def publish_thinking_delta(delta):
                     if delta:
                         thinking_parts.append(str(delta))
                         publish_snapshot(force=len(thinking_parts) == 1)
 
-                def publish_delta(delta):
-                    if delta:
-                        streamed_parts.append(delta)
-
                 try:
                     show_full_process = show_full_dash_process()
                     if is_custom_query:
-                        ai_result = run_custom_query(
-                            request_prompt,
-                            page=page,
-                            selected_symbol=sym,
-                            query_context=query_context,
-                            on_text_delta=publish_delta,
+                        answer = run_custom_query(
+                            prompt,
+                            page=cell_info.get("page", ""),
+                            selected_symbol=symbol,
+                            query_context=cell_info.get("query_context"),
+                            on_text_delta=streamed_parts.append,
                             on_progress=publish_progress,
                             on_thinking_delta=publish_thinking_delta,
                         )
                     else:
-                        ai_result = request_llm(
+                        answer = request_llm(
                             get_llm_settings("stock_analysis"),
-                            request_prompt,
-                            on_text_delta=publish_delta,
+                            prompt,
+                            on_text_delta=streamed_parts.append,
                             on_progress=publish_progress,
                             on_thinking_delta=publish_thinking_delta,
                         )
-                except httpx.TimeoutException:
-                    ai_result = "web search timed out; please try again later."
+                except Exception as exc:
+                    answer = (
+                        "web search timed out; please try again later."
+                        if isinstance(exc, httpx.TimeoutException)
+                        else f"AI analysis call exception：{exc}"
+                    )
                     if streamed_parts:
-                        ai_result = "".join(streamed_parts) + "\n\n" + ai_result
-                except Exception as e:
-                    ai_result = f"AI analysis call exception：{str(e)}"
-                    if streamed_parts:
-                        ai_result = "".join(streamed_parts) + "\n\n" + ai_result
+                        answer = "".join(streamed_parts) + "\n\n" + answer
 
-                _write_ai_task(
-                    task_path,
-                    {
-                        "status": "success",
-                        "body": ai_result,
-                        "stock_analysis": include_stock_header,
-                    },
-                )
+                send({"status": "success", "body": answer, "stock_analysis": not is_custom_query})
 
-            # 异步启动
-            thread = threading.Thread(
-                target=async_llm_worker,
-                name=f"ai-{task_key[:8]}",
-                args=(
-                    symbol,
-                    name,
-                    prompt,
-                    not is_manual_request,
-                    cell_info.get("page", ""),
-                    is_manual_request,
-                    cell_info.get("query_context"),
-                ),
-            )
-            thread.daemon = True
-            thread.start()
-
-            return None, "", None, task_key, 0, False
-
-        @callback(
-            Output("ai_summary_display", "children", allow_duplicate=True),
-            Output("ai_summary_loading_trigger", "children", allow_duplicate=True),
-            Output("ai_is_loading", "data", allow_duplicate=True),
-            Output("ai_polling_timer", "disabled", allow_duplicate=True),
-            Output("ai_summary_done", "data", allow_duplicate=True),
-            Input("ai_polling_timer", "n_intervals"),
-            State("ai_is_loading", "data"),
-            prevent_initial_call=True,
-        )
-        def poll_ai_status(n_intervals, task_key):
-            if (
-                not ctx.triggered_id
-                or not isinstance(task_key, str)
-                or not re.fullmatch(r"[0-9a-f]{32}", task_key)
-            ):
-                return (no_update,) * 5
-
-            task_path = AI_TASK_DIR / f"{task_key}.json"
+            yield None, "", None, True, False
+            threading.Thread(target=llm_worker, name="dash-ai-stream", daemon=True).start()
             try:
-                task_data = json.loads(task_path.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                task_data = {}
-            if os.getenv("FINANCE_LLM_STREAM_DEBUG") == "1":
-                print(
-                    f"[Dash AI] ai-{task_key[:8]} poll={n_intervals} "
-                    f"status={task_data.get('status', 'missing')} "
-                    f"events={len(task_data.get('progress', []))} "
-                    f"reasoning_chars={len(task_data.get('thinking', ''))}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            if task_data.get("status") == "success":
-                task_path.unlink(missing_ok=True)
-                return _render_ai_summary(task_data), None, False, True, True
-
-            if n_intervals > 120:
-                timeout_text = "⚠️ Analysis timed out; please check and try again."
-                return _render_ai_summary({"body": timeout_text}), None, False, True, False
-
-            if task_data.get("progress") or task_data.get("thinking"):
-                return (
-                    _render_ai_summary(task_data),
-                    no_update,
-                    no_update,
-                    no_update,
-                    no_update,
-                )
-
-            return (no_update,) * 5
+                async with asyncio.timeout(AI_TIMEOUT_SECONDS):
+                    while True:
+                        snapshot = await snapshots.get()
+                        if os.getenv("FINANCE_LLM_STREAM_DEBUG") == "1":
+                            print(
+                                f"[Dash AI] status={snapshot['status']} "
+                                f"events={len(snapshot.get('progress', []))} "
+                                f"reasoning_chars={len(snapshot.get('thinking', ''))}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if snapshot["status"] == "success":
+                            yield _render_ai_summary(snapshot), no_update, None, False, True
+                            return
+                        yield _render_ai_summary(snapshot), no_update, no_update, no_update, no_update
+            except TimeoutError:
+                timeout = {"body": "⚠️ Analysis timed out; please check and try again."}
+                yield _render_ai_summary(timeout), no_update, None, False, False
+            finally:
+                stopped.set()
 
         @callback(
             Output({"type": "auto-table-count", "page": ALL, "table": ALL}, "children"),

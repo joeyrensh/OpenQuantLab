@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 import dash_bootstrap_components as dbc
-from flask import session
+from finance.dashreport.asgi import session_role
 
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
@@ -2025,7 +2025,7 @@ def register_callbacks(app: Dash):
         msg = ""
 
         if triggered_id in ("btn-save", "btn-save-default"):
-            role = session.get("role")
+            role = session_role()
             if role != "admin":
                 msg = html.Span(
                     "⛔ Only super administrators can modify the configuration.",

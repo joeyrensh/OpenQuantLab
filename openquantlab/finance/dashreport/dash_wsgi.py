@@ -1,11 +1,9 @@
-from waitress import serve
-from finance.dashreport.app import app
+"""Keep the existing production command while serving the ASGI app."""
 
-serve(
-    app.server,
-    host="0.0.0.0",
-    port=80,
-    threads=4,
-    max_request_header_size=8192,
-    max_request_body_size=10485760,
-)
+import uvicorn
+
+from finance.dashreport.app import server
+
+
+if __name__ == "__main__":
+    uvicorn.run(server, host="0.0.0.0", port=80, ws_max_size=10 * 1024 * 1024)

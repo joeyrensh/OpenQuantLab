@@ -651,12 +651,6 @@ class PageLayout:
                 dcc.Store(id="store_selected_cell_info", data=None),
                 dcc.Store(id="ai_is_loading", data=False),
                 dcc.Store(id="ai_summary_done", data=False),
-                dcc.Interval(
-                    id="ai_polling_timer",
-                    interval=2000,
-                    n_intervals=0,
-                    disabled=True,  # 默认静默
-                ),
                 # ─── 2. 富文本回复与独立的自定义 prompt 输入 ───
                 html.Div(
                     id="ai_summary_container",

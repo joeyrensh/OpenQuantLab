@@ -20,6 +20,13 @@ def call(role, method, params=None):
     result = client.post(endpoint, json={"jsonrpc": "2.0", "id": request_id, "method": method,
                                         "params": params or {}}, headers=headers)
     result.raise_for_status()
+    if "text/event-stream" in result.headers.get("Content-Type", ""):
+        for line in result.iter_lines():
+            if line.startswith("data:"):
+                message = json.loads(line.removeprefix("data:"))
+                if message.get("id") == request_id:
+                    return message
+        raise RuntimeError(f"MCP response missing for request {request_id}")
     return result.json()
 
 def tool(role, tool_name, **arguments):
@@ -40,9 +47,9 @@ for role in ("user", "superadmin"):
                                      "clientInfo": {"name": "deployment smoke", "version": "1"}})
     assert "result" in ready, ready
     checked[role] = {entry["name"] for entry in call(role, "tools/list")["result"]["tools"]}
-assert {"list_views", "get_settings", "get_chart", "submit_backtest", "get_backtest"} <= checked["user"]
-assert {"update_settings", "submit_analysis", "run_cron_task", "get_job"} <= checked["superadmin"]
-assert {"update_settings", "submit_analysis", "run_cron_task", "get_job"}.isdisjoint(checked["user"])
+assert {"list_views", "get_settings", "get_chart", "submit_backtest", "get_backtest", "watch_backtest"} <= checked["user"]
+assert {"update_settings", "submit_analysis", "run_cron_task", "get_job", "watch_job"} <= checked["superadmin"]
+assert {"update_settings", "submit_analysis", "run_cron_task", "get_job", "watch_job"}.isdisjoint(checked["user"])
 for name in ("update_settings", "submit_analysis", "run_cron_task"):
     unauthorized = call("user", "tools/call", {"name": name, "arguments": {}})
     assert "error" in unauthorized or unauthorized.get("result", {}).get("isError")
