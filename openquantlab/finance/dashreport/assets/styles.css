@@ -634,6 +634,13 @@ table.tiny-header tr:first-child { font-size: 8px; }
 }
 
 /* --- 回测页面按钮/摘要/文字 */
+input,
+textarea,
+select,
+fieldset {
+    margin-bottom: 0px;
+}  
+
 .backtest-label {
   color: var(--text-color);
   margin-bottom: 2px;
@@ -1282,7 +1289,7 @@ a:active { color: var(--text-color); text-decoration: underline; }
 #backtest-date-wrapper {
   display: flex;
   width: 100%;
-  margin: 0;
+  margin: 0 0 2px;
   padding: 0;
   gap: 0;
 }
@@ -2753,14 +2760,6 @@ input[type="radio"]:checked::before {
   #page-content .ai-summary-prompt-chip {
     padding: 5px 8px;
   }
-
-  input,
-  textarea,
-  select,
-  fieldset {
-      margin-bottom: 0px;
-
-  }  
 
   .symbol_summary_box table th,
   .symbol_summary_box table td {
