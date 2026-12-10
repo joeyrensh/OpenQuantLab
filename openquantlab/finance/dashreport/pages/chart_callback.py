@@ -387,6 +387,8 @@ class ChartCallback:
                 "id",
             ),
             prevent_initial_call=False,  # ⚠️ 允许首次渲染
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def universal_chart_callback(
             theme, client_width, selected_industries, component_id

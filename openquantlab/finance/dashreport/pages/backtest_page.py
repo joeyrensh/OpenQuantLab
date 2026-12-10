@@ -695,6 +695,8 @@ class BacktestPage:
             Input("current-theme", "data"),
             Input("client-width", "data"),
             prevent_initial_call=True,
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def up_pnl(d, theme, client_width):
             if not d or not d.get("pnl") or not d["pnl"].get("index"):
@@ -750,6 +752,8 @@ class BacktestPage:
             Input("current-theme", "data"),
             Input("client-width", "data"),
             prevent_initial_call=True,
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def uk(d, theme, client_width):
             if not d or not d.get("h"):
@@ -865,6 +869,8 @@ class BacktestPage:
             Input("current-theme", "data"),
             Input("client-width", "data"),
             prevent_initial_call=True,
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def update_trade_table(data, theme, client_width):
             if not data or not data.get("tr"):

@@ -74,6 +74,8 @@ class KpiCallback:
             Input("current-theme", "data"),
             Input({"type": "kpi-container", "page": MATCH}, "id"),
             prevent_initial_call=False,  # 允许首次渲染
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def update_kpi_cards(theme, container_id):
             """

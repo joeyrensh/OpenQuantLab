@@ -332,6 +332,8 @@ class TableCallback:
                 "id",
             ),
             prevent_initial_call=False,  # ⚠️ 允许首屏加载
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def render_table(theme, table_id):
             prefix = table_id["page"]
@@ -463,6 +465,8 @@ class TableCallback:
                 State("ai_is_loading", "data"),
                 *backtest_states,
                 prevent_initial_call=True,
+                compress_payload=True,
+                compress_threshold=5_000,
             )
             def _capture_cell(
                 all_selected_list,
@@ -678,6 +682,8 @@ class TableCallback:
             State("ai_summary_box", "value"),
             State("ai_is_loading", "data"),
             prevent_initial_call=True,
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def start_ai(auto_clicks, cell_info, current_text, is_loading):
             triggered_id = ctx.triggered_id
@@ -875,6 +881,8 @@ class TableCallback:
                 {"type": "auto-table", "page": ALL, "table": ALL},
                 "derived_virtual_indices",
             ),
+            compress_payload=True,
+            compress_threshold=5_000,
         )
         def update_row_count(indices_list):
             return [
@@ -902,6 +910,8 @@ class TableCallback:
                     "selected_row_ids",
                 ),
                 State({"type": "auto-table", "page": page, "table": table}, "data"),
+                compress_payload=True,
+                compress_threshold=5_000,
             )
             def sync_selected(selected_row_ids, data):
                 if not selected_row_ids or not data:
