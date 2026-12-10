@@ -730,6 +730,7 @@ legend {
 #page-content .backtest-date-control {
   --backtest-date-width: 13.2rem;
   --backtest-calendar-scale: 1;
+  --backtest-calendar-unit: 1rem;
   --backtest-calendar-radius: 0.7rem;
   --backtest-calendar-shadow: var(--report-card-shadow, 0 0.4rem 1.4rem rgb(0 0 0 / 20%));
   min-width: 0;
@@ -754,6 +755,7 @@ legend {
 @media (width < 550px) {
   #page-content .backtest-date-control {
     --backtest-calendar-scale: 0.7;
+    --backtest-calendar-unit: 0.7rem;
   }
 }
 
@@ -1315,11 +1317,10 @@ a:active { color: var(--text-color); text-decoration: underline; }
 }
 
 .backtest-date-control .dash-datepicker-content {
-  width: min(27rem, calc(100vw - 1.6rem));
+  /* 缩放实际布局尺寸，避免移动端 WebKit 对弹层和日历内容采用不同的缩放。 */
+  width: min(calc(27 * var(--backtest-calendar-unit)), calc(100vw - 1.6rem));
   min-width: 0;
-  padding: 0.75rem;
-  /* 按缩小后的布局尺寸计算 Radix 弹层及月份菜单的位置。 */
-  zoom: var(--backtest-calendar-scale);
+  padding: calc(0.75 * var(--backtest-calendar-unit));
   background: var(--background-color);
   color: var(--text-color);
   border: 1px solid var(--gridcolor);
@@ -1330,18 +1331,18 @@ a:active { color: var(--text-color); text-decoration: underline; }
 /* 月年控件独立于页面通用输入框和按钮尺寸，保留原生日历的导航行为。 */
 #page-content .backtest-date-control .dash-datepicker-controls {
   display: grid;
-  grid-template-columns: 2.8rem minmax(0, 1fr) 7.6rem 2.8rem;
+  grid-template-columns: calc(2.8 * var(--backtest-calendar-unit)) minmax(0, 1fr) calc(7.6 * var(--backtest-calendar-unit)) calc(2.8 * var(--backtest-calendar-unit));
   align-items: center;
-  gap: 0.4rem;
-  margin: 0 0 0.6rem;
+  gap: calc(0.4 * var(--backtest-calendar-unit));
+  margin: 0 0 calc(0.6 * var(--backtest-calendar-unit));
 }
 
 #page-content .backtest-date-control .dash-datepicker-controls :is(.dash-datepicker-month-nav, .dash-dropdown, .dash-input-stepper) {
-  height: 2.8rem;
+  height: calc(2.8 * var(--backtest-calendar-unit));
   margin: 0;
   padding: 0;
   color: var(--text-color);
-  font-size: 1.2rem;
+  font-size: max(1.05rem, calc(1.2 * var(--backtest-calendar-unit)));
   line-height: 1;
   letter-spacing: normal;
   text-transform: none;
@@ -1364,14 +1365,15 @@ a:active { color: var(--text-color); text-decoration: underline; }
 
 .backtest-date-control .dash-datepicker-controls .dash-dropdown-trigger {
   height: 100%;
-  padding-inline: 0.5rem;
-  gap: 0.3rem;
+  min-height: 0;
+  padding-inline: calc(0.5 * var(--backtest-calendar-unit));
+  gap: calc(0.3 * var(--backtest-calendar-unit));
 }
 
 .backtest-date-control .dash-datepicker-controls .dash-input-container {
   width: 100%;
   min-width: 0;
-  height: 2.8rem;
+  height: calc(2.8 * var(--backtest-calendar-unit));
   margin: 0;
   border-color: var(--gridcolor);
   border-radius: 6px;
@@ -1385,7 +1387,7 @@ a:active { color: var(--text-color); text-decoration: underline; }
   padding: 0;
   border: 0;
   background: transparent;
-  font-size: 1.15rem;
+  font-size: max(1.05rem, calc(1.15 * var(--backtest-calendar-unit)));
   line-height: 1;
   text-align: center;
   appearance: textfield;
@@ -1400,8 +1402,8 @@ a:active { color: var(--text-color); text-decoration: underline; }
 #page-content .backtest-date-control .dash-datepicker-controls .dash-input-stepper {
   display: inline-grid;
   place-items: center;
-  flex: 0 0 1.7rem;
-  width: 1.7rem;
+  flex: 0 0 calc(1.7 * var(--backtest-calendar-unit));
+  width: calc(1.7 * var(--backtest-calendar-unit));
   height: 100%;
   min-width: 0;
   border: 0;
@@ -1437,7 +1439,7 @@ a:active { color: var(--text-color); text-decoration: underline; }
 .backtest-date-control .dash-datepicker-calendar :is(th, td) {
   width: auto;
   min-width: 0;
-  height: 2.8rem;
+  height: calc(2.8 * var(--backtest-calendar-unit));
   padding: 0 !important;
   border: 0 !important;
   color: var(--text-color);
@@ -1461,7 +1463,40 @@ a:active { color: var(--text-color); text-decoration: underline; }
 
 @media (max-width: 550px) {
   .backtest-date-control .dash-datepicker-content {
-    margin-inline: 0.6rem;
+    margin-inline: calc(0.6 * var(--backtest-calendar-unit));
+  }
+
+  /* Dash 固定的内联像素宽度会让 WebKit 的日期网格超出窄屏弹层。 */
+  .backtest-date-control .dash-datepicker-calendar {
+    width: 100% !important;
+    min-width: 0;
+  }
+}
+
+@media (width < 550px) {
+  #page-content .backtest-date-control .dash-datepicker-controls {
+    grid-template-columns: 1.7rem minmax(0, 1fr) calc(7.6 * var(--backtest-calendar-unit)) 1.7rem;
+  }
+
+  /* 为月份文字两侧预留等宽空间，让完整月份名称居中且不受箭头挤压。 */
+  .backtest-date-control .dash-datepicker-controls .dash-dropdown-trigger {
+    grid-template-columns: 0.85rem minmax(0, 1fr) 0.85rem;
+    place-items: center;
+    padding-inline: 0.15rem;
+    gap: 0;
+  }
+
+  .backtest-date-control .dash-datepicker-controls .dash-dropdown-value {
+    grid-column: 2;
+    text-align: center;
+  }
+
+  .backtest-date-control .dash-datepicker-controls .dash-dropdown-trigger-icon {
+    grid-column: 3;
+    width: 0.85rem;
+    height: 0.85rem;
+    color: var(--text-color);
+    fill: currentColor;
   }
 }
 /* Dash 4.x 专用结束。 */
