@@ -31,4 +31,20 @@
     // 主题切换
     const mql = window.matchMedia("(prefers-color-scheme: dark)");
     mql.addEventListener("change", dispatchClientEvent);
+
+    function updateMarketClocks() {
+        if (document.hidden) return;
+
+        const now = Date.now();
+        for (const clock of document.querySelectorAll("[data-clock-zone]")) {
+            const offset = Number(clock.dataset.clockOffset);
+            const time = new Date(now + offset * 3600000).toISOString().slice(11, 19);
+            const display = `${time} ${clock.dataset.clockZone}`;
+            if (clock.textContent !== display) clock.textContent = display;
+        }
+    }
+
+    window.addEventListener("load", updateMarketClocks);
+    document.addEventListener("visibilitychange", updateMarketClocks);
+    window.setInterval(updateMarketClocks, 1000);
 })();

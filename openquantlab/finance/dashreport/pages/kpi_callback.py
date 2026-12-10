@@ -8,6 +8,14 @@ from finance.utility.toolkit import ToolKit
 import numpy as np
 
 
+_MARKET_CLOCKS = {
+    "cn": ("CST", 8),
+    "cn_dynamic": ("CST", 8),
+    "us": ("EST", -5),
+    "us_dynamic": ("EST", -5),
+}
+
+
 def _market_data_status(page, data_end_date, now=None):
     """Return the freshness/session label for the market's latest daily data."""
     parsed_date = pd.to_datetime(data_end_date, errors="coerce")
@@ -201,13 +209,33 @@ class KpiCallback:
                 # 最后一个卡片不需要竖线分割
                 has_divider_class = "has-divider" if idx < total - 1 else ""
 
+                children = [
+                    html.Div(label, className="kpi-label"),
+                    html.Div(value, className=f"kpi-value {extra_class}"),
+                    html.Div(pct, className=f"kpi-pct {pct_class}"),
+                ]
+                if label == "Date" and page in _MARKET_CLOCKS:
+                    zone, offset = _MARKET_CLOCKS[page]
+                    children.append(
+                        html.Div(
+                            [
+                                html.Span("LIVE", className="kpi-clock-label"),
+                                html.Span(
+                                    f"--:--:-- {zone}",
+                                    **{
+                                        "data-clock-offset": str(offset),
+                                        "data-clock-zone": zone,
+                                    },
+                                ),
+                            ],
+                            className="kpi-clock",
+                            title=f"Current market clock (UTC{offset:+d})",
+                        )
+                    )
+
                 cards.append(
                     html.Div(
-                        [
-                            html.Div(label, className="kpi-label"),
-                            html.Div(value, className=f"kpi-value {extra_class}"),
-                            html.Div(pct, className=f"kpi-pct {pct_class}"),
-                        ],
+                        children,
                         # 保持原有 kpi-card 类名，追加 has-divider 类名
                         className=f"kpi-card {has_divider_class}".strip(),
                     )
