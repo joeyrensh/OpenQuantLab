@@ -203,7 +203,10 @@ def get_backtest(run_id: str, section: Literal["summary", "trades", "positions",
     task = get_backtest_task(run_id)
     status = task.get("status", "not_found")
     if status != "done":
-        return {"run_id": run_id, "status": status, "error": task.get("error")}
+        current = {"run_id": run_id, "status": status, "error": task.get("error")}
+        if task.get("progress"):
+            current["progress"] = task["progress"]
+        return current
     result = task["result"]
     if section == "summary":
         summary = {"run_id": run_id, "status": status, "symbols": result["s"],

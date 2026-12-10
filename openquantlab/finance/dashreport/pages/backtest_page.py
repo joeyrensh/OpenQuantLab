@@ -117,17 +117,25 @@ def sort_symbols_by_sector_pe(symbol_list, market, date_str):
 # ---------- 耗时任务函数 ----------
 def run_bt_task(stock_list, date_str, market, *, on_progress=None):
     """Build the backtest result in the short-lived worker."""
-    if on_progress:
-        on_progress("Preparing market data and symbols…")
     stock_list = sort_symbols_by_sector_pe(stock_list, market, date_str)
     if on_progress:
-        on_progress("Running strategy simulation…")
-    pnl, c, tv = run_bt(stock_list, date_str, market)
-    if on_progress:
-        on_progress("Preparing returns, trades and charts…")
+        on_progress(f"Backtest universe · {len(set(stock_list))} symbols · cutoff {date_str}")
+    pnl, c, tv = run_bt(stock_list, date_str, market, on_progress=on_progress)
     tr, pos_detail_df = load_logs(stock_list, date_str, market)
+    if on_progress:
+        observations = 0 if pnl is None else len(pnl)
+        on_progress(
+            f"Results · {observations} return observations, {len(tr)} trades "
+            f"and {len(pos_detail_df)} position records"
+        )
 
-    hist_data = load_hist(stock_list, date_str, market)
+    def report_chart_history(completed, total):
+        on_progress(f"Chart data · {completed}/{total} history files read")
+
+    hist_data = load_hist(
+        stock_list, date_str, market,
+        on_file_read=report_chart_history if on_progress else None,
+    )
     # 加载分红/拆股 actions 数据
     actions_data = load_actions_history(stock_list, date_str, market)
 
@@ -171,10 +179,10 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None):
 
 
 # ---------- 原有业务函数（保持不变）----------
-def run_bt(stocks, dt, m):
+def run_bt(stocks, dt, m, *, on_progress=None):
     return BacktraderExec(
         f"{m}_backtest", dt, test=True, stocklist=stocks
-    ).run_strategy()
+    ).run_strategy(on_progress=on_progress)
 
 
 def load_logs(stocks, dt, m):
@@ -270,10 +278,10 @@ def load_logs(stocks, dt, m):
     return logs, df_pos
 
 
-def load_hist(stocks, dt, m):
-    return (
-        TickerInfo(dt, f"{m}_backtest").get_backtrader_data_feed_testonly(stocks) or []
-    )
+def load_hist(stocks, dt, m, *, on_file_read=None):
+    return TickerInfo(dt, f"{m}_backtest").get_backtrader_data_feed_testonly(
+        stocks, on_file_read=on_file_read
+    ) or []
 
 
 def load_actions_history(stocks, dt, m):
@@ -504,12 +512,17 @@ class BacktestPage:
                 return
 
             button_class = "btn btn-primary backtest-label progress-btn"
+            shown_running = False
             async with aclosing(stream_backtest(task_id)) as states:
                 async for task in states:
                     status = task.get("status")
                     if status == "running":
                         message = task.get("progress") or "Backtest task submitted, running in background..."
-                        yield True, "Backtesting…", button_class + " running", {"display": "block"}, message, None
+                        if shown_running:
+                            yield no_update, no_update, no_update, no_update, message, no_update
+                        else:
+                            yield True, "Backtesting…", button_class + " running", {"display": "block"}, message, None
+                            shown_running = True
                         continue
 
                     result = task.get("result")

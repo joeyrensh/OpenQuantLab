@@ -4,6 +4,7 @@
 import progressbar
 from finance.utility.toolkit import ToolKit
 from datetime import datetime
+from time import monotonic
 import pandas as pd
 import sys
 from finance.backtraderref.globalstrategyv5 import GlobalStrategy
@@ -30,6 +31,30 @@ import numpy as np
 import os
 import pickle
 from finance import FINANCE_ROOT
+
+
+class _SimulationProgress(bt.Analyzer):
+    """Observe the strategy clock after each session, including indicator warmup."""
+
+    def __init__(self, sessions, on_progress):
+        self.remaining = set(sessions)
+        self.total = len(self.remaining)
+        self.on_progress = on_progress
+        self.next_report_at = 0.0
+
+    def next(self):
+        day = self.strategy.datetime.date()
+        if day not in self.remaining:
+            return
+        self.remaining.remove(day)
+        completed = self.total - len(self.remaining)
+        now = monotonic()
+        if completed in (1, self.total) or now >= self.next_report_at:
+            self.on_progress(
+                f"Strategy simulation · {completed}/{self.total} trading sessions"
+                f" ({completed * 100 // self.total}%) · {day:%Y-%m-%d}"
+            )
+            self.next_report_at = now + 0.5
 
 
 class BacktraderExec:
@@ -121,7 +146,7 @@ class BacktraderExec:
             "_startup_cash_multiplier": startup_cash_multiplier,
         }
 
-    def run_strategy(self):
+    def run_strategy(self, *, on_progress=None):
         """运行 backtrader 策略并返回 pnl, cash, total_value 。同时覆盖缓存文件。"""
         # 1. 变量命名修复：避免使用 list 关键字，改用 data_feeds
         data_feeds = []
@@ -163,9 +188,17 @@ class BacktraderExec:
                     data_feeds = ticker_info.get_dynamic_backtrader_data_feed()
             else:
                 if self.market in ("cn_backtest", "us_backtest"):
+                    def report_history(completed, total):
+                        on_progress(f"Market data · {completed}/{total} history files read")
+
                     data_feeds = ticker_info.get_backtrader_data_feed_testonly(
-                        stocklist=self.stocklist
+                        stocklist=self.stocklist,
+                        on_file_read=report_history if on_progress else None,
                     )
+                    if on_progress:
+                        on_progress(
+                            f"Simulation inputs · {len(data_feeds)}/{len(set(self.stocklist))} symbols eligible"
+                        )
 
             # 计算初始资金
             total_cash_needed = 0
@@ -181,12 +214,18 @@ class BacktraderExec:
 
             cerebro.broker.setcash(total_cash_needed)
 
-            # 装载数据到 Backtrader
+            # Use the same start date for the feeds and the progress denominator.
+            start_date = datetime(2025, 1, 1)
+            sessions = set() if on_progress and self.test else None
             for h in data_feeds:
+                if sessions is not None:
+                    # Only the last bar of each test feed is synthetic.
+                    actual = h["datetime"].iloc[:-1]
+                    sessions.update(actual[actual >= start_date].dt.date)
                 data = BTPandasDataExt(
                     dataname=h,
                     name=h["symbol"][0],
-                    fromdate=datetime(2025, 1, 1),
+                    fromdate=start_date,
                     datetime=-1,
                     timeframe=bt.TimeFrame.Days,
                 )
@@ -197,7 +236,8 @@ class BacktraderExec:
             del data_feeds
             gc.collect()
 
-            # 运行策略
+            if sessions:
+                cerebro.addanalyzer(_SimulationProgress, sessions, on_progress)
             results = cerebro.run()
             strat = results[0]
 

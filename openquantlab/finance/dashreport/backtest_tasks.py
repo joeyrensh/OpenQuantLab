@@ -198,10 +198,20 @@ def _run_worker(task_id):
     status = "done"
     error = None
     temporary = _TASK_DIR / f"{task_id}.tmp"
+    progress_enabled = True
+
     def report_progress(message):
+        nonlocal progress_enabled
+        if not progress_enabled:
+            return
         pending = _TASK_DIR / f"{task_id}.progress.tmp"
-        pending.write_text(json.dumps(message), encoding="utf-8")
-        pending.replace(_TASK_DIR / f"{task_id}.progress.json")
+        try:
+            pending.write_text(json.dumps(message, ensure_ascii=False), encoding="utf-8")
+            pending.replace(_TASK_DIR / f"{task_id}.progress.json")
+        except OSError as exc:
+            # Progress is observational. A failed snapshot must not abort the run.
+            progress_enabled = False
+            print(f"Could not publish backtest progress: {exc}", file=sys.stderr)
 
     try:
         request = json.loads(task["request"])

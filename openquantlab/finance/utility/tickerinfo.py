@@ -10,6 +10,7 @@ import datetime
 import os
 import json
 from finance import FINANCE_ROOT
+from time import monotonic
 from typing import List, Optional
 
 """ 组合每日股票数据为一个dataframe """
@@ -595,6 +596,8 @@ class TickerInfo:
         target_symbols: Optional[List[str]] = None,
         lookback_sessions: Optional[int] = None,
         start_date: Optional[str] = None,
+        *,
+        on_file_read=None,
     ) -> pd.DataFrame:
         """读取历史 K 线数据
 
@@ -614,6 +617,9 @@ class TickerInfo:
 
         dic = {}
         files = self.files
+        next_report_at = 0.0
+        if on_file_read:
+            on_file_read(0, len(files))
 
         for j, file_path in enumerate(files):
             df = pd.read_csv(
@@ -648,6 +654,13 @@ class TickerInfo:
                     subset=["symbol", "date"], keep="first", inplace=True
                 )
                 dic[j] = df
+
+            if on_file_read:
+                completed = j + 1
+                now = monotonic()
+                if completed in (1, len(files)) or now >= next_report_at:
+                    on_file_read(completed, len(files))
+                    next_report_at = now + 0.5
 
         if not dic:
             return pd.DataFrame(
@@ -791,10 +804,10 @@ class TickerInfo:
 
         return list_results
 
-    def get_backtrader_data_feed_testonly(self, stocklist):
+    def get_backtrader_data_feed_testonly(self, stocklist, *, on_file_read=None):
         tickers = stocklist
         # 切换不复权数据源
-        his_data = self.get_history_data_fqt(target_symbols=tickers)
+        his_data = self.get_history_data_fqt(target_symbols=tickers, on_file_read=on_file_read)
         return self.format_backtrader_feed(
             df_raw=his_data,
             target_tickers=tickers,
@@ -1126,6 +1139,8 @@ class TickerInfo:
         target_symbols: Optional[List[str]] = None,
         lookback_sessions: Optional[int] = None,
         start_date: Optional[str] = None,
+        *,
+        on_file_read=None,
     ) -> pd.DataFrame:
         """计算前复权历史数据（支持股票与 ETF 动态自动识别计算）
 
@@ -1137,6 +1152,7 @@ class TickerInfo:
             target_symbols=target_symbols,
             lookback_sessions=lookback_sessions,
             start_date=start_date,
+            on_file_read=on_file_read,
         )
         if df.empty:
             return df
