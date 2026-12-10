@@ -20,6 +20,14 @@ https://{$OPENQUANT_MCP_PUBLIC_IP} {
 			flush_interval -1
 		}
 	}
+	# Dash uses root-level assets and callback routes even under the page prefix.
+	@dash {
+		path / /dash-financial-report /dash-financial-report/* /_dash-* /_favicon.ico /assets/*
+		not path /assets/plotly.min.js
+	}
+	handle @dash {
+		reverse_proxy 127.0.0.1:80
+	}
 	handle {
 		respond 404
 	}
