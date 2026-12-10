@@ -1,3 +1,7 @@
+/* Dash 兼容约定
+   未标注版本的规则由 Dash 3.x 和 4.x 共用。
+   专用规则和共用声明中的版本专用选择器在各自位置标注。 */
+
 /* ==========================================================================
    1. 主题变量定义 (Theme Variables)
    ========================================================================== */
@@ -299,6 +303,13 @@ li::before {
   transition: all 0.25s ease;
   border-style: none;
   height: 40px;
+}
+
+/* Dash 3.x/4.x 共用 · 抵消 Dash 4.x 标签组件对 .tab 的默认等宽布局。 */
+.navbar > a.tab {
+  flex: 0 0 auto;
+  min-width: auto;
+  background: transparent;
 }
 
 .all-tabs .tab.active .menu-name {
@@ -636,13 +647,137 @@ legend {
   margin-bottom: 1px;
   font-weight: 300;
 }
-.backtest_fst_label{
-  margin-left: 2px;
-  margin-right: 5px;
-}
 .label_text{
   /* color: #666; */
   font-weight: 600;
+}
+
+.backtest-controls {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  column-gap: 1.4rem;
+}
+
+.backtest-controls > div {
+  display: flex;
+  align-items: center;
+  column-gap: 0.6rem;
+}
+
+.backtest-controls > div > label {
+  flex: none;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.backtest-market-control {
+  flex: none;
+}
+
+#backtest-market {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 1.2rem;
+  margin: 0;
+}
+
+#backtest-market label {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-color);
+  font: inherit;
+  white-space: nowrap;
+}
+
+/* Dash 4.x 专用 · 对齐 RadioItems 在 4.x 新增的圆点包装层。 */
+#backtest-market .dash-options-list-option-wrapper {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Dash 4.x 专用 · 新版选项文字节点使用页面主题色，覆盖组件默认文字色。 */
+#backtest-market .dash-options-list-option-text {
+  color: var(--text-color);
+}
+
+#backtest-market input[type="radio"] {
+  flex: none;
+  margin: 0 !important;
+}
+
+#backtest-market input[type="radio"]:focus-visible {
+  outline: 1px solid var(--blue-line-color);
+  outline-offset: 2px;
+}
+
+/* 共用层级 · 覆盖 #page-content * 的默认层级，让弹层盖住后面的回测控件。 */
+#page-content .backtest-date-control {
+  --backtest-date-width: 13.2rem;
+  --backtest-calendar-scale: 1;
+  --backtest-calendar-radius: 0.7rem;
+  --backtest-calendar-shadow: var(--report-card-shadow, 0 0.4rem 1.4rem rgb(0 0 0 / 20%));
+  min-width: 0;
+  position: relative;
+  z-index: 1050;
+}
+
+/* 共用日期控件布局 · 3.x 用 #backtest-date 作为外层，4.x 用 .dash-datepicker。 */
+.backtest-date-control > :is(#backtest-date, .dash-datepicker) {
+  flex: 0 1 var(--backtest-date-width);
+  width: var(--backtest-date-width);
+  min-width: 0;
+  margin: 0;
+}
+
+/* Dash 3.x 专用 · react-dates 的容器按共用的日期框宽度伸展。 */
+.backtest-date-control :is(.SingleDatePicker, .SingleDatePickerInput, .DateInput) {
+  width: 100%;
+}
+
+/* 共用缩放 · 仅在宽度小于 550px 时缩小两版日历弹层。 */
+@media (width < 550px) {
+  #page-content .backtest-date-control {
+    --backtest-calendar-scale: 0.7;
+  }
+}
+
+@media (max-width: 550px) {
+  .backtest-controls {
+    column-gap: 0.7rem;
+  }
+
+  .backtest-controls > div {
+    column-gap: 0.4rem;
+  }
+
+  #backtest-market {
+    gap: 0.65rem;
+  }
+
+  #backtest-market label {
+    gap: 0.3rem;
+  }
+
+  #backtest-market input[type="radio"] {
+    width: 1.25rem;
+    height: 1.25rem;
+  }
+
+  #page-content .backtest-date-control {
+    --backtest-date-width: 10.5rem;
+  }
+
+  /* 共用窄屏内边距 · 3.x 的 .DateInput_input 对应 4.x 的 .dash-datepicker-input。 */
+  .backtest-date-control .custom-date-picker :is(.DateInput_input, .dash-datepicker-input) {
+    padding-inline: 0.6rem;
+  }
 }
 
 /* ---settings.pycss定义 */
@@ -705,7 +840,9 @@ legend {
   margin-top: 0.5rem !important;
 }
 
-.custom-grp-input {
+/* 共用 Settings 输入框样式 · 3.x 的自定义类在 input 上，4.x 移到了包装层。
+   下方禁用状态和步进箭头沿用这对选择器。 */
+:is(input.custom-grp-input, .custom-grp-input > .dash-input-element) {
   color-scheme: light dark;
   height: 38px !important;
   line-height: 38px !important;
@@ -724,14 +861,14 @@ legend {
 }
 
 /* 1. 输入框禁用时的背景与浅灰颜色 */
-.custom-grp-input:disabled {
+:is(input.custom-grp-input, .custom-grp-input > .dash-input-element):disabled {
   background-color: var(--gridcolor) !important;
   cursor: not-allowed;
 }
 
 /* 2. 强制数字上下箭头禁用时置灰半透明 */
-.custom-grp-input:disabled::-webkit-inner-spin-button,
-.custom-grp-input:disabled::-webkit-outer-spin-button {
+:is(input.custom-grp-input, .custom-grp-input > .dash-input-element):disabled::-webkit-inner-spin-button,
+:is(input.custom-grp-input, .custom-grp-input > .dash-input-element):disabled::-webkit-outer-spin-button {
   opacity: 0.3 !important;
   filter: grayscale(100%);
 }
@@ -763,6 +900,7 @@ legend {
 }
 
 #page-content .chart-container .earnings-trend-select-overlay,
+/* Dash 3.x 专用选择器 · 旧版 React Select 的选项节点。 */
 #page-content .chart-container .earnings-trend-select-overlay .Select-option {
   font-size: clamp(1.05rem, 2.5cqw, 1.5rem) !important;
   font-weight: 300 !important;
@@ -898,7 +1036,8 @@ a:active { color: var(--text-color); text-decoration: underline; }
   border-radius: 2px !important;
 }
 
-.custom-input {
+/* 共用输入框样式 · 3.x 直接匹配 input，4.x 匹配包装层内的 .dash-input-element。 */
+:is(input.custom-input, .custom-input > .dash-input-element) {
   height: 45px !important;
   line-height: 45px;
   /* border-radius: 0 !important; */
@@ -908,6 +1047,32 @@ a:active { color: var(--text-color); text-decoration: underline; }
   padding: 6px 2px !important;
   font-size: 1.2rem;
 }
+
+/* Dash 4.x 专用开始 · 清理新版输入框包装层的默认尺寸、边框和焦点样式。 */
+.dash-input-container:is(.input-box, .custom-input, .custom-grp-input):has(> .dash-input-element) {
+  height: auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.dash-input-container:is(.input-box, .custom-input, .custom-grp-input) > .dash-input-element {
+  width: 100%;
+  min-width: 0;
+}
+
+.dash-input-container.custom-grp-input {
+  width: 100%;
+}
+
+:is(.custom-input, .custom-grp-input) > input.dash-input-element:focus-visible {
+  outline: 1px solid var(--blue-line-color);
+}
+/* Dash 4.x 专用结束。 */
 
 #full-view-link {
   float: right;
@@ -1082,8 +1247,8 @@ a:active { color: var(--text-color); text-decoration: underline; }
    dcc.DatePickerSingle 整合版：输入框 + 彻底透明 + transform 完美等比例缩小
    ========================================================================== */
 
-/* 1. 输入框与外层容器样式 */
-.custom-date-picker .DateInput_input {
+/* 共用日期输入框样式 · 3.x 用 .DateInput_input，4.x 用 .dash-datepicker-input。 */
+.custom-date-picker :is(.DateInput_input, .dash-datepicker-input) {
   height: 38px;
   line-height: 38px;
   font-size: 1.3rem !important;
@@ -1096,23 +1261,221 @@ a:active { color: var(--text-color); text-decoration: underline; }
   background-color: transparent !important;
 }
 
-.custom-date-picker .SingleDatePickerInput {
+/* 共用日期框边框 · 3.x 用 .SingleDatePickerInput，4.x 用 .dash-datepicker-input-wrapper。 */
+.custom-date-picker .SingleDatePickerInput,
+.custom-date-picker.dash-datepicker-input-wrapper {
   border: 1px solid var(--gridcolor);
   background-color: transparent !important;
   border-radius: 7px;
 }
 
+/* Dash 3.x 专用 · react-dates 的输入框内层容器。 */
 .custom-date-picker .SingleDatePickerInput .DateInput {
   background-color: transparent !important;
 }
 
-/* 2. 弹出层基础设置与无损缩放 */
-.custom-date-picker .SingleDatePicker_picker {
+/* Dash 4.x 专用开始 · 新版回测日期框包装层、输入框布局和日历弹层。 */
+.dash-datepicker:has(> #backtest-date-wrapper) {
+  background: transparent;
+}
+
+#backtest-date-wrapper {
+  display: flex;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+}
+
+#backtest-date-wrapper:focus-within {
+  border-color: var(--blue-line-color);
+  outline: 1px solid var(--blue-line-color);
+}
+
+#backtest-date-wrapper > div {
+  width: 100%;
+}
+
+#backtest-date-wrapper > div > #backtest-date {
+  box-sizing: border-box !important;
+  width: 100% !important;
+}
+
+#backtest-date-wrapper .dash-datepicker-caret-icon {
+  display: none;
+}
+
+.backtest-date-control .dash-datepicker-content {
+  width: min(27rem, calc(100vw - 1.6rem));
+  min-width: 0;
+  padding: 0.75rem;
+  /* 按缩小后的布局尺寸计算 Radix 弹层及月份菜单的位置。 */
+  zoom: var(--backtest-calendar-scale);
+  background: var(--background-color);
+  color: var(--text-color);
+  border: 1px solid var(--gridcolor);
+  border-radius: var(--backtest-calendar-radius);
+  box-shadow: var(--backtest-calendar-shadow);
+}
+
+/* 月年控件独立于页面通用输入框和按钮尺寸，保留原生日历的导航行为。 */
+#page-content .backtest-date-control .dash-datepicker-controls {
+  display: grid;
+  grid-template-columns: 2.8rem minmax(0, 1fr) 7.6rem 2.8rem;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 0.6rem;
+}
+
+#page-content .backtest-date-control .dash-datepicker-controls :is(.dash-datepicker-month-nav, .dash-dropdown, .dash-input-stepper) {
+  height: 2.8rem;
+  margin: 0;
+  padding: 0;
+  color: var(--text-color);
+  font-size: 1.2rem;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+#page-content .backtest-date-control .dash-datepicker-month-nav {
+  display: grid;
+  place-items: center;
+  border: 0;
+}
+
+.backtest-date-control .dash-datepicker-controls > div,
+.backtest-date-control .dash-datepicker-controls .dash-dropdown-wrapper {
+  min-width: 0;
+}
+
+.backtest-date-control .dash-datepicker-month-sizer {
+  padding-inline: 0;
+}
+
+.backtest-date-control .dash-datepicker-controls .dash-dropdown-trigger {
+  height: 100%;
+  padding-inline: 0.5rem;
+  gap: 0.3rem;
+}
+
+.backtest-date-control .dash-datepicker-controls .dash-input-container {
+  width: 100%;
+  min-width: 0;
+  height: 2.8rem;
+  margin: 0;
+  border-color: var(--gridcolor);
+  border-radius: 6px;
+  background: transparent;
+}
+
+#page-content .backtest-date-control .dash-datepicker-controls input.dash-input-element {
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 1.15rem;
+  line-height: 1;
+  text-align: center;
+  appearance: textfield;
+}
+
+.backtest-date-control .dash-datepicker-controls input.dash-input-element::-webkit-inner-spin-button,
+.backtest-date-control .dash-datepicker-controls input.dash-input-element::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+
+#page-content .backtest-date-control .dash-datepicker-controls .dash-input-stepper {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 1.7rem;
+  width: 1.7rem;
+  height: 100%;
+  min-width: 0;
+  border: 0;
+}
+
+/* 月份列表打开时允许它覆盖日历网格，并高于日期单元格。 */
+.backtest-date-control .dash-datepicker-content:has(.dash-dropdown[aria-expanded="true"]) {
+  overflow: visible;
+}
+
+#page-content .backtest-date-control .dash-datepicker-controls [data-radix-popper-content-wrapper] {
+  z-index: 2;
+}
+
+.backtest-date-control :is(.dash-datepicker-calendar-wrapper, .dash-datepicker-calendar-container) {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+}
+
+.backtest-date-control .dash-datepicker-calendar {
+  width: 100%;
+  margin: 0;
+  table-layout: fixed;
+  border: 0 !important;
+}
+
+.backtest-date-control .dash-datepicker-calendar tr,
+.backtest-date-control .dash-datepicker-calendar :is(th, td) {
+  background: transparent;
+}
+
+.backtest-date-control .dash-datepicker-calendar :is(th, td) {
+  width: auto;
+  min-width: 0;
+  height: 2.8rem;
+  padding: 0 !important;
+  border: 0 !important;
+  color: var(--text-color);
+  font-size: 1.15rem;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.backtest-date-control .dash-datepicker-calendar-date-outside {
+  opacity: 0.55;
+}
+
+.backtest-date-control .dash-datepicker-calendar :is(td:hover, .dash-datepicker-calendar-date-highlighted) {
+  background: color-mix(in srgb, var(--blue-line-color) 12%, var(--background-color));
+}
+
+.backtest-date-control .dash-datepicker-calendar-date-selected {
+  background: var(--blue-line-color) !important;
+  color: white !important;
+}
+
+@media (max-width: 550px) {
+  .backtest-date-control .dash-datepicker-content {
+    margin-inline: 0.6rem;
+  }
+}
+/* Dash 4.x 专用结束。 */
+
+/* Dash 3.x 专用开始 · react-dates 用固定尺寸渲染，按日期框边缘缩放和定位。 */
+.backtest-date-control .SingleDatePicker_picker {
+  top: calc(100% + 0.5rem) !important;
+  left: 0 !important;
+  right: auto !important;
   background: var(--background-color) !important;
-  z-index: 10000 !important;
-  transform: scale(0.7) translateX(-110px) !important;
+  transform: scale(calc(0.82 * var(--backtest-calendar-scale))) !important;
   transform-origin: top left !important;
   border: 1px solid var(--gridcolor) !important;
+  border-radius: var(--backtest-calendar-radius);
+  box-shadow: var(--backtest-calendar-shadow);
+}
+
+@media (max-width: 550px) {
+  .backtest-date-control .SingleDatePicker_picker {
+    left: auto !important;
+    right: 0 !important;
+    transform-origin: top right !important;
+  }
 }
 
 .custom-date-picker .SingleDatePicker_picker * {
@@ -1126,7 +1489,7 @@ a:active { color: var(--text-color); text-decoration: underline; }
 .custom-date-picker .CalendarDay__valid {
   background: transparent !important;
   color: var(--text-color) !important;
-  border: 1px solid var(--gridcolor) !important;
+  border: 1px solid transparent !important;
 }
 
 .custom-date-picker .CalendarMonth_caption,
@@ -1135,16 +1498,27 @@ a:active { color: var(--text-color); text-decoration: underline; }
   color: var(--text-color) !important;
 }
 
+.backtest-date-control .DayPicker_weekHeader :is(ul, li) {
+  list-style: none;
+}
+
+.backtest-date-control .DayPicker_weekHeader li::before {
+  content: none;
+}
+
+.backtest-date-control .CalendarMonth_table {
+  border: 0 !important;
+}
+
 /* 4. 头部导航与箭头点击修复 */
 .custom-date-picker .DayPickerNavigation {
-  position: relative !important;
-  z-index: 10001 !important;
+  z-index: 2 !important;
 }
 
 .custom-date-picker .DayPickerNavigation_button,
 .custom-date-picker .DayPickerNavigation_button__default {
   position: absolute !important;
-  z-index: 10001 !important;
+  z-index: 2 !important;
   pointer-events: auto !important;
   cursor: pointer !important;
   background: transparent !important;
@@ -1179,6 +1553,7 @@ a:active { color: var(--text-color); text-decoration: underline; }
 .custom-date-picker [class*="DayPickerKeyboardShortcuts"] {
     display: none !important;
 }
+/* Dash 3.x 专用结束。 */
 
 .symbol_summary_box {
     min-height: 45px;
@@ -1243,7 +1618,7 @@ a:active { color: var(--text-color); text-decoration: underline; }
 
 
 
-/* --- 权重滑块核心美化 (RC-Slider) --- */
+/* --- 权重滑块和设置卡片 --- */
 .card-body {
     padding: 0px 10px;
 }
@@ -1256,6 +1631,63 @@ a:active { color: var(--text-color); text-decoration: underline; }
     padding: 0px 5px 5px !important;
 }
 
+/* Dash 4.x 专用开始 · 新版滑块的数字输入、轨道、滑块和刻度。 */
+.weight-slider-primary.dash-slider-container > .dash-range-slider-input {
+    display: none;
+}
+
+.weight-slider-primary .dash-slider-wrapper {
+    width: 100%;
+    min-width: 0;
+}
+
+.weight-slider-primary .dash-slider-root {
+    --Dash-Fill-Interactive-Strong: var(--blue-line-color);
+    height: 14px;
+    padding: 5px 0;
+    align-items: flex-start;
+}
+
+.weight-slider-primary .dash-slider-track {
+    height: 2px;
+    background: var(--gridcolor);
+    touch-action: pan-y;
+}
+
+.weight-slider-primary .dash-slider-range {
+    height: 2px;
+}
+
+.weight-slider-primary .dash-slider-thumb {
+    width: 8px;
+    height: 8px;
+    border: 1px solid var(--gridcolor);
+    background: #fff;
+    box-shadow: none;
+    transform: translateY(-3px);
+    touch-action: pan-y;
+}
+
+.weight-slider-primary .dash-slider-mark {
+    top: 13px;
+    bottom: auto !important;
+    color: var(--text-color);
+    font-size: 1rem;
+    font-weight: 100;
+}
+
+.weight-slider-primary .dash-slider-mark::before {
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    width: 1px;
+    height: 6px;
+    background: var(--text-color);
+    content: "";
+}
+/* Dash 4.x 专用结束。 */
+
+/* Dash 3.x 专用开始 · RC-Slider 的轨道、滑块和刻度。 */
 .weight-slider-primary .rc-slider-track {
     background-color: var(--blue-line-color);
     height: 2px;
@@ -1295,8 +1727,11 @@ a:active { color: var(--text-color); text-decoration: underline; }
     margin-top: -5px;
     font-weight: 100;    
 }
+/* Dash 3.x 专用结束。 */
 
-.rc-slider-tooltip-inner {
+/* 共用滑块提示 · 3.x 用 .rc-slider-tooltip-inner，4.x 用 .dash-slider-tooltip。 */
+.rc-slider-tooltip-inner,
+.weight-slider-primary .dash-slider-tooltip {
     font-size: 1.3rem !important;
     padding: 5px;
     background: var(--background-color);
@@ -1721,6 +2156,32 @@ input[type="radio"]:checked::before {
   text-align: center;
 }
 
+/* Dash 4.x 专用开始 · 用新版 dcc.Input 包装层还原登录框和输入焦点样式。 */
+.login-box:has(> .dash-input-container.input-box) {
+  width: 38.9rem;
+  max-width: 100%;
+}
+
+.login-box > .dash-input-container.input-box {
+  display: inline-flex;
+}
+
+.login-box .input-box > .dash-input-element {
+  height: 38px;
+  padding: 6px 10px;
+  margin: 0;
+  border: 1px solid #d1d1d1;
+  border-radius: 2px;
+  background: white;
+  color: black;
+  font-size: 1.333rem;
+}
+
+.login-box .input-box > .dash-input-element:focus {
+  border-color: #33c3f0;
+}
+/* Dash 4.x 专用结束。 */
+
 .login-button {
   width: 100%;
   padding: 0px;
@@ -1979,34 +2440,41 @@ input[type="radio"]:checked::before {
     font-size: 1.05rem;
   }
 
-  .custom-date-picker .DateInput_input {
+  /* 共用窄屏日期样式 · 3.x 的 .DateInput_input 对应 4.x 的 .dash-datepicker-input。 */
+  .custom-date-picker :is(.DateInput_input, .dash-datepicker-input) {
       height: 30px;
       font-size: 1.05rem !important;
       margin: 0 !important;
       border: 0 !important;
   }
 
+  /* Dash 3.x 专用 · react-dates 的日历单元格。 */
   .custom-date-picker .CalendarDay__default {
       font-size: 1.2rem !important;
   }
 
-  .custom-input{
+  /* 共用窄屏输入样式 · 3.x 直接匹配 input，4.x 匹配包装层内的 .dash-input-element。 */
+  :is(input.custom-input, .custom-input > .dash-input-element) {
     height: 35px !important;
     line-height: 35px !important;
     font-size: 0.95rem !important;
   }
-  .weight-slider-primary .rc-slider-mark-text {
+  /* 共用窄屏刻度 · 3.x 用 .rc-slider-mark-text，4.x 用 .dash-slider-mark。 */
+  .weight-slider-primary :is(.rc-slider-mark-text, .dash-slider-mark) {
     font-size : 0.9rem;
   }
 
-  .rc-slider-tooltip-inner {
+  /* 共用窄屏滑块提示 · 3.x 用 .rc-slider-tooltip-inner，4.x 用 .dash-slider-tooltip。 */
+  .rc-slider-tooltip-inner,
+  .weight-slider-primary .dash-slider-tooltip {
       font-size: 1.05rem !important;
   }
   .grp-label-fixed {
     width: 35% !important;
     min-width: 35% !important;
   }
-  .custom-grp-input {
+  /* 共用窄屏 Settings 输入样式 · 3.x 匹配 input，4.x 匹配包装层内的输入元素。 */
+  :is(input.custom-grp-input, .custom-grp-input > .dash-input-element) {
     height: 30px !important;
     line-height: 30px !important;
     font-size: 1.05rem !important;

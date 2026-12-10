@@ -1,5 +1,9 @@
 /* Report surface styling based on existing theme variables and layout classes.
    Keep chart sizing and the light/dark theme selection in their existing owners. */
+/* Dash 兼容约定
+   未标注版本的规则由 Dash 3.x 和 4.x 共用。
+   专用规则和共用声明中的版本专用选择器在各自位置标注。 */
+
 :root {
   --report-card-shadow: 0 3px 14px rgba(31, 60, 100, 0.08);
   --progress-bar-length: 100%;
@@ -587,8 +591,8 @@
 #page-content input:not([type="checkbox"]):not([type="radio"]):not(.dash-filter input),
 #page-content select,
 #page-content textarea,
-#page-content .Select-control,
-#page-content .DateInput_input,
+#page-content .Select-control,   /* Dash 3.x 专用选择器 */
+#page-content .DateInput_input,  /* Dash 3.x 专用选择器 */
 #page-content .json-preview-box {
   border-color: var(--gridcolor) !important;
   border-radius: 6px;
@@ -921,7 +925,8 @@
   box-sizing: border-box;
 }
 
-#page-content .earnings-trend-select-overlay .Select-control {
+/* 共用下拉框外观 · 3.x 用 .Select-control，4.x 用 button.dash-dropdown。 */
+#page-content .earnings-trend-select-overlay :is(.Select-control, button.dash-dropdown) {
   height: 34px;
   min-height: 34px;
   border: 0 !important;
@@ -931,6 +936,23 @@
   color: var(--text-color) !important;
 }
 
+/* Dash 4.x 专用开始 · 新版触发按钮的尺寸、原生标签隐藏及键盘焦点。 */
+#page-content .earnings-trend-select-overlay button.dash-dropdown {
+  width: 100%;
+  padding: 0;
+  margin: 0;
+}
+
+#page-content .earnings-trend-select-overlay .dash-dropdown-trigger {
+  opacity: 0;
+}
+
+#page-content .earnings-trend-select-overlay .dash-dropdown-wrapper:has(.dash-dropdown-focus-target:focus-visible) > button {
+  outline: 1px solid var(--blue-line-color);
+}
+/* Dash 4.x 专用结束。 */
+
+/* Dash 3.x 专用开始 · 旧版 React Select 的原生标签和输入节点。 */
 #page-content .earnings-trend-select-overlay .Select-multi-value-wrapper {
   height: 32px;
   overflow: hidden;
@@ -942,6 +964,7 @@
 #page-content .earnings-trend-select-overlay .Select-input {
   display: none !important;
 }
+/* Dash 3.x 专用结束。 */
 
 #page-content .earnings-trend-select-overlay > span {
   position: absolute;
@@ -965,6 +988,7 @@
   box-sizing: border-box;
 }
 
+/* Dash 3.x 专用 · 隐藏旧版 React Select 的原生下拉箭头。 */
 #page-content .earnings-trend-select-overlay .Select-arrow-zone {
   display: none !important;
 }
@@ -1031,7 +1055,8 @@
   overflow-wrap: anywhere;
 }
 
-#page-content .earnings-trend-select-overlay .Select-menu-outer {
+/* 共用菜单外观 · 3.x 用 .Select-menu-outer，4.x 用 .dash-dropdown-content。 */
+#page-content .earnings-trend-select-overlay :is(.Select-menu-outer, .dash-dropdown-content) {
   z-index: 30;
   border: 1px solid color-mix(in srgb, var(--gridcolor) 72%, transparent);
   border-radius: 4px;
@@ -1042,6 +1067,33 @@
   max-width: calc(100vw - 24px);
 }
 
+/* Dash 4.x 专用开始 · 新版弹层的尺寸、额外操作、勾选包装层和选项密度。 */
+#page-content .earnings-trend-select-overlay .dash-dropdown-content {
+  --Dash-Stroke-Weak: transparent;
+  min-width: 0;
+  max-height: min(156px, var(--radix-popper-available-height, 156px)) !important;
+}
+
+#page-content .earnings-trend-select-overlay .dash-dropdown-actions {
+  display: none;
+}
+
+#page-content .earnings-trend-select-overlay .dash-dropdown-option .dash-options-list-option-wrapper {
+  display: none;
+}
+
+#page-content .earnings-trend-select-overlay .dash-dropdown-option {
+  min-height: 22px;
+  margin: 0;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-color);
+}
+/* Dash 4.x 专用结束。 */
+
+/* Dash 3.x 专用 · 旧版 React Select 选项的基础样式。 */
 #page-content .earnings-trend-select-overlay .Select-option {
   min-height: 34px;
   padding: 8px 10px;
@@ -1049,12 +1101,13 @@
   color: var(--text-color);
 }
 
-#page-content .earnings-trend-select-overlay .Select-option.is-focused {
+/* 共用焦点和选中颜色 · 3.x 用 .Select-option 的状态类，4.x 用 .dash-dropdown-option 的焦点和 ARIA 状态。 */
+#page-content .earnings-trend-select-overlay :is(.Select-option.is-focused, .dash-dropdown-option:hover, .dash-dropdown-option:focus-visible) {
   background: color-mix(in srgb, var(--blue-line-color) 7%, var(--background-color));
   color: var(--text-color);
 }
 
-#page-content .earnings-trend-select-overlay .Select-option.is-selected {
+#page-content .earnings-trend-select-overlay :is(.Select-option.is-selected, .dash-dropdown-option[aria-selected="true"]) {
   background: color-mix(in srgb, var(--blue-line-color) 10%, var(--background-color));
   color: var(--text-color);
 }

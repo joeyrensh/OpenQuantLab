@@ -1100,7 +1100,7 @@ class BacktestPage:
                         html.Div(
                             [
                                 html.Label(
-                                    "Markets", className="backtest_fst_label label_text"
+                                    "Markets", className="label_text"
                                 ),
                                 dcc.RadioItems(
                                     id="backtest-market",
@@ -1113,12 +1113,7 @@ class BacktestPage:
                                     className="custom-date-picker backtest-label",
                                 ),
                             ],
-                            style={
-                                "display": "inline-flex",
-                                "alignItems": "baseline",
-                                "marginRight": "5px",
-                                "flexShrink": 0,
-                            },
+                            className="backtest-market-control",
                         ),
                         html.Div(
                             [
@@ -1129,23 +1124,12 @@ class BacktestPage:
                                     display_format="YYYY-MM-DD",
                                     placeholder="Select Date",
                                     className="custom-date-picker backtest-label",
-                                    style={
-                                        "width": "auto",
-                                        "minWidth": "120px",
-                                        "marginLeft": "5px",
-                                        "zIndex": 1050,
-                                    },
                                 ),
                             ],
-                            style={
-                                "display": "inline-flex",
-                                "alignItems": "center",
-                                "flexShrink": 0,
-                                "marginLeft": "10px",
-                            },
+                            className="backtest-date-control",
                         ),
                     ],
-                    style={"flexWrap": "nowrap"},
+                    className="backtest-controls",
                 ),
                 # ---------- 新增：股票摘要栏 ----------
                 dbc.Row(
