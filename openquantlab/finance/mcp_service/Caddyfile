@@ -2,6 +2,12 @@
 	admin off
 	auto_https disable_redirects
 	default_sni {$OPENQUANT_MCP_PUBLIC_IP}
+	skip_install_trust
+	pki {
+		ca dash-test {
+			name "OpenQuantLab dash.test CA"
+		}
+	}
 	servers {
 		protocols h1 h2
 	}
@@ -25,6 +31,22 @@ https://{$OPENQUANT_MCP_PUBLIC_IP} {
 		path / /dash-financial-report /dash-financial-report/* /_dash-* /_favicon.ico /assets/*
 		not path /assets/plotly.min.js
 	}
+	handle @dash {
+		reverse_proxy 127.0.0.1:80
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Local DNS alias. The public IP and MCP keep their existing ACME configuration.
+https://dash-test {
+	tls {
+		issuer internal {
+			ca dash-test
+		}
+	}
+	@dash path / /dash-financial-report /dash-financial-report/* /_dash-* /_favicon.ico /assets/*
 	handle @dash {
 		reverse_proxy 127.0.0.1:80
 	}
