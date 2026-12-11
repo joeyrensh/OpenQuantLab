@@ -315,11 +315,12 @@ def request_llm(
     on_text_delta=None,
     on_progress=None,
     on_thinking_delta=None,
+    on_reasoning_summary_delta=None,
 ):
     """Call the configured API and emit available stream events to callbacks."""
     streaming = any(
         callback is not None
-        for callback in (on_text_delta, on_progress, on_thinking_delta)
+        for callback in (on_text_delta, on_progress, on_thinking_delta, on_reasoning_summary_delta)
     )
 
     def emit_progress(message):
@@ -371,6 +372,7 @@ def request_llm(
                 extractor_count = 0
                 reasoning_status_sent = False
                 reasoning_parts_with_text = set()
+                summary_parts_with_text = set()
                 reasoning_items_with_text = set()
                 announced_tool_keys = set()
                 completed_tool_keys = set()
@@ -583,20 +585,24 @@ def request_llm(
                                     if len(valid_urls) > 5:
                                         detail += f" · and {len(valid_urls) - 5} more"
                                 emit_progress(detail)
-                        elif (
-                            item_type == "reasoning"
-                            and tool_key not in reasoning_items_with_text
-                        ):
-                            parts = _field(item, "summary") or _field(item, "content") or []
-                            summary = "\n\n".join(
-                                text
-                                for part in parts
-                                if _field(part, "type") in {"summary_text", "reasoning_text"}
-                                and (text := _field(part, "text"))
-                            )
-                            if summary:
-                                reasoning_items_with_text.add(tool_key)
-                                emit_thinking(summary)
+                        elif item_type == "reasoning":
+                            if on_reasoning_summary_delta:
+                                for index, part in enumerate(_field(item, "summary") or []):
+                                    if _field(part, "type") == "summary_text" and (text := _field(part, "text")):
+                                        if (tool_key, index) not in summary_parts_with_text:
+                                            summary_parts_with_text.add((tool_key, index))
+                                            on_reasoning_summary_delta(("\n\n" if index else "") + str(text))
+                            if tool_key not in reasoning_items_with_text:
+                                parts = _field(item, "summary") or _field(item, "content") or []
+                                summary = "\n\n".join(
+                                    text
+                                    for part in parts
+                                    if _field(part, "type") in {"summary_text", "reasoning_text"}
+                                    and (text := _field(part, "text"))
+                                )
+                                if summary:
+                                    reasoning_items_with_text.add(tool_key)
+                                    emit_thinking(summary)
                         elif item_type and item_type.endswith("_call"):
                             if tool_key is None or tool_key not in completed_tool_keys:
                                 if tool_key is not None:
@@ -668,6 +674,11 @@ def request_llm(
                         )
                         reasoning_key = (tool_key, part_index)
                         delta = _field(event, "delta") or _field(event, "text") or ""
+                        if on_reasoning_summary_delta and delta and event_type.startswith("response.reasoning_summary_text."):
+                            if event_type.endswith(".delta") or reasoning_key not in summary_parts_with_text:
+                                separator = "\n\n" if part_index and reasoning_key not in summary_parts_with_text else ""
+                                summary_parts_with_text.add(reasoning_key)
+                                on_reasoning_summary_delta(separator + str(delta))
                         if delta and (
                             event_type.endswith(".delta")
                             or reasoning_key not in reasoning_parts_with_text
@@ -695,6 +706,12 @@ def request_llm(
                                 or (delta if isinstance(delta, str) else "")
                             )
                             if thinking_delta:
+                                if on_reasoning_summary_delta and delta_type == "reasoning_summary_text":
+                                    part_index = _field(event, "summary_index", 0)
+                                    summary_key = (tool_key, part_index)
+                                    separator = "\n\n" if part_index and summary_key not in summary_parts_with_text else ""
+                                    summary_parts_with_text.add(summary_key)
+                                    on_reasoning_summary_delta(separator + str(thinking_delta))
                                 reasoning_parts_with_text.add((tool_key, 0))
                                 reasoning_items_with_text.add(tool_key)
                                 emit_thinking(thinking_delta)

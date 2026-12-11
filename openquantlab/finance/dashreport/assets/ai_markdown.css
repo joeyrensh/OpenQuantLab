@@ -5,8 +5,9 @@
     --kpi-background: var(--background);
     --gridcolor: var(--line);
     --blue-line-color: var(--focus);
-    --ai-summary-font-size: 1.3rem;
-    --ai-summary-code-font-size: 1.15rem;
+    --ai-summary-font-size: 1rem;
+    --ai-summary-code-font-size: 0.875rem;
+    line-height: 1.55;
 }
 
 #chat .ai-summary-response .analysis-math {
@@ -159,8 +160,8 @@
 @media (max-width: 550px),
        (max-device-width: 550px) and (orientation: portrait) {
   #chat .ai-summary-response {
-    --ai-summary-font-size: 1.05rem;
-    --ai-summary-code-font-size: 0.95rem;
+    --ai-summary-font-size: 0.95rem;
+    --ai-summary-code-font-size: 0.82rem;
   }
 
   :is(#page-content, #chat) .ai-summary-response h1,
@@ -183,4 +184,47 @@
     overflow-wrap: anywhere;
     word-break: break-word;
   }
+}
+
+/* The chat uses smaller headings and lets wider tables scroll locally. */
+#chat .ai-summary-response :is(h1, h2) {
+    font-size: 1.22rem;
+    line-height: 1.35;
+}
+
+#chat .ai-summary-response :is(h3, h4, h5, h6) {
+    font-size: 1.05rem;
+    line-height: 1.4;
+}
+
+#chat .ai-summary-response .analysis-table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+    margin-block: 0.55rem;
+}
+
+#chat .ai-summary-response table {
+    table-layout: auto;
+    max-width: none;
+    font-size: 0.9rem;
+    line-height: 1.4;
+}
+
+#chat .ai-summary-response :is(th, td) {
+    white-space: normal;
+    overflow-wrap: normal;
+    padding: 0.32rem 0.48rem;
+}
+
+#chat .ai-summary-response .analysis-number {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 550px),
+       (max-device-width: 550px) and (orientation: portrait) {
+  #chat .ai-summary-response :is(h1, h2) { font-size: 1.12rem; }
+  #chat .ai-summary-response table { font-size: 0.875rem; }
+  #chat .ai-summary-response [data-wide] table { min-width: 36rem; }
+  #chat .ai-summary-response :is(th, td) { padding: 0.25rem 0.35rem; }
 }

@@ -27,8 +27,7 @@ class Jobs:
         path = self.directory / f"{job_id}.json"
         state = {"job_id": job_id, "kind": kind, "owner": owner, "status": "queued",
                  "progress": [], "instance": self.instance}
-        preview = ""
-        last_preview_at = 0
+        last_stream_at = {}
 
         def publish():
             pending = path.with_suffix(".tmp")
@@ -40,23 +39,33 @@ class Jobs:
                 state["progress"] = (state["progress"] + [str(message)[:1200]])[-30:]
                 publish()
 
+        def publish_stream(channel, *, full=False):
+            now = time.monotonic()
+            if full or now - last_stream_at.get(channel, 0) >= 0.35:
+                publish()
+                last_stream_at[channel] = now
+
         def text_delta(delta):
-            nonlocal preview, last_preview_at
+            preview = state.get("analysis_preview", "")
             if not delta or len(preview) >= 16_000:
                 return
             preview = (preview + delta)[:16_000]
-            now = time.monotonic()
-            if now - last_preview_at >= 0.35 or len(preview) == 16_000:
-                state["analysis_preview"] = preview
-                publish()
-                last_preview_at = now
+            state["analysis_preview"] = preview
+            publish_stream("preview", full=len(preview) == 16_000)
+
+        def reasoning_delta(phase, delta):
+            if not delta:
+                return
+            summaries = state.setdefault("analysis_reasoning", {})
+            summaries[phase] = (summaries.get(phase, "") + delta)[-4_000:]
+            publish_stream(phase)
 
         def run():
             try:
                 state["status"] = "running"
                 publish()
                 state["result"] = (
-                    operation(job_id, progress, text_delta) if stream_output else operation(job_id, progress)
+                    operation(job_id, progress, text_delta, reasoning_delta) if stream_output else operation(job_id, progress)
                 )
                 state["status"] = "done"
             except Exception as exc:
@@ -66,6 +75,7 @@ class Jobs:
             finally:
                 try:
                     state.pop("analysis_preview", None)
+                    state.pop("analysis_reasoning", None)
                     publish()
                 finally:
                     self.slots[kind].release()

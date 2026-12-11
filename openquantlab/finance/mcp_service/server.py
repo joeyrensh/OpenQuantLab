@@ -24,7 +24,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, HTMLResponse, Response
 
 from finance import FINANCE_ROOT
-from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX
+from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
 import operations as ops
@@ -400,7 +400,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
     if kind == "custom_query" and (not prompt or len(prompt) > 8000):
         raise ValueError("Custom Query needs a prompt between 1 and 8,000 characters")
 
-    def execute(job_id, progress, text_delta):
+    def execute(job_id, progress, text_delta, reasoning_delta):
         from finance.utility.llm_client import get_llm_settings, load_llm_prompt, request_llm
 
         def omit_reasoning(_):
@@ -410,6 +410,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
             answer = request_llm(
                 get_llm_settings("stock_analysis"), load_llm_prompt("stock_analysis", symbol=selected),
                 on_text_delta=text_delta, on_progress=progress, on_thinking_delta=omit_reasoning,
+                on_reasoning_summary_delta=lambda delta: reasoning_delta("answer", delta),
             )
         else:
             from finance.utility.custom_query import run_custom_query
@@ -417,6 +418,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
             answer = run_custom_query(
                 prompt, page=view, selected_symbol=selected, query_context=context,
                 on_text_delta=text_delta, on_progress=progress, on_thinking_delta=omit_reasoning,
+                on_reasoning_summary_delta=reasoning_delta,
             )
         return {"analysis": answer, "view": view, "symbol": selected or None, "run_id": run_id}
 
@@ -440,6 +442,7 @@ async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False) ->
     step = 0
     previous = []
     previous_preview = ""
+    previous_reasoning = {}
     async with aclosing(JOBS.watch(job_id, admin().name)) as states:
         async for state in states:
             messages = state.get("progress", [])
@@ -457,6 +460,11 @@ async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False) ->
                 step += 1
                 await ctx.report_progress(step, message=ANALYSIS_PREVIEW_PREFIX + preview)
                 previous_preview = preview
+            reasoning = state.get("analysis_reasoning", {})
+            if stream_analysis and reasoning and reasoning != previous_reasoning:
+                step += 1
+                await ctx.report_progress(step, message=ANALYSIS_REASONING_PREFIX + json.dumps(reasoning, ensure_ascii=False))
+                previous_reasoning = reasoning
             if state.get("status") not in ("queued", "running"):
                 return state
     raise RuntimeError("Job ended without a terminal state")

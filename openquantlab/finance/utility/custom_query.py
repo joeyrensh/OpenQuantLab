@@ -2689,6 +2689,7 @@ def run_custom_query(
     on_text_delta=None,
     on_progress=None,
     on_thinking_delta=None,
+    on_reasoning_summary_delta=None,
 ):
     """Plan a local query, retrieve only approved datasets, then ask the LLM to explain."""
     query_context = query_context if isinstance(query_context, dict) else {}
@@ -2747,6 +2748,12 @@ def run_custom_query(
             delta = f"\n\n**Answer model**\n\n{delta}"
         on_thinking_delta(delta)
 
+    def planning_summary(delta):
+        on_reasoning_summary_delta("planner", delta)
+
+    def answer_summary(delta):
+        on_reasoning_summary_delta("answer", delta)
+
     try:
         planner_prompt = load_llm_prompt(
             "custom_query_plan", query=query, page_context=page_context
@@ -2756,6 +2763,7 @@ def run_custom_query(
             planner_prompt,
             on_progress=report_planning_event if on_progress else None,
             on_thinking_delta=report_planning_reasoning if on_thinking_delta else None,
+            on_reasoning_summary_delta=planning_summary if on_reasoning_summary_delta else None,
         )
         plan = _parse_plan(
             raw_plan,
@@ -3011,4 +3019,5 @@ def run_custom_query(
         on_text_delta=on_text_delta,
         on_progress=report_answer_event if on_progress else None,
         on_thinking_delta=report_answer_reasoning if on_thinking_delta else None,
+        on_reasoning_summary_delta=answer_summary if on_reasoning_summary_delta else None,
     )

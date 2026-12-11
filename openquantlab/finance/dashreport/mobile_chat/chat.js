@@ -64,6 +64,21 @@
     window.MathJax?.typesetClear?.([element]);
     if (typeof html === "string") element.innerHTML = html;
     else element.textContent = text;
+    for (const table of element.querySelectorAll("table")) {
+      const wrapper = node("div");
+      wrapper.className = "analysis-table-scroll";
+      wrapper.tabIndex = 0;
+      wrapper.setAttribute("role", "region");
+      wrapper.setAttribute("aria-label", "Analysis table");
+      if (table.rows[0]?.cells.length >= 5) wrapper.dataset.wide = "";
+      table.replaceWith(wrapper);
+      wrapper.append(table);
+      for (const value of table.querySelectorAll("td strong")) {
+        if (/^[+\-−]?\d[\d,.]*(?:[%‰x])?$/.test(value.textContent.trim())) {
+          value.classList.add("analysis-number");
+        }
+      }
+    }
     if (!element.querySelector(".analysis-math")) return;
     mathQueue = mathQueue.then(async () => {
       const math = await loadMathJax();
@@ -263,18 +278,52 @@
     const parent = card("Task progress");
     node("p", jobId, parent).className = "task-id";
     const current = node("p", "Connecting…", parent);
-    const progress = node("ul", undefined, parent);
+    const activity = node("details", undefined, parent);
+    activity.className = "task-activity";
+    activity.open = true;
+    node("summary", "Activity", activity);
+    const feed = node("div", undefined, activity);
+    feed.className = "task-activity-scroll";
+    feed.tabIndex = 0;
+    feed.setAttribute("role", "region");
+    feed.setAttribute("aria-label", "Task activity");
+    feed.setAttribute("aria-live", "off");
+    const progress = node("ul", undefined, feed);
+    const reasoning = node("div", undefined, feed);
+    const reasoningPanels = new Map();
     const summary = node("div", undefined, parent);
-    const analysisPreview = node("div", undefined, summary);
+    const analysisPreview = node("div", undefined, feed);
     analysisPreview.hidden = true;
     node("h2", "Answer in progress", analysisPreview);
     const analysisText = node("div", undefined, analysisPreview);
     analysisText.className = "ai-summary-response";
     const charts = node("div", undefined, messages);
     const shown = new Set();
+    let followActivity = true;
+    feed.addEventListener("scroll", () => {
+      followActivity = feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 24;
+    }, {passive: true});
+    function scrollActivity() {
+      if (followActivity) feed.scrollTop = feed.scrollHeight;
+    }
     function updateAnalysisPreview(text, html) {
       renderMarkdown(analysisText, text, html);
       analysisPreview.hidden = !text;
+      scrollActivity();
+    }
+    function updateReasoning(summaries) {
+      for (const [key, title] of [["planner", "Query planner summary"], ["answer", "Analysis reasoning summary"]]) {
+        const text = summaries[key];
+        if (typeof text !== "string" || !text) continue;
+        if (!reasoningPanels.has(key)) {
+          const section = node("section", undefined, reasoning);
+          section.className = "task-reasoning";
+          node("h3", title, section);
+          reasoningPanels.set(key, node("p", undefined, section));
+        }
+        reasoningPanels.get(key).textContent = text;
+      }
+      scrollActivity();
     }
     function render(data, isFinal = false) {
       const labels = {queued: "Queued", running: "Running", charting: "Backtest complete. Preparing charts…",
@@ -283,6 +332,7 @@
       for (const message of Array.isArray(data.progress) ? data.progress : [data.progress]) {
         if (message) add(message);
       }
+      if (data.analysis_reasoning) updateReasoning(data.analysis_reasoning);
       if (isFinal || data.analysis_preview) {
         updateAnalysisPreview(isFinal ? "" : data.analysis_preview, isFinal ? undefined : data.analysis_preview_html);
       }
@@ -312,6 +362,11 @@
       if (!shown.has(message)) {
         shown.add(message);
         node("li", message, progress);
+        if (progress.childElementCount > 80) {
+          shown.delete(progress.firstChild.textContent);
+          progress.firstChild.remove();
+        }
+        scrollActivity();
       }
     }
     function finish() {
@@ -328,6 +383,7 @@
       const data = JSON.parse(event.data);
       updateAnalysisPreview(data.text, data.html);
     });
+    stream.addEventListener("analysis_reasoning", event => updateReasoning(JSON.parse(event.data)));
     stream.addEventListener("tool", event => {
       const message = toolMessage(JSON.parse(event.data));
       if (message) add(message);

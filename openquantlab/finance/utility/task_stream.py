@@ -6,6 +6,7 @@ from contextlib import aclosing
 from watchfiles import awatch
 
 ANALYSIS_PREVIEW_PREFIX = "openquantlab:analysis-preview:"
+ANALYSIS_REASONING_PREFIX = "openquantlab:analysis-reasoning:"
 
 
 async def stream_state(directory, read, *, active, matches):

@@ -4,7 +4,7 @@ Quantitative research, stock backtesting, and portfolio analytics for **China A-
 
 [Features](#features) · [Quick start](#quick-start) · [Built-in AI analysis](#built-in-ai-analysis) · [Strategy Assistant](#strategy-assistant) · [MCP service](#mcp-service) · [简体中文](#简体中文)
 
-![OpenQuantLab dashboard showing portfolio metrics and strategy charts](screenshots/dashboard-dark.png)
+![Dashboard Dark](screenshots/dashboard-dark.png)
 
 ## Features
 
@@ -19,9 +19,17 @@ Quantitative research, stock backtesting, and portfolio analytics for **China A-
 <details>
 <summary>Backtest, AI analysis, and settings screenshots</summary>
 
-| Backtest | AI analysis | Settings |
-| --- | --- | --- |
-| [Light](screenshots/backtest-light.png) · [Dark](screenshots/backtest-dark.png) | [Light](screenshots/summary-light.png) · [Dark](screenshots/summary-dark.png) | [Light](screenshots/settings-light.png) · [Dark](screenshots/settings-dark.png) |
+![Backtest Light](screenshots/backtest-light.png)
+
+![Backtest Dark](screenshots/backtest-dark.png)
+
+![AI Analysis Light](screenshots/summary-light.png)
+
+![AI Analysis Dark](screenshots/summary-dark.png)
+
+![Settings Light](screenshots/settings-light.png)
+
+![Settings Dark](screenshots/settings-dark.png)
 
 </details>
 
@@ -71,9 +79,9 @@ Prompts and presets live in [`conf/prompts/`](conf/prompts/). Set `dash.show_ful
 
 Open `/dash-financial-report/chat` on your Dash HTTPS URL and sign in with your existing Dash account. The desktop and mobile chat follows your device's light or dark theme. The Dash server connects to MCP using server-side credentials.
 
-| Light theme | Dark theme |
-| --- | --- |
-| ![Strategy Assistant sign-in in light mode](screenshots/chat-light.png) | ![Strategy Assistant sign-in in dark mode](screenshots/chat-dark.png) |
+![Strategy Assistant Light](screenshots/chat-light.png)
+
+![Strategy Assistant Dark](screenshots/chat-dark.png)
 
 - **Member** can query strategies and holdings, view interactive charts and settings, and submit backtests after confirmation.
 - **Superadmin** can also run stock AI Analysis and built-in or custom queries, save settings, change schedules, and rerun configured jobs. A schedule change updates both the active settings JSON and the matching crontab entry after confirmation.

@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.pages.cron_manager import CronManager
 from finance.utility.llm_client import configure_structured_output, get_llm_settings, request_llm
-from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX
+from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
 
 PREFIX = "/dash-financial-report/chat"
 ASSETS = Path(__file__).with_name("mobile_chat")
@@ -169,9 +169,13 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
         event["chart"] = " ".join(str(arguments[key]) for key in ("symbol", "kind") if arguments.get(key))
 
     async def progress(current, total, message):
-        if name == "watch_job" and isinstance(message, str) and message.startswith(ANALYSIS_PREVIEW_PREFIX):
-            await emit("analysis_preview", {"text": message.removeprefix(ANALYSIS_PREVIEW_PREFIX)})
-            return
+        if name == "watch_job" and (arguments or {}).get("stream_analysis") and isinstance(message, str):
+            if message.startswith(ANALYSIS_PREVIEW_PREFIX):
+                await emit("analysis_preview", {"text": message.removeprefix(ANALYSIS_PREVIEW_PREFIX)})
+                return
+            if message.startswith(ANALYSIS_REASONING_PREFIX):
+                await emit("analysis_reasoning", json.loads(message.removeprefix(ANALYSIS_REASONING_PREFIX)))
+                return
         await emit("tool", {
             **event, "phase": "progress", "current": current,
             "total": total, "message": message,

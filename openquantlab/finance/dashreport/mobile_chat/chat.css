@@ -107,6 +107,37 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
 #composer button { flex: none; white-space: nowrap; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
-.analysis-text { font: inherit; margin-bottom: 0; }
+.task-activity {
+  margin-block: .5rem .85rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  background: var(--background);
+}
+.task-activity > summary {
+  padding: .45rem .65rem;
+  font-size: .875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.task-activity-scroll {
+  max-block-size: min(18rem, 45vh);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: .5rem .65rem;
+}
+.task-activity-scroll ul {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  font-size: .82rem;
+  color: var(--muted);
+}
+.task-activity-scroll li + li { margin-top: .2rem; }
+.task-reasoning {
+  margin-block: .55rem;
+  padding-inline-start: .6rem;
+  border-inline-start: 2px solid var(--line);
+}
+.task-reasoning h3 { margin: 0 0 .2rem; font-size: .85rem; }
+.task-reasoning p { margin: 0; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .message li, .task-id { overflow-wrap: anywhere; }
