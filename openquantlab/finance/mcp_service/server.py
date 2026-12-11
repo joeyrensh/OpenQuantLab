@@ -25,6 +25,7 @@ from starlette.responses import FileResponse, HTMLResponse, Response
 
 from finance import FINANCE_ROOT
 from finance.utility.fileinfo import FileInfo
+from finance.utility.strategy_query import StrategyQuery, execute_strategy_query, query_field_catalog
 from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
@@ -123,8 +124,8 @@ for mcp in (user_server, admin_server):
 
 @public_tool()
 def list_views() -> dict[str, Any]:
-    """List strategy pages and their available charts and tables."""
-    return ops.chart_views()
+    """List strategy pages, their available charts and tables, and their queryable fields."""
+    return {**ops.chart_views(), "query_fields": query_field_catalog()}
 
 
 @public_tool()
@@ -146,6 +147,21 @@ def query_table(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"],
     Dynamic views only support detail. For market-wide ETF/name lookup use search_instruments.
     """
     return ops.table_rows(view, table, symbol, industry, offset, limit)
+
+
+@public_tool()
+def query_strategy_data(query: StrategyQuery, offset: int = 0, limit: int = 10) -> CallToolResult:
+    """Run a read-only table or industry-members pipeline with filtering, sorting, top N and COUNT.
+
+    References take a field from an earlier 1-based step. For the leading industry use
+    category (view=null for the query's page), sort IDX ascending, top 1, then industry_members with that step's IND.
+    Industry scope market returns mapped equities; holdings restricts to the selected strategy.
+    """
+    try:
+        data = execute_strategy_query(query, tables=ops.TABLES, get_dashboard=ops.dashboard, offset=offset, limit=limit)
+    except ValueError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
+    return CallToolResult(content=[TextContent(type="text", text=f"{data['total']} rows")], structuredContent=data)
 
 
 @public_tool()
@@ -414,9 +430,11 @@ def list_analysis_presets() -> dict[str, Any]:
 @admin_server.tool(annotations=WRITE)
 def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                     symbol: str | None = None, prompt: str | None = None,
-                    preset: str | None = None, run_id: str | None = None) -> dict[str, Any]:
+                    preset: str | None = None, run_id: str | None = None,
+                    local_query: StrategyQuery | None = None, year_return: bool = False) -> dict[str, Any]:
     """SUPERADMIN. Run the exact Dash AI Analysis or Custom Query backend asynchronously.
     For page holdings questions, name the holdings in your prompt. For backtest context, pass run_id.
+    Custom Query can include a validated local_query or a selected stock's adjusted rolling-year return.
     """
     identity = admin()
     context = None
@@ -440,6 +458,10 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         prompt = common_prompt_for_value(preset)
     if kind == "custom_query" and (not prompt or len(prompt) > 8000):
         raise ValueError("Custom Query needs a prompt between 1 and 8,000 characters")
+    if (local_query or year_return) and (kind != "custom_query" or view == "backtest"):
+        raise ValueError("Local research inputs require a strategy-page Custom Query.")
+    if year_return and not selected:
+        raise ValueError("Choose one stock for the rolling-year price return.")
 
     def execute(job_id, progress, text_delta, reasoning_delta):
         from finance.utility.llm_client import get_llm_settings, load_llm_prompt, request_llm
@@ -447,6 +469,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         def omit_reasoning(_):
             return None
 
+        analysis_context = context
         if kind == "stock_analysis":
             answer = request_llm(
                 get_llm_settings("stock_analysis"), load_llm_prompt("stock_analysis", symbol=selected),
@@ -456,12 +479,23 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         else:
             from finance.utility.custom_query import run_custom_query
 
+            if local_query or year_return:
+                analysis_context = {"year_return": year_return}
+                if local_query:
+                    progress("Loading verified strategy query results…")
+                    analysis_context["strategy_query"] = execute_strategy_query(
+                        local_query, tables=ops.TABLES, get_dashboard=ops.dashboard, limit=25,
+                    )
             answer = run_custom_query(
-                prompt, page=view, selected_symbol=selected, query_context=context,
+                prompt, page=view, selected_symbol=selected, query_context=analysis_context,
                 on_text_delta=text_delta, on_progress=progress, on_thinking_delta=omit_reasoning,
                 on_reasoning_summary_delta=reasoning_delta,
             )
-        return {"analysis": answer, "view": view, "symbol": selected or None, "run_id": run_id}
+        result = {"analysis": answer, "view": view, "symbol": selected or None, "run_id": run_id}
+        if local_query:
+            result["local_data"] = analysis_context["strategy_query"]
+            result["local_query"] = local_query.model_dump()
+        return result
 
     return JOBS.start("analysis", identity.name, execute, stream_output=True)
 

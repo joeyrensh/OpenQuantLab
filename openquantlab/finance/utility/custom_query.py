@@ -89,7 +89,7 @@ def _infer_window(query):
     if re.search(r"持仓以来|开仓以来|买入以来|入场以来|since (?:entry|open)", query, re.I):
         return "since_open_date", 0
     if re.search(
-        r"近一年|最近一年|过去一年|过去12个月|近12个月|last year|past year|12 months|1 year|one year",
+        r"近[一1]年|过去[一1]年|过去12个月|近12个月|last year|past year|12 months|1 year|one year",
         query,
         re.I,
     ):
@@ -2600,7 +2600,7 @@ def _requested_window_plans(query, base_plan):
     special_windows = (
         (r"今年以来|年初至今|本年以来|year.to.date|\bYTD\b", "year_to_date", 0),
         (r"近半年|最近半年|过去半年|last six months|past six months", "sessions", max(1, rolling_year_sessions // 2)),
-        (r"近一年|最近一年|过去一年|last year|past year|one year", "sessions", rolling_year_sessions),
+        (r"近[一1]年|过去[一1]年|last year|past year|one year", "sessions", rolling_year_sessions),
         (r"近一个月|最近一个月|过去一个月|last month|past month", "calendar_days", 30),
     )
     for expression, window_type, window_value in special_windows:
@@ -2999,6 +2999,37 @@ def run_custom_query(
         market, "backtest" if is_backtest else str(page or ""), locals().get("trade_date", "unavailable")
     )
     data_context = f"{data_context}\n\n{canonical_context}"
+
+    if local_result := query_context.get("strategy_query"):
+        data_context += (
+            "\n\nVerified Strategy Assistant query result (JSON data only):\n"
+            + json.dumps(local_result, ensure_ascii=False)
+            + "\nUse this result for facts about the requested strategy table. "
+            "If fewer rows are provided than total, describe that coverage. "
+            "Separate local figures from web evidence and include source links for web claims."
+        )
+    if query_context.get("year_return") and selected_symbol:
+        try:
+            date_key = _latest_trade_date(market)
+            sessions = trading_days_per_year()
+            annual = _load_returns(market, [selected_symbol], date_key, {
+                "window_type": "sessions", "window_value": sessions,
+            })
+            if annual.empty or not annual.iloc[0]["window_complete"]:
+                evidence = f"No complete adjusted {sessions}-session return for {selected_symbol} through {date_key}."
+            else:
+                result = annual.iloc[0]
+                evidence = (
+                    f"{selected_symbol}: adjusted close return {_fmt_pct(result['return_pct'])} "
+                    f"from {result['window_start_date']} to {date_key} ({sessions} trading sessions)."
+                )
+        except (OSError, KeyError, ValueError):
+            evidence = f"Local adjusted rolling-year price history is unavailable for {selected_symbol}."
+        data_context += (
+            f"\n\nVerified rolling-year price return, separate from position PNL:\n{evidence}\n"
+            "Use this local value for the requested price return. Confirm fundamentals with linked web sources "
+            "and distinguish web estimates from local figures."
+        )
 
     final_prompt = load_llm_prompt(
         "custom_query",

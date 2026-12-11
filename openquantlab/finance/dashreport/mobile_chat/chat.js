@@ -265,17 +265,33 @@
   }
 
   function showPagedTable(parent, tool, initial, pagination) {
-    const source = tool === "search_instruments" ? node("p", undefined, parent) : null;
+    const source = ["search_instruments", "query_strategy_data"].includes(tool) ? node("p", undefined, parent) : null;
     if (source) source.className = "query-table-caption";
     const content = node("div", undefined, parent);
     let data = initial;
 
     function render() {
       content.replaceChildren();
-      if (source) {
+      if (tool === "search_instruments") {
         source.textContent = data.as_of ? `“${data.query}” · Market data as of ${data.as_of}`
           : "No local market data are available.";
         if (!data.as_of) return;
+      } else if (source) {
+        const labels = (data.industries || []).map(name =>
+          data.industry_ranks?.[name] ? `#${data.industry_ranks[name]} ${name}` : name);
+        if (data.scope) labels.push(data.scope === "market" ? "Market constituents" : "Strategy holdings");
+        if (data.market_as_of) labels.push(`Prices ${data.market_as_of} (${data.currency})`);
+        if (data.scope === "market" && data.held_count != null) labels.push(`${data.held_count} held`);
+        if (data.holdings_available === false) labels.push("Holdings data unavailable");
+        if (data.as_of) labels.push(`Strategy ${data.as_of}`);
+        if (data.ranking_view && data.ranking_view !== data.view && data.ranking_as_of) {
+          labels.push(`${viewLabels[data.ranking_view]} ranking ${data.ranking_as_of}`);
+        }
+        if (data.holdings_view && data.holdings_view !== data.view && data.holdings_as_of) {
+          labels.push(`${viewLabels[data.holdings_view]} holdings ${data.holdings_as_of}`);
+        }
+        source.textContent = labels.join(" · ");
+        source.hidden = !labels.length;
       }
       showQueryTable(content, data);
     }
@@ -317,6 +333,11 @@
   }
 
   function showResult({tool, data, title, pagination}, container = messages) {
+    if (tool === "query_strategy_data") {
+      const parent = card(`${viewLabels[data.view]} · ${title || "Data query"}`, false, container);
+      showPagedTable(parent, tool, data, pagination);
+      return;
+    }
     if (tool === "chart_error") {
       card(`${viewLabels[data.view]} · Could not load ${chartLabels[data.kind] || data.kind}`, false, container);
       return;
@@ -514,6 +535,10 @@
         const answer = node("div", undefined, summary);
         answer.className = "ai-summary-response";
         renderMarkdown(answer, data.result.analysis, data.result.analysis_html);
+        if (data.result.local_data && data.result.local_query) {
+          showResult({tool: "query_strategy_data", data: data.result.local_data, title: "Analysis data",
+            pagination: {query: data.result.local_query, limit: 25}}, summary);
+        }
       } else if (isFinal && data.result) {
         details(summary, "Task result", data.result);
       }
@@ -618,6 +643,8 @@
       const rows = [
         ["View", preview.view], ["Type", preview.kind === "stock_analysis" ? "Stock analysis" : "Custom query"],
         ["Symbols", preview.symbol], ["Preset", preview.preset], ["Custom question", preview.prompt],
+        ["Strategy data", preview.local_data_count == null ? null : `${preview.local_data_count} matching records`],
+        ["Price history", preview.year_return ? "Adjusted rolling-year return" : null],
         ["Run ID", preview.run_id],
       ].filter(([, value]) => value);
       table(parent, ["Analysis parameters", "Value"], rows);

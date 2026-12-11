@@ -26,6 +26,10 @@ from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.pages.cron_manager import CronManager
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
 from finance.utility.llm_client import configure_structured_output, get_llm_settings, request_llm
+from finance.utility.strategy_query import (
+    QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
+    query_field_catalog, validate_query_fields,
+)
 from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
 
 PREFIX = "/dash-financial-report/chat"
@@ -35,7 +39,7 @@ CHAT_ASSETS["ai_markdown.css"] = ASSETS.parent / "assets" / "ai_markdown.css"
 MATHJAX_ASSETS = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/"
 READ = {
     "get_dashboard", "query_table", "get_chart", "get_settings", "list_views",
-    "list_backtest_candidates", "get_backtest", "watch_backtest", "search_instruments",
+    "list_backtest_candidates", "get_backtest", "watch_backtest", "search_instruments", "query_strategy_data",
 }
 BACKTEST = "submit_backtest"
 ANALYSIS = "submit_analysis"
@@ -101,10 +105,6 @@ CN_BACKTEST_TARGET = re.compile(
 LOG = logging.getLogger(__name__)
 
 
-StrategyView = Literal["cn", "us", "cn_dynamic", "us_dynamic"]
-StrategyTable = Literal["category", "detail", "detail_short", "cn_etf"]
-
-
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=1500)
@@ -157,10 +157,30 @@ class StrategyChartsIntent(BaseModel):
     view: StrategyView | None
 
 
+class ComposedQueryIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Literal["composed_query"]
+    view: StrategyView | None
+    steps: list[QueryStep]
+    limit: int | None
+
+
+class StrategyResearchIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Literal["strategy_research"]
+    view: StrategyView | None
+    symbol: str | None
+    year_return: bool
+    steps: list[QueryStep] | None
+
+
 class ModelPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reply: str
-    actions: list[Action | ScheduleReadIntent | ScheduleChangeIntent | StrategyTableIntent | StrategyChartsIntent]
+    actions: list[
+        Action | ScheduleReadIntent | ScheduleChangeIntent | StrategyTableIntent | StrategyChartsIntent
+        | ComposedQueryIntent | StrategyResearchIntent
+    ]
 
 
 @dataclass(frozen=True)
@@ -202,7 +222,14 @@ class InstrumentPageRequest(PageRequest):
     kind: Literal["any", "etf"] = "any"
 
 
-TablePageRequest = Annotated[HoldingsPageRequest | InstrumentPageRequest, Field(discriminator="tool")]
+class ComposedPageRequest(PageRequest):
+    tool: Literal["query_strategy_data"]
+    query: StrategyQuery
+
+
+TablePageRequest = Annotated[
+    HoldingsPageRequest | InstrumentPageRequest | ComposedPageRequest, Field(discriminator="tool"),
+]
 
 
 @dataclass(frozen=True)
@@ -355,6 +382,31 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "Use last_strategy_view for a clear follow-up such as ‘再看减仓明细’. An explicit view takes precedence. "
         "Separate combined requests into actions, for example all US charts plus reductions has two actions. "
         "Use null for view or table if genuinely unclear. Never choose detail as a fallback for another table. "
+        "Use composed_query for ranking, filtering, counting or chaining across datasets. "
+        "If a request names a holdings table and asks which groups rank highest, the table is the input "
+        "to the calculation; opening the raw table does not answer the request. "
+        "For each filter, sort and reference, select the exact field from chart_catalog.query_fields "
+        "for the dataset at that step. Read the field descriptions before choosing a metric. "
+        "The industry table's OPEN is the current number of open positions for the main strategy. "
+        "A dynamic strategy has a holdings table (detail), so rank its industries by using group_count "
+        "with field IND and distinct SYMBOL on detail, then sort COUNT descending. "
+        "group_count preserves the grouping field and generates COUNT; use distinct:null to count rows. "
+        "For a singular request for the leading group, use top 1. For a ranked list with no specified number, leave it paginated. "
+        "Use last_strategy_view when the user refers to current holdings without naming a view. "
+        "If a reference to the current portfolio has no explicit view or prior context, leave view null to clarify. "
+        "For '查询A股TOP1行业包含的所有股票', use view cn with steps table(category), sort IDX asc, top 1, "
+        "then industry_members scope market with industry {step:3,field:'IND'}. IDX is the existing zero-based page order. "
+        "For a request for the top industry itself, stop after the top step. "
+        "Each table step takes view=null to use the query's page, or an explicit view for a different source, "
+        "for example view cn for the main industry ranking when the result should use cn_dynamic holdings. "
+        "Use scope holdings only for the strategy's actual holdings. The member result can carry market CLOSE, MARKET CAP, PE "
+        "and strategy PNL and PNL RATIO. COUNT is a terminal row-count step, distinct from top N and page size. "
+        "For fundamentals with web evidence, a sourced summary, or one stock's rolling-year price trend, use strategy_research. "
+        "Also use strategy_research for an explicit free-form Custom Query without a preset. "
+        "Pass steps as null if the user wants the Dash Custom Query workflow to analyze the selected page directly. "
+        "Set year_return true for an explicit rolling-year price request, and copy the stock name or ticker verbatim into symbol. "
+        "When a web summary depends on local query data, include the same typed steps in strategy_research; "
+        "it is a single confirmed analysis action. Use null for steps when no composed local result is needed. "
         "For a new stock backtest use submit_backtest alone. Include market and symbols. "
         "Copy stock or ETF names and bare codes into symbols exactly as the user wrote them. "
         "Never translate a name into a ticker or add a prefix yourself. The server looks up the latest market file. "
@@ -370,7 +422,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "For AI analysis use submit_analysis. Use kind stock_analysis for a stock, or custom_query "
         "with exactly one of prompt or preset. Select the preset's value from analysis_presets, "
         "in the listed Dash order for ordinal requests. Use list_analysis_presets only to list the choices. "
-        "If the user asks to execute analysis, return submit_analysis alone or ask for the missing inputs. "
+        "If the user asks to execute an analysis preset or stock analysis, return submit_analysis alone or ask for missing inputs. "
         "A chat has no Dash row selection. Ask for an explicit stock symbol when the preset requires one. "
         "Use get_settings to read strategy parameters and update_settings with a nested patch for non-schedule settings. "
         "Use intent read_schedule for schedule queries (market cn, us, or all for an explicit request to list schedules). "
@@ -400,6 +452,29 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     if len(plan.actions) > 4:
         raise ValueError("Too many actions")
     return plan
+
+
+def repair_query_field(text, query, error):
+    schema = {
+        "type": "object",
+        "properties": {"field": {"anyOf": [{"type": "string", "enum": list(error.fields)}, {"type": "null"}]}},
+        "required": ["field"],
+        "additionalProperties": False,
+    }
+    prompt = (
+        "Correct one invalid field in this strategy query. Use the original request and the field meanings. "
+        "Select an exact available field only when it matches the requested metric. "
+        "Return JSON with field set to null if no field matches or the request is ambiguous.\n"
+        + json.dumps({"message": text, "query": query.model_dump(), "step": error.step,
+                      "attribute": error.attribute, "source": error.source,
+                      "available_fields": error.fields}, ensure_ascii=False)
+    )
+    settings, _ = configure_structured_output(get_llm_settings("mobile_chat"), schema)
+    answer = request_llm(settings, prompt).strip()
+    if answer.startswith("```"):
+        answer = answer.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    result = json.loads(answer)
+    return result.get("field") if isinstance(result, dict) else None
 
 
 def strategy_target(text, catalog):
@@ -498,7 +573,7 @@ def action_arguments(action):
     raise HTTPException(422, "The assistant generated invalid tool arguments.")
 
 
-async def resolve_plan(plan, call, catalog, *, role, text):
+async def resolve_plan(plan, call, catalog, *, role, text, repair_field):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -510,7 +585,7 @@ async def resolve_plan(plan, call, catalog, *, role, text):
         if isinstance(intent, Action):
             arguments = action_arguments(intent)
             patch = arguments.get("patch")
-            if intent.name in {"query_table", "list_cron_tasks"} or (
+            if intent.name in {"query_table", "list_cron_tasks", "query_strategy_data"} or (
                 intent.name == "update_settings" and isinstance(patch, dict) and "schedule_settings" in patch
             ):
                 raise HTTPException(422, "The assistant did not provide a structured table or schedule request.")
@@ -559,6 +634,51 @@ async def resolve_plan(plan, call, catalog, *, role, text):
         if not view:
             ask("要查看哪个页面？请指定 A 股或美股，以及主策略或动态策略。",
                 "Which page should I use: A-share or US, main or dynamic strategy?")
+        if isinstance(intent, (ComposedQueryIntent, StrategyResearchIntent)):
+            if isinstance(intent, StrategyResearchIntent) and role != "admin":
+                raise HTTPException(403, "Only super admins can run AI research.")
+            try:
+                query = StrategyQuery(view=intent.view, steps=intent.steps) if intent.steps is not None else None
+            except ValidationError:
+                ask("需要一组有效的查询步骤，最多 8 步。", "Provide valid query steps, up to eight.")
+            if query:
+                fields = catalog.get("query_fields") or query_field_catalog()
+                try:
+                    try:
+                        query = validate_query_fields(query, fields)
+                    except UnknownQueryField as exc:
+                        field = await repair_field(text, query, exc)
+                        if not isinstance(field, str) or field not in exc.fields:
+                            raise
+                        query = validate_query_fields(exc.substitute(query, field), fields)
+                except UnknownQueryField:
+                    ask("这张表没有可用的对应字段。你想按哪个指标筛选或排序？",
+                        "This table has no matching field. Which metric should I use to filter or sort?")
+                except ValueError:
+                    ask("目前无法连接这些查询步骤。你要先查询哪张表或哪类数据？",
+                        "I couldn't connect these query steps. Which table or dataset should I start with?")
+            if isinstance(intent, ComposedQueryIntent):
+                limit = 10 if intent.limit is None else intent.limit
+                if not 1 <= limit <= 200:
+                    ask("每页行数须在 1 到 200 之间。", "The page size must be between 1 and 200.")
+                calls.append(PlannedCall("query_strategy_data", {"query": query.model_dump(), "limit": limit}))
+                continue
+            if intent.year_return and not intent.symbol:
+                ask("要计算哪只股票的近一年涨幅？", "Which stock should I use for the rolling-year return?")
+            arguments = {"view": intent.view, "kind": "custom_query", "prompt": text}
+            if intent.symbol:
+                try:
+                    market = intent.view.split("_", 1)[0]
+                    symbol, = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, [intent.symbol])
+                except ValueError as exc:
+                    raise ClarificationNeeded(str(exc)) from None
+                arguments["symbol"] = symbol
+            if query:
+                arguments["local_query"] = query.model_dump()
+            if intent.year_return:
+                arguments["year_return"] = True
+            calls.append(PlannedCall(ANALYSIS, arguments))
+            continue
         if isinstance(intent, StrategyChartsIntent):
             calls.extend(PlannedCall("get_chart", {"view": intent.view, "kind": kind}, result_tool="chart_group")
                          for kind in view["charts"])
@@ -632,7 +752,7 @@ def register_mobile_chat(server, session_claims):
 
     async def preview(call, action, arguments, role, owner):
         if action == ANALYSIS:
-            allowed = {"view", "kind", "symbol", "prompt", "preset", "run_id"}
+            allowed = {"view", "kind", "symbol", "prompt", "preset", "run_id", "local_query", "year_return"}
             kind, view = arguments.get("kind"), arguments.get("view")
             symbol, prompt, preset = (arguments.get(key) for key in ("symbol", "prompt", "preset"))
             if set(arguments) - allowed or kind not in ("stock_analysis", "custom_query"):
@@ -663,7 +783,22 @@ def register_mobile_chat(server, session_claims):
                     raise HTTPException(422, "Choose a backtest from this session.")
             elif arguments.get("run_id"):
                 raise HTTPException(422, "Supply a run ID only for backtest analysis.")
-            return ({**arguments, "preset": chosen["label"]} if preset else arguments), arguments
+            research = {}
+            if "local_query" in arguments or "year_return" in arguments:
+                if kind != "custom_query" or view == "backtest" or (arguments.get("year_return") is True and not symbol):
+                    raise HTTPException(422, "Use a strategy Custom Query and choose a stock for a rolling-year return.")
+                if "year_return" in arguments and type(arguments["year_return"]) is not bool:
+                    raise HTTPException(422, "Invalid rolling-year return option.")
+                if "local_query" in arguments:
+                    try:
+                        query = StrategyQuery.model_validate(arguments["local_query"])
+                    except ValidationError:
+                        raise HTTPException(422, "Invalid local query for the AI summary.") from None
+                    data = await call("query_strategy_data", {"query": query.model_dump(), "limit": 1})
+                    research["local_data_count"] = data["total"]
+                research["year_return"] = arguments.get("year_return", False)
+            data = {key: value for key, value in arguments.items() if key not in {"local_query", "year_return"}}
+            return ({**data, **research, "preset": chosen["label"]} if preset else {**data, **research}), arguments
         if action == BACKTEST:
             allowed = {"market", "symbols", "trade_date", "parameter_overrides"}
             market, symbols = arguments.get("market"), arguments.get("symbols")
@@ -786,7 +921,7 @@ def register_mobile_chat(server, session_claims):
     @server.post(PREFIX + "/table-page")
     async def table_page(request: Request, page: TablePageRequest):
         role, _ = authorize(request, post=True)
-        arguments = page.model_dump(exclude={"tool"}, exclude_none=True)
+        arguments = page.model_dump(exclude={"tool"})
         try:
             async with connect_mcp(role) as session:
                 return await call_tool(session, page.tool, arguments)
@@ -865,7 +1000,7 @@ def register_mobile_chat(server, session_claims):
                     catalog = catalog or await call("list_views")
                     page, direct_kind = chart_target(text, catalog)
                     chart_only = not TABLE_REQUEST.search(text) and not run_analysis and not re.search(
-                        r"调度|定时|\b(?:schedule|crontab)\b", text, re.IGNORECASE,
+                        r"调度|定时|联网|基本面|摘要|\b(?:schedule|crontab|fundamentals|summary)\b", text, re.IGNORECASE,
                     )
                     if chart_only and LIST_CHARTS.search(text) and not re.search(r"回测|\bbacktest\b", text, re.IGNORECASE):
                         return {"results": [{"tool": "list_views", "data": {**catalog, "views": [page]} if page else catalog}]}
@@ -926,13 +1061,19 @@ def register_mobile_chat(server, session_claims):
                             build_plan, message.text, [item[:1500] for item in message.history], tools, paths, recent,
                             schedules, analysis_presets, catalog, message.strategy_view,
                         )
-                if run_analysis and plan.actions and all(action.name != ANALYSIS for action in plan.actions):
-                    return {"reply": "Choose a preset by number or name and specify the strategy view. "
-                                     "Stock and industry presets also need a stock symbol."}
+                async def repair_field(text, query, error):
+                    if emit:
+                        await emit("stage", {"message": "Checking the available query fields…"})
+                    async with planner_slots:
+                        return await asyncio.to_thread(repair_query_field, text, query, error)
+
                 try:
-                    actions = await resolve_plan(plan, call, catalog, role=role, text=text)
+                    actions = await resolve_plan(plan, call, catalog, role=role, text=text, repair_field=repair_field)
                 except ClarificationNeeded as exc:
                     return {"reply": str(exc)}
+                if run_analysis and actions and all(action.name != ANALYSIS for action in actions):
+                    return {"reply": "Choose a preset by number or name and specify the strategy view. "
+                                     "Stock and industry presets also need a stock symbol."}
                 if any(action.name in ADMIN_READ | ADMIN_WRITE and action.name not in allowed for action in actions):
                     raise HTTPException(403, "Your role does not have access to this tool.")
                 if any(action.name not in offered for action in actions):
@@ -1006,7 +1147,7 @@ def register_mobile_chat(server, session_claims):
                             if tracked_job(role, owner, arguments["run_id"]).kind != "backtest":
                                 raise HTTPException(422, "Choose a backtest from this session.")
                         arguments["theme"] = message.theme
-                    paginated = action.name in {"query_table", "search_instruments"}
+                    paginated = action.name in {"query_table", "search_instruments", "query_strategy_data"}
                     if paginated:
                         arguments.setdefault("limit", 10)
                     if action.result_tool == "chart_group":
