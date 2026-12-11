@@ -653,6 +653,14 @@
   color: var(--text-color);
 }
 
+/* On smaller screens, workspaces inherit the standard report page gutters. */
+@media (width > 760px) {
+  #page-content .page:is(.settings-page, .backtest-page) {
+    width: min(100%, 1224px) !important;
+    padding-inline: 28px;
+  }
+}
+
 /* Settings workspace. Controls remain mounted when their section is hidden. */
 #page-content .page.settings-page {
   --settings-title: #1b2839;
@@ -664,9 +672,8 @@
   box-sizing: border-box;
   position: relative;
   top: auto;
-  width: min(100%, 1224px) !important;
   margin: 0 auto;
-  padding: 26px 28px 36px;
+  padding-block: 26px 36px;
   font-size: 14px;
   line-height: 1.45;
 }
@@ -1054,7 +1061,7 @@
 
 @media (max-width: 759px) {
   #page-content .page.settings-page {
-    padding: 13px 12px calc(80px + env(safe-area-inset-bottom, 0px));
+    padding-block: 13px calc(80px + env(safe-area-inset-bottom, 0px));
   }
 
   #page-content .settings-heading {
@@ -1529,9 +1536,8 @@ body:has(.backtest-page) #main-page > .page:has(.header-menu-wrapper)::before {
   box-sizing: border-box;
   position: relative;
   top: auto;
-  width: min(100%, 1224px) !important;
   margin: 0 auto;
-  padding: 26px 28px 38px;
+  padding-block: 26px 38px;
   color: var(--bt-title);
   font-size: 14px;
   line-height: 1.45;
@@ -1921,7 +1927,7 @@ body:has(.backtest-page) #main-page > .page:has(.header-menu-wrapper)::before {
 #page-content .backtest-trades-scroll { max-height: 400px; margin-top: 8px; overflow: auto; }
 
 @media (max-width: 760px) {
-  #page-content .page.backtest-page { padding: 16px 12px 26px; }
+  #page-content .page.backtest-page { padding-block: 16px 26px; }
   #page-content .backtest-heading h1 { font-size: 26px; }
   .backtest-setup-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   #page-content .backtest-panel { padding: 12px; }

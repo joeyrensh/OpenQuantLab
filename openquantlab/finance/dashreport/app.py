@@ -63,53 +63,65 @@ app.layout = html.Div(
         dcc.Store(id="current-theme", data="light"),
         dcc.Store(id="client-width", data=1440),
         dcc.Store(id="selected-symbols-store", storage_type="session"),
-        html.Div(
+        html.Main(
             id="login-page",
+            className="dash-login",
             style={"display": "none"},
             children=[
-                html.Form(
-                    className="login-box",
-                    children=[
-                        html.H2("Login"),
-                        dcc.Input(
-                            id="username",
-                            type="text",
-                            value="",
-                            placeholder="Username",
-                            className="input-box",
-                            name="username",
-                            autoComplete="username",
-                        ),
-                        dcc.Input(
-                            id="password",
-                            type="password",
-                            value="",
-                            placeholder="Password",
-                            className="input-box",
-                            name="password",
-                            autoComplete="current-password",
-                        ),
-                        html.Button(
-                            "Login",
-                            id="login-button",
-                            className="login-button",
-                            type="button",
-                        ),
-                        html.Div(id="output-state"),
-                        html.Div(
-                            className="备案号",
-                            children=[
-                                html.A(
-                                    "沪ICP备2024089333号",
-                                    href="https://beian.miit.gov.cn/",
-                                    target="_blank",
-                                )
-                            ],
-                        ),
+                html.Header(
+                    [
+                        html.P("OpenQuantLab", className="dash-login-brand"),
+                        html.H1("Financial Report"),
                     ],
-                )
+                    className="dash-login-header",
+                ),
+                html.Form(
+                    className="dash-login-card",
+                    children=[
+                        html.H2("Sign in"),
+                        html.P("Use your OpenQuantLab account to continue.", className="dash-login-intro"),
+                        html.Div(
+                            [
+                                html.Label("Username", htmlFor="username"),
+                                dcc.Input(
+                                    id="username",
+                                    type="text",
+                                    value="",
+                                    name="username",
+                                    className="input-box",
+                                    autoComplete="username",
+                                ),
+                            ],
+                            className="dash-login-field",
+                        ),
+                        html.Div(
+                            [
+                                html.Label("Password", htmlFor="password"),
+                                dcc.Input(
+                                    id="password",
+                                    type="password",
+                                    value="",
+                                    name="password",
+                                    className="input-box",
+                                    autoComplete="current-password",
+                                ),
+                            ],
+                            className="dash-login-field",
+                        ),
+                        html.Button("Sign in", id="login-button", type="button"),
+                        html.Div(id="output-state", role="status"),
+                    ],
+                ),
+                html.Footer(
+                    html.A(
+                        "沪ICP备2024089333号",
+                        href="https://beian.miit.gov.cn/",
+                        target="_blank",
+                        rel="noopener noreferrer",
+                    ),
+                    className="dash-login-footer",
+                ),
             ],
-            className="background",
         ),
         html.Div(
             id="main-page",
