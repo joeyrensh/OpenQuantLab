@@ -2200,6 +2200,12 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   content: "";
 }
 
+/* The JSON preview summary includes vertical padding around its text. */
+#page-content .settings-json > summary::before {
+  top: 50%;
+  translate: 0 -50%;
+}
+
 #page-content :is(
   .report-chart-toggle[aria-expanded="true"],
   .summary-report-details[open] > .summary-report-toggle,
