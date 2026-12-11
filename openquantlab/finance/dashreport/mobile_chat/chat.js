@@ -261,17 +261,74 @@
     }
   }
 
-  function showResult({tool, data, title}, container = messages) {
+  function showPagedTable(parent, tool, initial, pagination) {
+    const source = tool === "search_instruments" ? node("p", undefined, parent) : null;
+    if (source) source.className = "query-table-caption";
+    const content = node("div", undefined, parent);
+    let data = initial;
+
+    function render() {
+      content.replaceChildren();
+      if (source) {
+        source.textContent = data.as_of ? `“${data.query}” · Market data as of ${data.as_of}`
+          : "No local market data are available.";
+        if (!data.as_of) return;
+      }
+      showQueryTable(content, data);
+    }
+
+    render();
+    if (!pagination || (!data.offset && data.next_offset == null)) return;
+
+    const controls = node("nav", undefined, parent);
+    controls.className = "table-pagination";
+    controls.setAttribute("aria-label", "Table pagination");
+    const previous = node("button", "Previous", controls);
+    const next = node("button", "Next", controls);
+    previous.type = next.type = "button";
+    const status = node("span", undefined, controls);
+    status.setAttribute("role", "status");
+
+    function updateButtons() {
+      previous.disabled = !data.offset;
+      next.disabled = data.next_offset == null;
+    }
+
+    async function load(offset) {
+      previous.disabled = next.disabled = true;
+      status.textContent = "Loading…";
+      try {
+        data = await api(prefix + "/table-page", {...pagination, tool, offset});
+        render();
+        status.textContent = "";
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        updateButtons();
+      }
+    }
+
+    previous.addEventListener("click", () => load(Math.max(0, data.offset - pagination.limit)));
+    next.addEventListener("click", () => load(data.next_offset));
+    updateButtons();
+  }
+
+  function showResult({tool, data, title, pagination}, container = messages) {
+    if (tool === "table_catalog") {
+      const parent = card("Available strategy tables", false, container);
+      if (data.unavailable) node("p", "The requested table is unavailable on this page.", parent);
+      for (const view of data.views) {
+        node("h3", view.title, parent);
+        table(parent, ["Table", "Ask for"], (view.table_catalog || []).map(item => [
+          item.title, `获取${view.name_zh}${item.aliases[0]}`,
+        ]));
+      }
+      return;
+    }
     if (tool === "search_instruments") {
       const market = data.market === "cn" ? "A-share" : "US";
       const parent = card(`${market} ${data.kind === "etf" ? "ETF" : "instrument"} matches`, false, container);
-      if (data.as_of) {
-        const caption = node("p", `“${data.query}” · Market data as of ${data.as_of}`, parent);
-        caption.className = "query-table-caption";
-        showQueryTable(parent, data);
-      } else {
-        node("p", "No local market data are available.", parent);
-      }
+      showPagedTable(parent, tool, data, pagination);
       return;
     }
     if (tool === "list_views" && Array.isArray(data.views) && data.views.every(view => view.chart_catalog)) {
@@ -350,9 +407,11 @@
     const titles = {query_table: "Holdings", get_settings: "Strategy settings", list_cron_tasks: "Scheduled tasks",
       list_views: "Strategy views", get_backtest: "Backtest data", get_job: "Task status",
       list_analysis_presets: "AI analysis presets", list_backtest_candidates: "Backtest candidates"};
-    const parent = card(titles[tool] || "Results");
+    const heading = tool === "query_table" && data.title
+      ? `${data.view_title || viewLabels[data.view]} · ${data.title}` : titles[tool] || "Results";
+    const parent = card(heading);
     if (tool === "query_table") {
-      showQueryTable(parent, data);
+      showPagedTable(parent, tool, data, pagination);
     } else {
       details(parent, "View data", data);
       parent.querySelector("details").open = true;

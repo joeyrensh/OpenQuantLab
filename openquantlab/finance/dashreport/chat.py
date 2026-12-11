@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 from time import monotonic
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -93,6 +93,13 @@ CHART_REQUEST = re.compile(
 )
 ALL_CHARTS = re.compile(r"(?:全部|所有|每张|每个)(?:的)?图表|\b(?:all|every)\s+(?:the\s+)?charts?\b", re.IGNORECASE)
 LIST_CHARTS = re.compile(r"列出|有哪些|图表清单|可用图表|^(?:please\s+)?list\b|\bavailable\b", re.IGNORECASE)
+TABLE_REQUEST = re.compile(
+    r"行业(?:明细|列表|汇总|表)|持仓|减仓|清仓|平仓|表格|表单|ETF\s*明细"
+    r"|\b(?:tables?|holdings|industries list|industry (?:summary|details)|(?:open|closed) positions"
+    r"|position (?:holding|reductions?)|category|detail(?:_short)?|cn_etf)\b", re.IGNORECASE,
+)
+ALL_TABLES = re.compile(r"(?:全部|所有|每张)(?:的)?(?:表格|表单)|\b(?:all|every)\s+(?:the\s+)?tables?\b", re.IGNORECASE)
+LIST_TABLES = re.compile(r"可用(?:表格|表单)|有哪些(?:表格|表单)|(?:表格|表单)有哪些|\bavailable tables\b", re.IGNORECASE)
 US_CHART_PAGE = re.compile(r"美股|(?<![a-z0-9])us(?:-stock|-picks|\+)?(?![a-z0-9])", re.IGNORECASE)
 CN_CHART_PAGE = re.compile(r"A\s*股(?:市)?|(?<![a-z0-9])(?:cn|a-share|a-picks|a\+)(?![a-z0-9])", re.IGNORECASE)
 DYNAMIC_CHART_PAGE = re.compile(r"动态|\bdynamic\b|(?<![a-z0-9])(?:us|a)(?:-picks|\+)(?![a-z0-9])", re.IGNORECASE)
@@ -147,6 +154,30 @@ class Plan(BaseModel):
 class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern="^[0-9a-f]{32}$")
+
+
+class PageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=10, ge=1, le=200)
+
+
+class HoldingsPageRequest(PageRequest):
+    tool: Literal["query_table"]
+    view: Literal["cn", "us", "cn_dynamic", "us_dynamic"]
+    table: Literal["category", "detail", "detail_short", "cn_etf"] = "detail"
+    symbol: str | None = Field(default=None, max_length=16)
+    industry: str | None = Field(default=None, max_length=160)
+
+
+class InstrumentPageRequest(PageRequest):
+    tool: Literal["search_instruments"]
+    market: Literal["cn", "us"]
+    query: str = Field(min_length=1, max_length=160)
+    kind: Literal["any", "etf"] = "any"
+
+
+TablePageRequest = Annotated[HoldingsPageRequest | InstrumentPageRequest, Field(discriminator="tool")]
 
 
 @dataclass(frozen=True)
@@ -290,6 +321,9 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "Use list_views to list available charts. "
         "Use search_instruments for market-wide symbol or ETF name searches, not query_table. "
         "For ‘消费ETF有哪些代码’ use market cn, kind etf, and query 消费. Use query_table for actual holdings. "
+        "For strategy tables use query_table with an explicit table from the view's table_catalog. "
+        "Select category for industry summaries, detail for open holdings, detail_short for reductions or closed positions, "
+        "and cn_etf for ETF positions. Preserve filters. If the requested table is absent, say which tables are available. "
         "For a new stock backtest use submit_backtest alone. Include market and symbols. "
         "Copy stock or ETF names and bare codes into symbols exactly as the user wrote them. "
         "Never translate a name into a ticker or add a prefix yourself. The server looks up the latest market file. "
@@ -334,8 +368,8 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     return plan
 
 
-def chart_target(text, catalog):
-    """Recognize page names and plain chart requests without guessing a view."""
+def strategy_target(text, catalog):
+    """Recognize the strategy page and remove page and request words."""
     if re.search(r"回测|\bbacktest\b", text, re.IGNORECASE):
         return None, None
     us, cn = US_CHART_PAGE.search(text), CN_CHART_PAGE.search(text)
@@ -349,12 +383,43 @@ def chart_target(text, catalog):
     phrase = US_CHART_PAGE.sub("", CN_CHART_PAGE.sub("", text.casefold()))
     phrase = re.sub(r"主策略|动态策略|动态|主页面|页面|中|的|\b(?:main|dynamic)\b(?:\s+(?:strategy|page))?|\b(?:page|on|for|in|the)\b", " ", phrase)
     phrase = re.sub(r"^(?:\s*(?:请|帮我|获取|查询|展示|显示|查看|给我|show\b|get\b|display\b|fetch\b|me\b))+", "", phrase)
+    return page, " ".join(phrase.split())
+
+
+def chart_target(text, catalog):
+    page, phrase = strategy_target(text, catalog)
+    if not page:
+        return None, None
     phrase = re.sub(r"(?:\s+chart|图表)$", "", phrase.strip()).strip()
-    phrase = " ".join(phrase.split())
     kinds = {item["kind"]: item for candidate in catalog.get("views", []) for item in candidate.get("chart_catalog", [])}
     kind = next((key for key, item in kinds.items()
                  if phrase in {label.casefold() for label in [key, item["title"], *item["aliases"]]}), None)
     return page, kind
+
+
+def table_target(text, catalog):
+    page, phrase = strategy_target(text, catalog)
+    if not page:
+        return None, None
+    phrase = re.sub(r"\s*(?:表格|表单|\btable)$", "", phrase).strip()
+    needle = "".join(phrase.split())
+    for candidate in catalog["views"]:
+        for item in candidate.get("table_catalog", []):
+            labels = [item["kind"], item["title"], *item["aliases"]]
+            if any(needle == "".join(label.casefold().split()) for label in labels):
+                return page, item["kind"]
+    return page, None
+
+
+def named_table(text, catalog):
+    """Preserve a single named table in a request that also contains filters."""
+    phrase = "".join(text.casefold().split())
+    matches = {
+        item["kind"] for page in catalog["views"] for item in page.get("table_catalog", [])
+        if item["kind"] != "detail"
+        and any("".join(label.casefold().split()) in phrase for label in [item["title"], *item["aliases"]])
+    }
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def analysis_plan(text, presets, *, custom, number):
@@ -624,6 +689,19 @@ def register_mobile_chat(server, session_claims):
             "pending": item.name if item else None, "jobs": current,
         }}]}
 
+    @server.post(PREFIX + "/table-page")
+    async def table_page(request: Request, page: TablePageRequest):
+        role, _ = authorize(request, post=True)
+        arguments = page.model_dump(exclude={"tool"}, exclude_none=True)
+        try:
+            async with connect_mcp(role) as session:
+                return await call_tool(session, page.tool, arguments)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            LOG.warning("Mobile chat table page failed: %s", type(exc).__name__)
+            raise HTTPException(502, "Could not load this page. Try again.") from None
+
     @server.post(PREFIX + "/messages")
     async def messages(request: Request, message: ChatMessage):
         role, owner = authorize(request, post=True)
@@ -687,13 +765,23 @@ def register_mobile_chat(server, session_claims):
                         raise HTTPException(502, "Market instrument search is unavailable on the connected MCP service.")
                     market = "us" if (etf_lookup["market"] or "").upper() in {"US", "美股"} else "cn"
                     tool = "search_instruments"
-                    data = await call(tool, {"market": market, "query": etf_lookup["query"], "kind": "etf"})
-                    return {"results": [{"tool": tool, "data": data}]}
+                    arguments = {"market": market, "query": etf_lookup["query"], "kind": "etf", "limit": 10}
+                    data = await call(tool, arguments)
+                    return {"results": [{"tool": tool, "data": data, "pagination": arguments}]}
                 catalog = None
                 page = None
                 direct_kind = None
-                if CHART_REQUEST.search(text) and {"list_views", "get_chart"} <= offered:
+                table_page = None
+                direct_table = None
+                supported = {"list_views", "query_table"} <= offered
+                if TABLE_REQUEST.search(text) and supported and not run_analysis:
                     catalog = await call("list_views")
+                    table_page, direct_table = table_target(text, catalog)
+                    if LIST_TABLES.search(text):
+                        views = [table_page] if table_page else catalog["views"]
+                        return {"results": [{"tool": "table_catalog", "data": {"views": views}}]}
+                if CHART_REQUEST.search(text) and {"list_views", "get_chart"} <= offered:
+                    catalog = catalog or await call("list_views")
                     page, direct_kind = chart_target(text, catalog)
                     if LIST_CHARTS.search(text) and not re.search(r"回测|\bbacktest\b", text, re.IGNORECASE):
                         return {"results": [{"tool": "list_views", "data": {**catalog, "views": [page]} if page else catalog}]}
@@ -728,7 +816,16 @@ def register_mobile_chat(server, session_claims):
                         data = {"jobs": [job for job in data["jobs"] if job["name"] == name]}
                     return {"results": [{"tool": "list_cron_tasks", "data": data}]}
                 plan = None
-                if page and direct_kind:
+                if table_page and (direct_table or ALL_TABLES.search(text)):
+                    available = table_page["tables"]
+                    if direct_table and direct_table not in available:
+                        return {"results": [{"tool": "table_catalog", "data": {"views": [table_page],
+                            "unavailable": direct_table}}]}
+                    plan = Plan(reply="", actions=[
+                        Action(name="query_table", arguments_json=json.dumps({"view": table_page["view"], "table": table}))
+                        for table in ([direct_table] if direct_table else available)
+                    ])
+                elif page and direct_kind:
                     if direct_kind not in page["charts"]:
                         return {"reply": f"That chart is unavailable on {page['title']}.",
                                 "results": [{"tool": "list_views", "data": {**catalog, "views": [page]}}]}
@@ -865,10 +962,27 @@ def register_mobile_chat(server, session_claims):
                             if tracked_job(role, owner, arguments["run_id"]).kind != "backtest":
                                 raise HTTPException(422, "Choose a backtest from this session.")
                         arguments["theme"] = message.theme
-                    if action.name == "query_table":
+                    paginated = action.name in {"query_table", "search_instruments"}
+                    if paginated:
                         arguments.setdefault("limit", 10)
+                    if action.name == "query_table" and catalog:
+                        if table_page:
+                            arguments["view"] = table_page["view"]
+                        if not ALL_TABLES.search(text) and len(plan.actions) == 1:
+                            requested = direct_table or named_table(text, catalog)
+                            if requested:
+                                arguments["table"] = requested
+                        selected = next((view for view in catalog["views"] if view["view"] == arguments.get("view")), None)
+                        if not selected or arguments.get("table", "detail") not in selected["tables"]:
+                            return {"results": [{"tool": "table_catalog", "data": {
+                                "views": [selected] if selected else catalog["views"],
+                                "unavailable": arguments.get("table", "detail"),
+                            }}]}
                     data = await call(action.name, arguments)
-                    outputs.append({"tool": action.name, "data": data})
+                    output = {"tool": action.name, "data": data}
+                    if paginated:
+                        output["pagination"] = arguments
+                    outputs.append(output)
                 return {"reply": plan.reply[:600], "results": outputs, "watches": watches}
         except HTTPException:
             raise

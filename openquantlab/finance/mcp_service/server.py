@@ -134,10 +134,17 @@ def get_dashboard(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"]) -> dict
 
 
 @public_tool()
-def query_table(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"], table: str = "detail",
+def query_table(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"],
+                table: Literal["category", "detail", "detail_short", "cn_etf"] = "detail",
                 symbol: str | None = None, industry: str | None = None,
                 offset: int = 0, limit: int = 50) -> dict[str, Any]:
-    """Read strategy tables, including CN ETF positions. For market-wide ETF or name lookup, use search_instruments."""
+    """Read an exact strategy table with pagination. See the table catalog in list_views.
+
+    category = Industries List (行业明细); detail = Position Holding (持仓明细);
+    detail_short = Position Reduction (减仓明细); cn_etf = ETF Position Holding (ETF持仓明细).
+    The CN main view supports all four. The US main view has no ETF table.
+    Dynamic views only support detail. For market-wide ETF/name lookup use search_instruments.
+    """
     return ops.table_rows(view, table, symbol, industry, offset, limit)
 
 

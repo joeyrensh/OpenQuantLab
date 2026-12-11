@@ -43,6 +43,13 @@ TABLES = {
     "cn_dynamic": ("detail",),
     "us_dynamic": ("detail",),
 }
+TABLE_NAMES = {
+    "category": ("Industries List", ("行业明细", "行业汇总", "行业列表", "行业表", "industry summary", "industry details")),
+    "detail": ("Position Holding", ("持仓明细", "持仓列表", "持仓", "holdings", "open positions")),
+    "detail_short": ("Position Reduction", ("减仓明细", "减仓列表", "清仓明细", "平仓明细", "已平仓持仓",
+                                           "closed positions", "position reductions")),
+    "cn_etf": ("ETF Position Holding", ("ETF持仓明细", "ETF持仓列表", "ETF持仓", "ETF明细", "ETF holdings")),
+}
 CONFIG = FINANCE_ROOT / "utility" / "scoring_weights.json"
 DEFAULT_CONFIG = CONFIG.with_name("default_scoring_weights.json")
 WRITABLE = {
@@ -88,7 +95,9 @@ def chart_views() -> dict:
         "views": [
             {"view": view, "title": VIEW_NAMES[view][0], "name_zh": VIEW_NAMES[view][1],
              "path": f"/dash-financial-report/{VIEW_NAMES[view][2]}",
-             "charts": list(VIEWS_CHARTS[view]), "chart_catalog": catalog(VIEWS_CHARTS[view]), "tables": list(TABLES[view])}
+             "charts": list(VIEWS_CHARTS[view]), "chart_catalog": catalog(VIEWS_CHARTS[view]), "tables": list(TABLES[view]),
+             "table_catalog": [{"kind": key, "title": TABLE_NAMES[key][0], "aliases": list(TABLE_NAMES[key][1])}
+                               for key in TABLES[view]]}
             for view in VIEWS
         ],
         "backtest": {"charts": ["annual_return", "kline"], "chart_catalog": catalog(("annual_return", "kline")),
@@ -156,7 +165,8 @@ def table_rows(view: str, table: str, symbol: str | None, industry: str | None,
             raise ValueError("This table does not have an industry column")
         frame = frame[frame["IND"].astype(str).str.contains(industry, regex=False)]
     return {
-        "view": view, "table": table, "as_of": dashboard(view)["as_of"],
+        "view": view, "view_title": VIEW_NAMES[view][0], "table": table, "title": TABLE_NAMES[table][0],
+        "as_of": dashboard(view)["as_of"],
         "total": len(frame), "offset": offset, "rows": records(frame, offset, limit),
         "next_offset": offset + limit if offset + limit < len(frame) else None,
     }
