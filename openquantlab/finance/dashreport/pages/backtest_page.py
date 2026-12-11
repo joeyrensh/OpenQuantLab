@@ -5,7 +5,6 @@ import asyncio
 from contextlib import aclosing
 
 from dash import dcc, html, Input, Output, State, callback, no_update, callback_context
-import dash_bootstrap_components as dbc
 import pandas as pd
 import numpy as np
 from datetime import datetime
@@ -489,7 +488,7 @@ class BacktestPage:
             if session_role() is None or not task_id:
                 return
 
-            button_class = "btn btn-primary backtest-label progress-btn"
+            button_class = "bt-run"
             shown_running = False
             async with aclosing(stream_backtest(task_id)) as states:
                 async for task in states:
@@ -505,10 +504,12 @@ class BacktestPage:
 
                     result = task.get("result")
                     if status == "done" and result:
-                        returns = result.get("returns", 0)
-                        message = f"Backtest completed | Return: {returns:+.2f}% | Cash: {result['c']:,.0f} | Total: {result['tv']:,.0f}"
+                        message = html.Span("Backtest complete", className="backtest-status-success")
                     elif status == "failed":
-                        message = f"Backtest failed: {task.get('error') or 'Unknown error'}"
+                        message = html.Span(
+                            f"Backtest failed: {task.get('error') or 'Unknown error'}",
+                            className="backtest-status-error",
+                        )
                     else:
                         message = ""
                     yield False, "Run Backtest", button_class, {"display": "none"}, message, result
@@ -540,6 +541,38 @@ class BacktestPage:
             except Exception as exc:
                 print(f"Failed to submit task: {exc}")
                 return no_update, f"Failed to submit task: {exc}"
+
+        @callback(
+            Output("backtest-results", "hidden"),
+            Output("backtest-empty", "hidden"),
+            Output("backtest-result-metrics", "children"),
+            Output("backtest-result-context", "children"),
+            Input("backtest-data", "data"),
+        )
+        def present_results(data):
+            if not data:
+                return True, False, [], ""
+            market = data.get("market")
+            market_label = "US equities" if market == "us" else "A-shares"
+            currency = "USD" if market == "us" else "CNY"
+            trade_date = data.get("date") or ""
+            if len(trade_date) == 8 and trade_date.isdigit():
+                trade_date = datetime.strptime(trade_date, "%Y%m%d").date().isoformat()
+            symbol_count = len(data.get("s") or [])
+            portfolio_return = data.get("returns")
+            return_style = ""
+            if portfolio_return:
+                return_style = " backtest-metric-positive" if portfolio_return > 0 else " backtest-metric-negative"
+            metrics = [
+                ("Total return", f"{portfolio_return:+.2f}%" if portfolio_return is not None else "—", return_style),
+                ("Ending value", f"{data['tv']:,.0f} {currency}", ""),
+                ("Ending cash", f"{data['c']:,.0f} {currency}", ""),
+                ("Instruments tested", str(symbol_count), ""),
+            ]
+            return False, True, [
+                html.Div([html.Span(label), html.Strong(value)], className="backtest-metric" + style)
+                for label, value, style in metrics
+            ], f"{market_label} · {trade_date}" if trade_date else market_label
 
         # ---------- 7. 收益与回撤图表 ----------
         @callback(
@@ -945,194 +978,131 @@ class BacktestPage:
 
     # ---------- 布局构建 ----------
     def build_control_panel(self):
-        default_date_str = get_default_date("cn")
-        default_date = (
-            datetime.strptime(default_date_str, "%Y%m%d").date()
-            if default_date_str
-            else None
-        )
-        return dbc.Container(
+        default_date = get_default_date("cn")
+        return html.Div(
             [
-                html.H6("Backtest Analysis", className="subtitle padded"),
-                html.P(
-                    "Choose a market, date, and symbols to configure a backtest.",
-                    className="text-secondary small page-sub-desc",
-                ),
-                html.Div(
+                html.Section(
                     [
+                        html.H2("Run setup", className="backtest-panel-heading"),
                         html.Div(
                             [
-                                html.Label(
-                                    "Markets", className="label_text"
-                                ),
-                                dcc.RadioItems(
-                                    id="backtest-market",
-                                    options=[
-                                        {"label": "A-Share", "value": "cn"},
-                                        {"label": "US Stock", "value": "us"},
+                                html.Fieldset(
+                                    [
+                                        html.Legend("Market"),
+                                        dcc.RadioItems(
+                                            id="backtest-market",
+                                            options=[
+                                                {"label": "A-shares", "value": "cn"},
+                                                {"label": "US equities", "value": "us"},
+                                            ],
+                                            value=None,
+                                            inline=True,
+                                            className="backtest-market-picker",
+                                        ),
                                     ],
-                                    value=None,
-                                    inline=True,
-                                    className="custom-date-picker backtest-label",
+                                    className="backtest-market-control",
                                 ),
-                            ],
-                            className="backtest-market-control",
-                        ),
-                        html.Div(
-                            [
-                                html.Label("Date", className="label_text"),
-                                dcc.DatePickerSingle(
-                                    id="backtest-date",
-                                    date=default_date,
-                                    display_format="YYYY-MM-DD",
-                                    placeholder="Select Date",
-                                    className="custom-date-picker backtest-label",
-                                ),
-                            ],
-                            className="backtest-date-control",
-                        ),
-                    ],
-                    className="backtest-controls",
-                ),
-                # ---------- 新增：股票摘要栏 ----------
-                dbc.Row(
-                    dbc.Col(
-                        dcc.Markdown(
-                            id="backtest-stock-summary",
-                            className="backtest-label symbol_summary_box",
-                            dangerously_allow_html=True,
-                            style={
-                                "height": "auto",  # 随内容垂直自动扩展高度
-                                "whiteSpace": "pre",
-                                "width": "100%",
-                                "overflow": "auto",
-                            },
-                            children="Loading stock info...",
-                        ),
-                        width=12,
-                    ),
-                    className="mb-1",
-                ),
-                # ------------------------------------
-                dbc.Row(
-                    [
-                        dbc.Col(
-                            [
-                                # html.Label("Symbol"),
-                                html.Label(" "),
                                 html.Div(
                                     [
-                                        dcc.Input(
-                                            id="backtest-stocks",
-                                            type="text",
-                                            value="SZ002077,SZ002119",
-                                            className="backtest-label custom-input",
-                                            style={
-                                                "flex": 1,
-                                                "marginRight": "12px",
-                                                "minWidth": "30%",
-                                            },
-                                        ),
-                                        html.Div(
-                                            [
-                                                html.Button(
-                                                    "\u27e8",
-                                                    id="backtest-prev",
-                                                    n_clicks=0,
-                                                    className="btn btn-light backtest-label nav-btn left",
-                                                ),
-                                                html.Button(
-                                                    "Refresh",
-                                                    id="backtest-refresh",
-                                                    n_clicks=0,
-                                                    className="btn btn-secondary backtest-label nav-btn middle",
-                                                ),
-                                                html.Button(
-                                                    "\u27e9",
-                                                    id="backtest-next",
-                                                    n_clicks=0,
-                                                    className="btn btn-light backtest-label nav-btn right",
-                                                ),
-                                            ],
-                                            style={
-                                                "display": "flex",
-                                                "flex": "0 0 auto",
-                                            },
+                                        html.Label("As-of date", htmlFor="backtest-date"),
+                                        dcc.DatePickerSingle(
+                                            id="backtest-date",
+                                            date=datetime.strptime(default_date, "%Y%m%d").date() if default_date else None,
+                                            display_format="YYYY-MM-DD",
+                                            placeholder="Select date",
+                                            className="custom-date-picker backtest-label",
                                         ),
                                     ],
-                                    style={
-                                        "display": "flex",
-                                        "alignItems": "flex-start",
-                                        "width": "100%",
-                                        "flexWrap": "nowrap",
-                                    },
+                                    className="backtest-date-control",
                                 ),
                             ],
-                            xs=12,
-                            sm=8,
-                            md=8,
-                            lg=9,
-                            style={"marginTop": "0px"},
+                            className="backtest-input-grid",
                         ),
-                        dbc.Col(
+                        html.Div(
                             [
-                                html.Label(" "),
+                                html.Label("Symbols", htmlFor="backtest-stocks"),
+                                dcc.Input(
+                                    id="backtest-stocks",
+                                    type="text",
+                                    value="SZ002077,SZ002119",
+                                    placeholder="e.g. SZ002077, SZ002119",
+                                    className="backtest-label custom-input",
+                                    autoComplete="off",
+                                    spellCheck=False,
+                                ),
+                                html.P("Separate stock codes or company names with commas.",
+                                       className="backtest-help"),
+                            ],
+                            className="backtest-symbol-field",
+                        ),
+                        html.Div(
+                            [
                                 html.Button(
                                     "Run Backtest",
                                     id="backtest-run",
                                     n_clicks=0,
-                                    className="btn btn-primary backtest-label progress-btn btn-backtest",
-                                    style={"width": "100%"},
+                                    className="bt-run",
+                                ),
+                                html.Div(
+                                    [
+                                        html.Span(className="backtest-status-dot", **{"aria-hidden": "true"}),
+                                        html.Div("Ready to run", id="backtest-status", role="status"),
+                                    ],
+                                    className="backtest-status-box",
                                 ),
                             ],
-                            xs=12,
-                            sm=4,
-                            md=4,
-                            lg=3,
+                            className="backtest-run-controls",
                         ),
+                        html.Div(
+                            html.Div(className="backtest-progress-track"),
+                            id="backtest-progress",
+                            role="progressbar",
+                            **{"aria-label": "Backtest in progress"},
+                            style={"display": "none"},
+                        ),
+                        dcc.Store(id="backtest-task-id", storage_type="local", data=None),
                     ],
-                    className="backtest-label",
+                    className="backtest-panel backtest-setup",
                 ),
-                html.Div(
-                    id="backtest-status",
-                    style={
-                        "marginTop": "5px",
-                        "marginBottom": "-6px",
-                        "marginLeft": "2px",
-                        "color": "#666",
-                    },
-                    className="page-sub-desc",
-                ),
-                html.Div(
-                    id="backtest-progress", style={"display": "none"}
-                ),  # 隐藏进度条容器
-                html.Div(
+                html.Section(
                     [
-                        dcc.Store(
-                            id="backtest-task-id", storage_type="local", data=None
+                        html.Div(
+                            [
+                                html.H2("Selected instruments", className="backtest-panel-heading"),
+                                html.Div(
+                                    [
+                                        html.Button("‹", id="backtest-prev", n_clicks=0,
+                                                    **{"aria-label": "Previous symbol group"}),
+                                        html.Button("Load list", id="backtest-refresh", n_clicks=0, title="Reload current symbol group",
+                                                    **{"aria-label": "Reload current symbol group"}),
+                                        html.Button("›", id="backtest-next", n_clicks=0,
+                                                    **{"aria-label": "Next symbol group"}),
+                                    ],
+                                    className="backtest-list-nav",
+                                    role="group",
+                                    **{"aria-label": "Symbol groups"},
+                                ),
+                            ],
+                            className="backtest-panel-toolbar",
                         ),
+                        dcc.Markdown(
+                            id="backtest-stock-summary",
+                            className="backtest-instruments symbol_summary_box",
+                            dangerously_allow_html=True,
+                            children="Loading instrument details…",
+                        ),
+                        html.P("Use the arrows to browse the market’s dynamic list.", className="backtest-help"),
                     ],
-                    style={"display": "none"},
+                    className="backtest-panel backtest-selection",
                 ),
             ],
-            fluid=True,
+            className="backtest-setup-grid",
         )
 
     def build_annual_return_card(self):
-        return html.Div(
+        return html.Details(
             [
-                html.Button(
-                    html.H6(["Returns & Drawdowns ‹"], className="subtitle padded"),
-                    id={"type": "collapse-btn", "page": "backtest", "index": 0},
-                    style={
-                        "backgroundColor": "transparent",
-                        "border": "none",
-                        "padding": 0,
-                        "cursor": "pointer",
-                        "width": "100%",
-                        "textAlign": "left",
-                    },
-                ),
+                html.Summary("Returns & drawdowns"),
                 html.P(
                     "Review cumulative returns and portfolio drawdown over the test period.",
                     className="text-secondary small page-sub-desc",
@@ -1166,7 +1136,6 @@ class BacktestPage:
                             style={"display": "none"},
                         ),
                     ],
-                    id={"type": "collapsible", "page": "backtest", "index": 0},
                     className="annual-return-layout",
                     style={
                         "display": "grid",
@@ -1174,34 +1143,21 @@ class BacktestPage:
                     },
                 ),
             ],
-            className="twelve columns annual-return-card",
+            id="backtest-returns",
+            className="backtest-result-card backtest-chart-card annual-return-card",
+            open=True,
         )
 
     def build_kline_card(self):
-        return html.Div(
+        return html.Details(
             [
-                html.Button(
-                    html.H6(
-                        ["Candlestick with Buy/Sell Signals ‹"],
-                        className="subtitle padded",
-                    ),
-                    id={"type": "collapse-btn", "page": "backtest", "index": 1},
-                    style={
-                        "backgroundColor": "transparent",
-                        "border": "none",
-                        "padding": 0,
-                        "cursor": "pointer",
-                        "width": "100%",
-                        "textAlign": "left",
-                    },
-                ),
+                html.Summary("Candlestick charts & trade signals"),
                 html.P(
                     "Inspect price action with historical buy and sell signals.",
                     className="text-secondary small page-sub-desc",
                 ),
                 html.Div(
                     className="chart-container",
-                    id={"type": "collapsible", "page": "backtest", "index": 1},
                     children=[
                         dcc.Loading(
                             id="loading-backtest-kline",
@@ -1226,41 +1182,30 @@ class BacktestPage:
                     style={"display": "block", "width": "100%"},
                 ),
             ],
-            className="twelve columns",
+            id="backtest-candlesticks",
+            className="backtest-result-card backtest-chart-card",
+            open=True,
         )
 
     def build_trade_log_card(self):
-        return html.Div(
-            className="row",
-            children=[
+        return html.Section(
+            [
+                html.H3("Trade log", className="backtest-panel-heading"),
+                html.P("Latest recorded trade for each instrument.", className="backtest-help"),
                 html.Div(
-                    className="twelve columns",
-                    children=[
-                        html.H6("Trade Log", className="subtitle padded"),
-                        html.P(
-                            "Review executed trades, entry prices, dates, and returns.",
-                            className="text-secondary small page-sub-desc",
-                        ),
-                        html.Div(
-                            [
-                                dcc.Loading(
-                                    id="loading-backtest-table",
-                                    type="circle",
-                                    delay_hide=1000,
-                                    color="var(--blue-line-color)",
-                                    target_components={"backtest-trade-table": "children"},
-                                    children=html.Div(id="backtest-trade-table"),
-                                )
-                            ],
-                            className="table_custom",
-                            style={
-                                "maxHeight": "400px",
-                                "marginBottom": "20px",
-                            },
-                        ),
-                    ],
-                )
+                    dcc.Loading(
+                        id="loading-backtest-table",
+                        type="circle",
+                        delay_hide=1000,
+                        color="var(--blue-line-color)",
+                        target_components={"backtest-trade-table": "children"},
+                        children=html.Div(id="backtest-trade-table"),
+                    ),
+                    className="table_custom backtest-trades-scroll",
+                ),
             ],
+            id="backtest-trades",
+            className="backtest-panel backtest-result-card",
         )
 
     def get_layout(self):
@@ -1357,17 +1302,52 @@ class BacktestPage:
                 dcc.Store(id="backtest-data", data=None),
                 dcc.Store(id="backtest-full-list", data=[]),
                 dcc.Store(id="backtest-page", data=0),
-                # Header(self.app),
-                html.Div(
+                html.Header(
                     [
-                        self.build_control_panel(),
+                        html.H1("Backtest"),
+                        html.P("Test a strategy on historical market data and review its trades and returns."),
+                    ],
+                    className="backtest-heading",
+                ),
+                self.build_control_panel(),
+                html.Section(
+                    [
+                        html.H2("Results"),
+                        html.P("Run a backtest to see returns, drawdowns, candlestick charts, and trades.",
+                               className="backtest-empty-ready"),
+                        html.P("Results will appear after this run completes.", className="backtest-empty-running"),
+                    ],
+                    id="backtest-empty",
+                    className="backtest-panel backtest-empty",
+                ),
+                html.Section(
+                    [
+                        html.Header(
+                            [
+                                html.Div(
+                                    [html.H2("Results"), html.P(id="backtest-result-context", className="backtest-help")],
+                                ),
+                                html.Nav(
+                                    [
+                                        html.A("Returns", href="#backtest-returns"),
+                                        html.A("Candlesticks", href="#backtest-candlesticks"),
+                                        html.A("Trade log", href="#backtest-trades"),
+                                    ],
+                                    **{"aria-label": "Backtest results"},
+                                ),
+                            ],
+                            className="backtest-results-heading",
+                        ),
+                        html.Div(id="backtest-result-metrics", className="backtest-result-metrics"),
                         self.build_annual_return_card(),
                         self.build_kline_card(),
                         self.build_trade_log_card(),
                         ai_summary_section,
                     ],
-                    className="sub_page",
+                    id="backtest-results",
+                    className="backtest-results",
+                    hidden=True,
                 ),
             ],
-            className="page",
+            className="page backtest-page",
         )
