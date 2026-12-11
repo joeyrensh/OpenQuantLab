@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 from time import monotonic
+from unicodedata import category
 
 import httpx
 from dash import (
@@ -38,90 +39,108 @@ AI_SNAPSHOT_INTERVAL = 0.25
 AI_TIMEOUT_SECONDS = 242
 
 
+_AI_AMOUNT = r"(?:[+-]\s*)?(?:(?:\\\$|[¥￥€£])\s*)?\d[\d,]*(?:\.\d+)?[%‰]?"
+_AI_RANGE = rf"{_AI_AMOUNT}(?:[ \t]*[-–—~～][ \t]*{_AI_AMOUNT})?"
 _AI_NUMBER_RE = re.compile(
     r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日"
     r"|\d{4}[./-]\d{1,2}[./-]\d{1,2}"
-    r"|(?:[+-]\s*)?(?:[$¥￥€£]\s*)?\d[\d,]*(?:\.\d+)?(?:%|‰)?"
+    rf"|{_AI_RANGE}"
 )
 _AI_STOCK_CODE_RE = re.compile(r"[A-Z]{1,5}\d{4,8}")
 _AI_STOCK_SECTION_RE = re.compile(
     r"^\s*(?:\*\*)?[【\[](?P<label>[^】\]]+)[】\]](?:\*\*)?\s*(?P<content>.*)$"
 )
 
-
-_AI_MARKDOWN_PROTECTED_RE = re.compile(
-    r"`{1,3}[^`]*?`{1,3}"
-    r"|\$\$.*?\$\$|\\\[.*?\\\]|\\\([^\n]*?\\\)"
+_AI_MARKDOWN_LITERAL = (
+    r"`+[^\n`]+`+"
     r"|!?\[[^\]]*\]\([^)]*\)"
     r"|https?://[^\s)]+"
+    r"|\$\$[^\n]*?\$\$|\\\[.*?\\\]|\\\([^\n]*?\\\)"
+)
+# A dollar followed by another amount cannot close an inline formula. For
+# math starting with a digit, avoid consuming prose between two dollar signs.
+_AI_INLINE_MATH = (
+    r"(?<![\\$])\$(?:"
+    r"[^\d$\s](?:\\.|[^$\\\n])*?"
+    r"|\d(?:\\.|(?!\*\*)[A-Za-z0-9_.,+*/=^{}()\[\]%|!&:±×÷≤≥− \t-])*?)"
+    r"(?<!\s)\$(?![\d$])"
+)
+_AI_MARKDOWN_CURRENCY_RE = re.compile(
+    rf"{_AI_MARKDOWN_LITERAL}|{_AI_INLINE_MATH}|(?P<currency>(?<![\\$])\$(?=[ \t]*\d))",
+)
+_AI_MARKDOWN_PROTECTED_RE = re.compile(
+    rf"{_AI_MARKDOWN_LITERAL}|{_AI_INLINE_MATH}"
     r"|\*\*[^*\n]+\*\*|__[^_\n]+__"
     r"|(?<!\*)\*(?!\*)[^*\n]+\*(?!\*)"
     r"|(?<!_)_(?!_)[^_\n]+_(?!_)"
 )
+_AI_NUMERIC_BOLD_RE = re.compile(rf"\*\*({_AI_RANGE})\*\*")
+
+
+def _numeric_bold(token, before, after):
+    # Punctuation at an emphasis boundary can stop CommonMark from pairing
+    # the delimiters, for example 日**+15%**收益.
+    leading = " " if before.isalnum() and category(token[0])[0] in "PS" else ""
+    trailing = " " if after.isalnum() and category(token[-1])[0] in "PS" else ""
+    return f"{leading}**{token}**{trailing}"
 
 
 def _bold_markdown_numeric_tokens(text):
-    """Emphasize visible numeric text without changing Markdown syntax or URLs."""
-    text = str(text or "")
+    """Escape prose currency and emphasize numbers outside Markdown and math."""
 
-    def emphasize(segment):
+    def emphasize(line, start, end):
         parts = []
-        cursor = 0
-        for match in _AI_NUMBER_RE.finditer(segment):
-            start, end = match.span()
-            token = match.group()
-            if (
-                not segment[:start].strip()
-                and re.match(r"\d{1,9}[.)]\s", segment[start:])
-            ):
-                # Preserve Markdown ordered-list markers such as `1.` and `2)`.
+        cursor = start
+        for match in _AI_NUMBER_RE.finditer(line, start, end):
+            left, right = match.span()
+            before = line[left - 1:left] if left else ""
+            after = line[right:right + 1]
+            if before == "*" or after == "*":
+                # A new delimiter next to existing emphasis can create ****.
                 continue
-            word_start = start
-            while (
-                word_start > 0
-                and segment[word_start - 1].isascii()
-                and segment[word_start - 1].isalnum()
-            ):
-                word_start -= 1
-            word_end = end
-            while (
-                word_end < len(segment)
-                and segment[word_end].isascii()
-                and segment[word_end].isalnum()
-            ):
-                word_end += 1
-            if _AI_STOCK_CODE_RE.fullmatch(segment[word_start:word_end]):
+            if not line[start:left].strip() and re.match(r"\d{1,9}[.)]\s", line[left:]):
                 continue
-            parts.extend((segment[cursor:start], f"**{token}**"))
-            cursor = end
-        parts.append(segment[cursor:])
+            prefix = re.search(r"[A-Za-z]+$", line[:left])
+            digits = re.match(r"\d+", match.group())
+            if prefix and digits and _AI_STOCK_CODE_RE.fullmatch(prefix.group() + digits.group()):
+                continue
+            parts.extend((line[cursor:left], _numeric_bold(match.group(), before, after)))
+            cursor = right
+        parts.append(line[cursor:end])
         return "".join(parts)
 
     parts = []
-    cursor = 0
-    in_fenced_code = False
-    for line in text.splitlines(keepends=True):
-        fence = re.match(r"^\s*(`{3,}|~{3,})", line)
-        if in_fenced_code or fence:
+    block_end = None
+    for line in str(text or "").splitlines(keepends=True):
+        stripped = line.strip()
+        if block_end:
             parts.append(line)
+            if block_end.fullmatch(stripped):
+                block_end = None
+            continue
+        fence = re.match(r"(`{3,}|~{3,})", stripped)
+        if fence or stripped in {"$$", r"\["}:
             if fence:
-                in_fenced_code = not in_fenced_code
-            cursor += len(line)
+                marker = fence.group()
+                block_end = re.compile(re.escape(marker) + re.escape(marker[0]) + "*")
+            else:
+                block_end = re.compile(re.escape(r"\]" if stripped == r"\[" else "$$"))
+            parts.append(line)
             continue
 
-        line_end = cursor + len(line)
-        line_text = text[cursor:line_end]
-        line_parts = []
-        line_cursor = 0
-        for protected in _AI_MARKDOWN_PROTECTED_RE.finditer(line_text):
-            line_parts.append(emphasize(line_text[line_cursor:protected.start()]))
-            line_parts.append(protected.group())
-            line_cursor = protected.end()
-        line_parts.append(emphasize(line_text[line_cursor:]))
-        parts.append("".join(line_parts))
-        cursor = line_end
-    if not text:
-        return text
+        line = _AI_MARKDOWN_CURRENCY_RE.sub(
+            lambda match: r"\$" if match.group("currency") else match.group(), line
+        )
+        cursor = 0
+        for protected in _AI_MARKDOWN_PROTECTED_RE.finditer(line):
+            parts.append(emphasize(line, cursor, protected.start()))
+            token = protected.group()
+            numeric = _AI_NUMERIC_BOLD_RE.fullmatch(token)
+            before = line[protected.start() - 1:protected.start()] if protected.start() else ""
+            after = line[protected.end():protected.end() + 1]
+            parts.append(_numeric_bold(numeric[1], before, after) if numeric else token)
+            cursor = protected.end()
+        parts.append(emphasize(line, cursor, len(line)))
     return "".join(parts)
 
 
