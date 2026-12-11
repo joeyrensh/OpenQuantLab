@@ -9,6 +9,7 @@
 *.txt
 *.bk
 *.swp
+*.lock
 daily_stock_cache_*.json
 actions_fetch_checkpoint.json
 
