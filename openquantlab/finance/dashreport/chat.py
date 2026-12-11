@@ -864,7 +864,7 @@ def register_mobile_chat(server, session_claims):
                                 raise HTTPException(422, "Submit and confirm a backtest in this chat. Charts will appear when it finishes.")
                             if tracked_job(role, owner, arguments["run_id"]).kind != "backtest":
                                 raise HTTPException(422, "Choose a backtest from this session.")
-                        arguments.setdefault("theme", message.theme)
+                        arguments["theme"] = message.theme
                     if action.name == "query_table":
                         arguments.setdefault("limit", 10)
                     data = await call(action.name, arguments)

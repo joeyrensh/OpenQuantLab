@@ -94,6 +94,9 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr)}
 }
 @media(prefers-color-scheme:dark){html,body{color:#e8edf4;background:#151a22}}
+html[data-mobile-chat] {color-scheme:light dark;background:transparent}
+html[data-mobile-chat] body,
+#presentation[data-mobile-chat][data-theme] {background:transparent}
 </style>
 <script src="https://cdn.plot.ly/plotly-__PLOTLY_VERSION__.min.js"></script>
 </head>
@@ -121,7 +124,9 @@ const metricLabels = {
 };
 
 const mobileChat = new URLSearchParams(location.search).get("embed") === "mobile-chat";
+const colorScheme = matchMedia("(prefers-color-scheme: dark)");
 if (mobileChat) {
+  document.documentElement.dataset.mobileChat = "";
   presentation.dataset.mobileChat = "";
   document.documentElement.lang = "en";
   document.title = "OpenQuantLab Chart";
@@ -133,6 +138,40 @@ let activeFigure;
 let renderedWidth = 0;
 let resizeFrame = 0;
 let rendering = Promise.resolve();
+let sourceColors;
+
+function chatColors(layout, color, grid) {
+  // Plotly uses null to restore an omitted property to its inherited value.
+  const patch = {"font.color": color ?? layout.font?.color ?? null,
+    "legend.font.color": color ?? layout.legend?.font?.color ?? null};
+  for (const key of Object.keys(layout)) {
+    if (!/^[xy]axis\d*$/.test(key)) continue;
+    patch[key + ".tickfont.color"] = color ?? layout[key].tickfont?.color ?? null;
+    patch[key + ".gridcolor"] = grid ?? layout[key].gridcolor ?? null;
+  }
+  (layout.annotations || []).forEach((annotation, index) => {
+    patch[`annotations[${index}].font.color`] = color ?? annotation.font?.color ?? null;
+  });
+  return patch;
+}
+
+async function applyChatTheme() {
+  if (!mobileChat) return;
+  const layout = activeFigure.layout;
+  const metadata = layout.meta;
+  const source = metadata?.mcp_backtest_theme || metadata?.mcp_strategy_theme || "light";
+  const theme = colorScheme.matches ? "dark" : "light";
+  const colors = theme === source ? sourceColors : chatColors(layout,
+    theme === "dark" ? "#e8edf4" : "#273043",
+    theme === "dark" ? "#354454" : "#d8dce3");
+  await Plotly.relayout(chart, {...colors, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)"});
+  presentation.dataset.theme = theme;
+}
+
+if (mobileChat) colorScheme.addEventListener("change", () => {
+  if (!activeFigure) return;
+  rendering = rendering.then(applyChatTheme).catch(showResizeError);
+});
 
 function renderMetrics(yearGroups) {
   metrics.replaceChildren();
@@ -315,6 +354,7 @@ function update(result) {
   const metadata = figure.layout?.meta;
   const kind = metadata?.mcp_backtest_chart || (mobileChat && metadata?.mcp_strategy_chart);
   activeFigure = figure;
+  if (mobileChat) sourceColors = chatColors(figure.layout);
   renderedWidth = 0;
   if (kind) {
     presentation.dataset.responsiveChart = kind;
@@ -331,6 +371,7 @@ function update(result) {
     kind ? {responsive: false, displayModeBar: false, doubleClick: false}
          : {responsive: true, displaylogo: false}
   )).then(async function () {
+    await applyChatTheme();
     status.hidden = true;
     if (kind) {
       try {
