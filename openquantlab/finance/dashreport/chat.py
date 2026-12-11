@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 from time import monotonic
 from typing import Annotated, Literal
+from unicodedata import normalize
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -24,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.pages.cron_manager import CronManager
-from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
+from finance.utility.fileinfo import AmbiguousBacktestSymbol, CN_SYMBOL, FileInfo
 from finance.utility.llm_client import configure_structured_output, get_llm_settings, request_llm
 from finance.utility.strategy_query import (
     QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
@@ -49,7 +50,6 @@ ADMIN_READ = {"list_cron_tasks", "get_job", "watch_job", "list_analysis_presets"
 SCHEDULE_JOBS = {"oversea_proxy_cron": "overseas_proxy"}
 ACTIVE = {"queued", "running"}
 JOB_ID = re.compile("[0-9a-f]{32}")
-SYMBOL = re.compile("[A-Z0-9][A-Z0-9.-]{0,15}")
 RUN_ANALYSIS = re.compile(r"^(?:(?:请|帮我)\s*)*(?:执行|运行|发起|启动|(?:run|execute|start)\b)", re.IGNORECASE)
 CUSTOM_QUERY = re.compile(r"custom\s*query|自定义查询|内置", re.IGNORECASE)
 PRESET_NUMBER = re.compile(
@@ -96,7 +96,7 @@ QUOTED_BACKTEST_TARGET = re.compile(
     rf"|{QUOTED_TARGET}\s*(?:的\s*)?回测)",
     re.IGNORECASE,
 )
-CN_BACKTEST_CODE = re.compile(r"(?<![A-Z0-9])(?:(?:SH|SZ|BJ|ETF)\s*)?[0-9]{6}(?![A-Z0-9])", re.IGNORECASE)
+CN_CODE_IN_TEXT = re.compile(r"(?<![A-Z0-9])(?:(?:SH|SZ|BJ|ETF)\s*)?[0-9]{6}(?![A-Z0-9])", re.IGNORECASE)
 CN_BACKTEST_TARGET = re.compile(
     r"(?:回测\s*(?:一下\s*)?(?:A\s*股|美股)?\s*([\u3400-\u9fff]{2,20})(?=[，。,.！？!?\s]|$)"
     r"|(?:执行|运行|做|帮我)\s*(?:A\s*股|美股)?\s*([\u3400-\u9fff]{2,20}?)\s*(?:的)?回测)",
@@ -105,12 +105,19 @@ CN_BACKTEST_TARGET = re.compile(
 LOG = logging.getLogger(__name__)
 
 
+class InstrumentLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    market: Literal["cn", "us"]
+    symbol: str = Field(min_length=1, max_length=16)
+
+
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=1500)
     history: list[str] = Field(default_factory=list, max_length=6)
     theme: Literal["light", "dark"] = "light"
     strategy_view: StrategyView | None = None
+    last_instrument: InstrumentLookup | None = None
 
 
 class Action(BaseModel):
@@ -165,11 +172,16 @@ class ComposedQueryIntent(BaseModel):
     limit: int | None
 
 
+class InstrumentReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["last_lookup"]
+
+
 class StrategyResearchIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
     intent: Literal["strategy_research"]
     view: StrategyView | None
-    symbol: str | None
+    symbol: str | InstrumentReference | None
     year_return: bool
     steps: list[QueryStep] | None
 
@@ -360,7 +372,8 @@ def setting_paths(parameters, sections):
     return list(visit({key: parameters[key] for key in sections if key in parameters}))
 
 
-def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view):
+def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
+               last_instrument=None):
     prompt = (
         "You route OpenQuantLab chat messages to the supplied MCP tools. "
         "Return JSON only with reply (brief text in the user's language) and up to four actions. "
@@ -405,6 +418,10 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "Also use strategy_research for an explicit free-form Custom Query without a preset. "
         "Pass steps as null if the user wants the Dash Custom Query workflow to analyze the selected page directly. "
         "Set year_return true for an explicit rolling-year price request, and copy the stock name or ticker verbatim into symbol. "
+        "When a research follow-up refers to the instrument found in the previous lookup, set symbol to "
+        "{\"source\":\"last_lookup\"} and leave view null unless the user explicitly selects a strategy page. "
+        "For a stock name or code with an unspecified market, leave view null so the backend can resolve it. "
+        "If the user names a new target, use it even when a prior lookup is available. "
         "When a web summary depends on local query data, include the same typed steps in strategy_research; "
         "it is a single confirmed analysis action. Use null for steps when no composed local result is needed. "
         "For a new stock backtest use submit_backtest alone. Include market and symbols. "
@@ -423,7 +440,8 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "with exactly one of prompt or preset. Select the preset's value from analysis_presets, "
         "in the listed Dash order for ordinal requests. Use list_analysis_presets only to list the choices. "
         "If the user asks to execute an analysis preset or stock analysis, return submit_analysis alone or ask for missing inputs. "
-        "A chat has no Dash row selection. Ask for an explicit stock symbol when the preset requires one. "
+        "For submit_analysis also accept a company name, bare code, or the last_lookup reference as symbol. "
+        "Ask for a stock name or code when the analysis needs one and there is no clear lookup reference. "
         "Use get_settings to read strategy parameters and update_settings with a nested patch for non-schedule settings. "
         "Use intent read_schedule for schedule queries (market cn, us, or all for an explicit request to list schedules). "
         "For a schedule change use intent change_schedule. Set market to cn or us and time to HH:MM for a time-only change, "
@@ -442,7 +460,9 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         + json.dumps({"tools": tools, "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
                       "analysis_presets": analysis_presets,
                       "chart_catalog": chart_catalog,
-                      "last_strategy_view": strategy_view, "history": history, "message": text}, ensure_ascii=False)
+                      "last_strategy_view": strategy_view,
+                      "last_instrument_lookup": last_instrument.model_dump() if last_instrument else None,
+                      "history": history, "message": text}, ensure_ascii=False)
     )
     settings, _ = configure_structured_output(get_llm_settings("mobile_chat"), ModelPlan.model_json_schema())
     answer = request_llm(settings, prompt).strip()
@@ -531,7 +551,7 @@ def analysis_plan(text, presets, *, custom, number):
     symbols = set(ANALYSIS_SYMBOL.findall(symbol_text)) - NON_SYMBOLS
     symbol = next(iter(symbols)) if len(symbols) == 1 else None
     if (not custom or preset["requires_symbol"]) and not symbol:
-        return Plan(reply="Specify one stock symbol for this analysis, such as SE or SZ002648.", actions=[])
+        return None
 
     us = bool(re.search(r"美股|(?<![A-Za-z])US(?![A-Za-z])", text, re.IGNORECASE))
     cn = bool(re.search(r"A\s*股|沪深|(?<![A-Za-z])(?:CN|A-share)(?![A-Za-z])", text, re.IGNORECASE))
@@ -631,7 +651,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field):
         if isinstance(intent, StrategyTableIntent) and intent.table == "catalog":
             calls.append(PlannedCall("list_views", {}, result_tool="table_catalog", result_target=intent.view))
             continue
-        if not view:
+        if not view and not (isinstance(intent, StrategyResearchIntent) and intent.symbol and intent.steps is None):
             ask("要查看哪个页面？请指定 A 股或美股，以及主策略或动态策略。",
                 "Which page should I use: A-share or US, main or dynamic strategy?")
         if isinstance(intent, (ComposedQueryIntent, StrategyResearchIntent)):
@@ -667,12 +687,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field):
                 ask("要计算哪只股票的近一年涨幅？", "Which stock should I use for the rolling-year return?")
             arguments = {"view": intent.view, "kind": "custom_query", "prompt": text}
             if intent.symbol:
-                try:
-                    market = intent.view.split("_", 1)[0]
-                    symbol, = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, [intent.symbol])
-                except ValueError as exc:
-                    raise ClarificationNeeded(str(exc)) from None
-                arguments["symbol"] = symbol
+                arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
             if query:
                 arguments["local_query"] = query.model_dump()
             if intent.year_return:
@@ -750,19 +765,70 @@ def register_mobile_chat(server, session_claims):
                 jobs.pop(key)
         jobs[job_id] = TrackedJob(owner, now + 86400, kind, theme, analysis_kind)
 
-    async def preview(call, action, arguments, role, owner):
+    async def preview(call, action, arguments, role, owner, *, message):
         if action == ANALYSIS:
             allowed = {"view", "kind", "symbol", "prompt", "preset", "run_id", "local_query", "year_return"}
+            arguments = {key: value for key, value in arguments.items() if value is not None}
             kind, view = arguments.get("kind"), arguments.get("view")
-            symbol, prompt, preset = (arguments.get(key) for key in ("symbol", "prompt", "preset"))
+            term, prompt, preset = (arguments.get(key) for key in ("symbol", "prompt", "preset"))
             if set(arguments) - allowed or kind not in ("stock_analysis", "custom_query"):
                 raise HTTPException(422, "Choose stock analysis or a custom query.")
-            if view not in ("cn", "us", "cn_dynamic", "us_dynamic", "backtest"):
+            if view not in (None, "cn", "us", "cn_dynamic", "us_dynamic", "backtest"):
                 raise HTTPException(422, "Choose a strategy view.")
-            if symbol is not None and (not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol.strip().upper())):
-                raise HTTPException(422, "Invalid stock symbol.")
+            market = view.split("_", 1)[0] if view and view != "backtest" else None
+            if view == "backtest":
+                run_id = arguments.get("run_id")
+                if tracked_job(role, owner, run_id).kind != "backtest":
+                    raise HTTPException(422, "Choose a backtest from this session.")
+                if term is not None:
+                    market = (await call("get_backtest", {"run_id": run_id})).get("market")
+                    if market not in {"cn", "us"}:
+                        raise HTTPException(422, "Wait for the backtest to finish before analyzing its instruments.")
+            elif arguments.get("run_id"):
+                raise HTTPException(422, "Supply a run ID only for backtest analysis.")
+
+            last = message.last_instrument
+            if term == {"source": "last_lookup"}:
+                if last is None:
+                    raise ClarificationNeeded("上一步没有查到唯一标的，请指定公司名称或代码。"
+                                              if re.search(r"[\u3400-\u9fff]", message.text) else
+                                              "The previous lookup has no unique match. Enter a company name or symbol.")
+                if market and market != last.market:
+                    raise ClarificationNeeded("The previous instrument belongs to a different market. Specify a matching strategy view.")
+                term, market = last.symbol, last.market
+            elif isinstance(term, str):
+                target = normalize("NFKC", term).strip()
+                request_text = normalize("NFKC", message.text)
+                pattern = re.escape(target)
+                if target.isascii():
+                    pattern = rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])"
+                mentioned = target and re.search(pattern, request_text, re.IGNORECASE)
+                if not mentioned and CN_SYMBOL.fullmatch(target.upper()) and target[-6:] in CN_CODE_IN_TEXT.findall(request_text):
+                    term, mentioned = target[-6:], True
+                if not mentioned and not (last and target.upper() == last.symbol.upper()):
+                    raise ClarificationNeeded("Specify one stock symbol or company name for this analysis.")
+            symbol = None
+            if term is not None:
+                try:
+                    market, symbol = await asyncio.to_thread(
+                        FileInfo.resolve_analysis_instrument, term, market, allow_unlisted=view == "backtest",
+                    )
+                except AmbiguousBacktestSymbol:
+                    raise
+                except ValueError as exc:
+                    raise ClarificationNeeded(str(exc)) from None
+                arguments["symbol"] = symbol
+            if view is None:
+                if not market:
+                    raise ClarificationNeeded("Specify the strategy page for this analysis.")
+                view = arguments["view"] = market
+            if kind == "stock_analysis" and arguments.get("year_return") is True and view != "backtest":
+                kind, prompt = "custom_query", message.text
+                arguments.update(kind=kind, prompt=prompt)
+            if kind == "stock_analysis" and arguments.get("year_return") is False:
+                arguments.pop("year_return")
             if kind == "stock_analysis" and not symbol:
-                raise HTTPException(422, "Enter a symbol for stock analysis.")
+                raise ClarificationNeeded("Enter a company name or symbol for stock analysis.")
             if kind == "stock_analysis" and (prompt or preset):
                 raise HTTPException(422, "Choose Custom query to enter your own prompt.")
             if kind == "custom_query" and (
@@ -778,11 +844,6 @@ def register_mobile_chat(server, session_claims):
                     raise HTTPException(422, "That analysis preset is unavailable.")
                 if preset in PRESETS_WITH_SYMBOL and not symbol:
                     raise HTTPException(422, "Enter a stock symbol for this analysis preset.")
-            if view == "backtest":
-                if tracked_job(role, owner, arguments.get("run_id")).kind != "backtest":
-                    raise HTTPException(422, "Choose a backtest from this session.")
-            elif arguments.get("run_id"):
-                raise HTTPException(422, "Supply a run ID only for backtest analysis.")
             research = {}
             if "local_query" in arguments or "year_return" in arguments:
                 if kind != "custom_query" or view == "backtest" or (arguments.get("year_return") is True and not symbol):
@@ -1059,7 +1120,7 @@ def register_mobile_chat(server, session_claims):
                     async with planner_slots:
                         plan = await asyncio.to_thread(
                             build_plan, message.text, [item[:1500] for item in message.history], tools, paths, recent,
-                            schedules, analysis_presets, catalog, message.strategy_view,
+                            schedules, analysis_presets, catalog, message.strategy_view, message.last_instrument,
                         )
                 async def repair_field(text, query, error):
                     if emit:
@@ -1094,7 +1155,7 @@ def register_mobile_chat(server, session_claims):
                         terms = arguments.get("symbols")
                         if isinstance(terms, list) and terms and all(isinstance(term, str) for term in terms):
                             quoted = QUOTED_BACKTEST_TARGET.search(message.text)
-                            cn_codes = CN_BACKTEST_CODE.findall(message.text) if arguments.get("market") == "cn" else []
+                            cn_codes = CN_CODE_IN_TEXT.findall(message.text) if arguments.get("market") == "cn" else []
                             cn_target = CN_BACKTEST_TARGET.search(message.text)
                             if len(terms) == 1 and quoted:
                                 arguments["symbols"] = [next(part for part in quoted.groups() if part)]
@@ -1107,12 +1168,15 @@ def register_mobile_chat(server, session_claims):
                                              for turn in message.history):
                                     return {"reply": "Enter the stock or ETF name or symbol you want to backtest."}
                     if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
-                        data, _ = await preview(call, action.name, arguments, role, owner)
+                        data, _ = await preview(call, action.name, arguments, role, owner, message=message)
                         return {"results": [{"tool": "list_cron_tasks", "data": data}]}
                     try:
-                        data, arguments = await preview(call, action.name, arguments, role, owner)
+                        data, arguments = await preview(call, action.name, arguments, role, owner, message=message)
+                    except ClarificationNeeded as exc:
+                        return {"reply": str(exc)}
                     except AmbiguousBacktestSymbol as exc:
-                        return {"selection": {"term": exc.term, "request": message.text, "matches": exc.matches}}
+                        return {"selection": {"term": exc.term, "request": message.text, "matches": exc.matches,
+                                              "analysis": action.name == ANALYSIS}}
                     now = monotonic()
                     for key in list(pending):
                         if pending[key].expires <= now:

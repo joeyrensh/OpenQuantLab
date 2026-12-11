@@ -296,7 +296,7 @@ def build_root_card(cfg):
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     "Global Weights", className="fs-5 fw-bold text-dark l1_label"
                 ),
             ),
@@ -346,7 +346,7 @@ def build_industry_card(cfg):
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     "Industry Sub-weights", className="fs-5 fw-bold text-dark l1_label"
                 )
             ),
@@ -394,7 +394,7 @@ def build_pnl_card(cfg):
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     "PnL Sub-weights", className="fs-5 fw-bold text-dark l1_label"
                 )
             ),
@@ -444,7 +444,7 @@ def build_stability_card(cfg):
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     "Stability Sub-weights", className="fs-5 fw-bold text-dark l1_label"
                 )
             ),
@@ -494,7 +494,7 @@ def build_strategy_card(cfg):
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     "Strategy Sub-weights", className="fs-5 fw-bold text-dark l1_label"
                 )
             ),
@@ -558,7 +558,7 @@ def build_stock_filter_card(cfg):
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get("stock_filter", "Stock Filter"),
                     className="fs-5 fw-bold text-dark l1_label",
                 )
@@ -627,7 +627,7 @@ def build_chart_display_card(cfg):
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get("chart_display", "Chart Display"),
                     className="fs-5 fw-bold text-dark l1_label",
                 )
@@ -822,7 +822,7 @@ def build_grouping_settings_card(cfg: dict) -> dbc.Card:
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get(
                         "grouping_settings", "Market & Grouping Settings"
                     ),
@@ -907,7 +907,7 @@ def build_strategy_sub_card(category_key: str, key_list: list, cfg: dict) -> dbc
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(card_title, className="fs-5 fw-bold text-dark l1_label")
+                html.H3(card_title, className="fs-5 fw-bold text-dark l1_label")
             ),
             dbc.CardBody(row_list, className="py-3 card-body"),
         ],
@@ -988,7 +988,7 @@ def build_ma_convergence_card(cfg: dict) -> dbc.Card:
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get("ma_convergence", "MA Convergence"),
                     className="fs-5 fw-bold text-dark l1_label",
                 )
@@ -1200,7 +1200,7 @@ def build_exit_rules_card(cfg: dict) -> dbc.Card:
     return dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get("exit_rules", "Stop Loss & Trailing Take-Profit"),
                     className="fs-5 fw-bold text-dark l1_label",
                 )
@@ -1234,6 +1234,7 @@ def create_schedule_card(config: dict) -> html.Div:
             [
                 html.Label(
                     LABEL_MAPPING.get(key_name, key_name),
+                    htmlFor=f"input_cron_{key_name}",
                     className="mb-1 l2_label text-truncate",
                 ),
                 dbc.Input(
@@ -1241,6 +1242,7 @@ def create_schedule_card(config: dict) -> html.Div:
                     type="text",
                     value=val,
                     placeholder="e.g. 0 6 * * 0",
+                    autoComplete="off",
                     className="custom-grp-input",
                 ),
             ],
@@ -1250,7 +1252,7 @@ def create_schedule_card(config: dict) -> html.Div:
     strategy_card = dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get(
                         "strategy_schedule", "Strategy Execution Schedule"
                     ),
@@ -1271,7 +1273,7 @@ def create_schedule_card(config: dict) -> html.Div:
     proxy_card = dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get("proxy_schedule", "Proxy Execution Schedule"),
                     className="fs-5 fw-bold text-dark l1_label mb-0",
                 )
@@ -1290,7 +1292,7 @@ def create_schedule_card(config: dict) -> html.Div:
     actions_card = dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     LABEL_MAPPING.get(
                         "actions_schedule", "Corporate Actions Fetch Schedule"
                     ),
@@ -1308,7 +1310,7 @@ def create_schedule_card(config: dict) -> html.Div:
         className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
     )
 
-    return html.Div([strategy_card, proxy_card, actions_card])
+    return html.Div([strategy_card, proxy_card, actions_card], className="settings-card-grid")
 
 
 # -------------------------- 页面布局 --------------------------
@@ -1318,80 +1320,13 @@ def create_layout(app: Dash):
         load_config()
     )  # 逻辑1：服务重新启动/加载页面时，加载 scoring_weights.json
 
-    weight_title_section = html.Div(
-        [
-            html.Button(
-                html.H6(["Weight Configuration ‹"], className="subtitle padded"),
-                id={"type": "collapse-btn", "page": "settings", "index": 0},
-                style={
-                    "backgroundColor": "transparent",
-                    "border": "none",
-                    "padding": 0,
-                    "cursor": "pointer",
-                    "width": "100%",
-                    "textAlign": "left",
-                },
-            ),
-            html.P(
-                "To adjust scoring weights freely. Click [Save to Json] or [Save as Default].",
-                className="text-secondary text-center mb-4 small page-sub-desc",
-            ),
-        ]
-    )
-
-    weight_rows = html.Div(
-        [
-            dbc.Row(
-                [
-                    dbc.Col(build_root_card(init_cfg), lg=6, md=12),
-                    dbc.Col(build_industry_card(init_cfg), lg=6, md=12),
-                ]
-            ),
-            dbc.Row(
-                [
-                    dbc.Col(build_pnl_card(init_cfg), lg=6, md=12),
-                    dbc.Col(build_stability_card(init_cfg), lg=6, md=12),
-                ]
-            ),
-            dbc.Row(
-                [
-                    dbc.Col(build_strategy_card(init_cfg), lg=6, md=12),
-                    dbc.Col(build_chart_display_card(init_cfg), lg=6, md=12),
-                ]
-            ),
-        ],
-        id={"type": "collapsible", "page": "settings", "index": 0},
-        style={"display": "block", "width": "100%"},
-    )
-
-    strategy_title_section = html.Div(
-        [
-            html.Button(
-                html.H6(["Strategy Configuration ‹"], className="subtitle padded mt-5"),
-                id={"type": "collapse-btn", "page": "settings", "index": 1},
-                style={
-                    "backgroundColor": "transparent",
-                    "border": "none",
-                    "padding": 0,
-                    "cursor": "pointer",
-                    "width": "100%",
-                    "textAlign": "left",
-                },
-            ),
-            html.P(
-                "Fine-tune strategy parameters, indicators, market grouping, and filtering criteria.",
-                className="text-secondary text-center mb-4 small page-sub-desc",
-            ),
-        ]
-    )
-
     cash_multiplier_cfg = (
         init_cfg.get("backtest_settings", {}).get("cash_multipliers") or {}
     )
     startup_cash_card = dbc.Card(
         [
             dbc.CardHeader(
-                html.Label(
+                html.H3(
                     "Startup Cash Multipliers",
                     className="fs-5 fw-bold text-dark l1_label",
                 )
@@ -1446,167 +1381,110 @@ def create_layout(app: Dash):
         className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
     )
 
-    strategy_rows = html.Div(
+    weights = html.Div(
         [
-            dbc.Row([dbc.Col(startup_cash_card, lg=12, md=12)]),
-            dbc.Row(
-                [
-                    dbc.Col(build_stock_filter_card(init_cfg), lg=6, md=12),
-                    dbc.Col(build_grouping_settings_card(init_cfg), lg=6, md=12),
-                ]
-            ),
-            dbc.Row(
-                [
-                    dbc.Col(
-                        build_strategy_sub_card("macd", BT_MACD_KEYS, init_cfg),
-                        lg=6,
-                        md=12,
-                    ),
-                    dbc.Col(
-                        build_strategy_sub_card("moving_average", BT_MA_KEYS, init_cfg),
-                        lg=6,
-                        md=12,
-                    ),
-                ]
-            ),
-            dbc.Row(
-                [
-                    dbc.Col(
-                        build_strategy_sub_card("volume_ma", BT_VOL_KEYS, init_cfg),
-                        lg=6,
-                        md=12,
-                    ),
-                    dbc.Col(
-                        build_strategy_sub_card(
-                            "window_metrics", BT_WIN_KEYS, init_cfg
-                        ),
-                        lg=6,
-                        md=12,
-                    ),
-                ]
-            ),
-            dbc.Row(
-                [
-                    dbc.Col(
-                        build_strategy_sub_card("capital_flow", BT_FLOW_KEYS, init_cfg),
-                        lg=6,
-                        md=12,
-                    ),
-                    dbc.Col(
-                        build_ma_convergence_card(init_cfg),
-                        lg=6,
-                        md=12,
-                    ),
-                ]
-            ),
-            dbc.Row(
-                [
-                    dbc.Col(
-                        build_exit_rules_card(init_cfg),
-                        lg=12,
-                        md=12,
-                    ),
-                ]
-            ),
+            build_root_card(init_cfg),
+            build_stability_card(init_cfg),
+            build_industry_card(init_cfg),
+            build_pnl_card(init_cfg),
+            build_strategy_card(init_cfg),
+            build_chart_display_card(init_cfg),
         ],
-        id={"type": "collapsible", "page": "settings", "index": 1},
-        style={"display": "block", "width": "100%"},
+        className="settings-card-grid",
     )
-
-    schedule_title_section = html.Div(
+    strategy = html.Div(
         [
-            html.Button(
-                html.H6(["Schedule Configuration ‹"], className="subtitle padded mt-5"),
-                id={"type": "collapse-btn", "page": "settings", "index": 2},
-                style={
-                    "backgroundColor": "transparent",
-                    "border": "none",
-                    "padding": 0,
-                    "cursor": "pointer",
-                    "width": "100%",
-                    "textAlign": "left",
-                },
-            ),
-            html.P(
-                "Set crontab timings for strategy execution and proxy data collection.",
-                className="text-secondary text-center mb-4 small page-sub-desc",
-            ),
-        ]
-    )
-
-    schedule_rows = html.Div(
-        [
-            dbc.Row(
-                [
-                    dbc.Col(
-                        create_schedule_card(init_cfg),
-                        lg=12,
-                        md=12,
-                    ),
-                ]
-            ),
+            html.Div(startup_cash_card, className="settings-wide-card"),
+            build_stock_filter_card(init_cfg),
+            build_grouping_settings_card(init_cfg),
+            build_strategy_sub_card("macd", BT_MACD_KEYS, init_cfg),
+            build_strategy_sub_card("moving_average", BT_MA_KEYS, init_cfg),
+            build_strategy_sub_card("volume_ma", BT_VOL_KEYS, init_cfg),
+            build_strategy_sub_card("window_metrics", BT_WIN_KEYS, init_cfg),
+            build_strategy_sub_card("capital_flow", BT_FLOW_KEYS, init_cfg),
+            build_ma_convergence_card(init_cfg),
+            html.Div(build_exit_rules_card(init_cfg), className="settings-wide-card"),
         ],
-        id={"type": "collapsible", "page": "settings", "index": 2},
-        style={"display": "block", "width": "100%"},
+        className="settings-card-grid",
     )
-
-    # 4. 底部操作按钮区域（包含 Save as Default 按钮）
-    button_section = html.Div(
-        [
-            dbc.Button(
-                "Reset to Default",
-                id="btn-reset",
-                color="secondary",
-                outline=True,
-                className="py-2 rounded-2 weight-btn-reset",
-                style={"flex": "1 1 0"},
-            ),
-            dbc.Button(
-                "Save as Default",
-                id="btn-save-default",
-                color="warning",
-                className="py-2 rounded-2 weight-btn-save-default",
-                style={"flex": "1 1 0"},
-            ),
-            dbc.Button(
-                "Save to Json",
-                id="btn-save",
-                color="primary",
-                className="py-2 rounded-2 weight-btn-save",
-                style={"flex": "1 1 0"},
-            ),
-        ],
-        className="d-flex gap-4 mt-5 mb-4 flex-row grp-inputs-row",
-    )
-
-    msg_section = html.Div(
-        id="save-msg", className="text-center mb-4 fw-medium save-message-tip"
-    )
-
-    preview_section = html.Div(
-        [
-            html.H6("Real-time Configuration Preview", className="subtitle padded"),
-            dcc.Textarea(
-                id="json-preview", className="json-preview-box", readOnly=True
-            ),
-        ]
-    )
-
-    sub_page_content = [
-        weight_title_section,
-        weight_rows,
-        strategy_title_section,
-        strategy_rows,
-        schedule_title_section,
-        schedule_rows,
-        button_section,
-        msg_section,
-        preview_section,
+    panels = [
+        ("weights", "Scoring & display", "Set the relative importance of each signal and the chart display ranges.", weights),
+        ("strategy", "Strategy rules", "Set capital, stock filters, signals, and exit conditions.", strategy),
+        ("schedule", "Scheduled jobs", "Edit the cron expressions for strategy runs, proxies, and corporate actions.",
+         create_schedule_card(init_cfg)),
     ]
-
+    navigation = dcc.RadioItems(
+        id="settings-section",
+        options=[
+            {"label": "Weights", "value": "weights"},
+            {"label": "Strategy", "value": "strategy"},
+            {"label": "Schedule", "value": "schedule"},
+        ],
+        value="weights",
+        className="settings-section-nav",
+    )
+    actions = html.Div(
+        [
+            html.Div(id="save-msg", className="settings-save-message", role="status", **{"aria-live": "polite"}),
+            html.Div(
+                [
+                    dbc.Button("Save changes", id="btn-save", className="settings-save-primary"),
+                    dbc.Button("Save as default", id="btn-save-default", className="settings-save-secondary"),
+                    dbc.Button("Reset to default", id="btn-reset", className="settings-reset"),
+                ],
+                className="settings-action-buttons",
+            ),
+        ],
+        className="settings-action-bar",
+    )
+    preview = html.Details(
+        [
+            html.Summary("Live JSON preview"),
+            dcc.Textarea(
+                id="json-preview", className="json-preview-box", readOnly=True,
+                title="Live configuration JSON",
+            ),
+        ],
+        className="settings-json",
+    )
     return html.Div(
         [
-            html.Div(sub_page_content, className="sub_page"),
+            html.Header(
+                [
+                    html.H1("Settings"),
+                    html.P("Configure scoring, strategy rules, and scheduled jobs."),
+                ],
+                className="settings-heading",
+            ),
+            html.Div(
+                [
+                    html.Aside(
+                        [navigation, actions],
+                        className="settings-sidebar",
+                        **{"aria-label": "Settings sections and actions"},
+                    ),
+                    html.Div(
+                        [
+                            html.Section(
+                                [
+                                    html.Header(
+                                        [html.H2(title, id=f"settings-{key}-title"), html.P(description)],
+                                        className="settings-section-heading",
+                                    ),
+                                    content,
+                                ],
+                                id=f"settings-panel-{key}",
+                                hidden=key != "weights",
+                                **{"aria-labelledby": f"settings-{key}-title"},
+                            )
+                            for key, title, description, content in panels
+                        ] + [preview],
+                        id="settings-main",
+                        className="settings-content",
+                    ),
+                ],
+                className="settings-workspace",
+            ),
         ],
         className="page settings-page",
     )
@@ -1691,6 +1569,29 @@ def _settings_slider_mark_specs():
 
 # -------------------------- 回调注册主函数 --------------------------
 def register_callbacks(app: Dash):
+    app.clientside_callback(
+        """
+        function(section) {
+            const sectionChanged = dash_clientside.callback_context.triggered_id === "settings-section";
+            requestAnimationFrame(() => {
+                const content = document.getElementById("settings-main");
+                if (sectionChanged && content && content.getBoundingClientRect().top < 0) {
+                    content.scrollIntoView();
+                }
+                const selectedTab = document.getElementById("tab-settings");
+                const menu = selectedTab?.closest(".all-tabs");
+                if (menu) {
+                    const clipped = selectedTab.getBoundingClientRect().right - menu.getBoundingClientRect().right;
+                    if (clipped > 0) menu.scrollLeft += Math.ceil(clipped);
+                }
+            });
+            return ["weights", "strategy", "schedule"].map(key => key !== section);
+        }
+        """,
+        [Output(f"settings-panel-{key}", "hidden") for key in ("weights", "strategy", "schedule")],
+        Input("settings-section", "value"),
+    )
+
     slider_mark_specs = _settings_slider_mark_specs()
     if slider_mark_specs:
 

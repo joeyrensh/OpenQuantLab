@@ -22,6 +22,10 @@ class AmbiguousBacktestSymbol(ValueError):
         super().__init__(f"Multiple instruments match {term!r}. Choose a full symbol: {choices}")
 
 
+class InstrumentNotFound(ValueError):
+    pass
+
+
 def _lookup_key(value):
     return "".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
@@ -183,6 +187,35 @@ class FileInfo:
     @classmethod
     def resolve_backtest_symbols(cls, market, terms):
         """Resolve company names and unprefixed CN codes using the market snapshot."""
+        return cls._resolve_instrument_symbols(market, terms, allow_unlisted=True)
+
+    @classmethod
+    def resolve_analysis_instrument(cls, term, market=None, *, allow_unlisted=False):
+        """Return the market and canonical analysis symbol from the daily instrument directory."""
+        if not isinstance(term, str) or not term.strip() or len(term) > 160:
+            raise ValueError("Enter a stock name or code.")
+        code = _lookup_key(term).upper()
+        if market is None and (CN_SYMBOL.fullmatch(code) or BARE_CN_CODE.fullmatch(code)):
+            market = "cn"
+        if market is not None:
+            symbol, = cls._resolve_instrument_symbols(market, [term], allow_unlisted=allow_unlisted)
+            return market, symbol
+
+        matches = []
+        for candidate in ("cn", "us"):
+            try:
+                symbol, = cls._resolve_instrument_symbols(candidate, [term], allow_unlisted=False)
+            except InstrumentNotFound:
+                continue
+            matches.append((candidate, symbol))
+        if len(matches) > 1:
+            raise ValueError("The instrument matches both markets. Specify A-shares or US equities.")
+        if not matches:
+            raise InstrumentNotFound(f"No match for {term!r} in the latest CN or US market data. Enter the full symbol.")
+        return matches[0]
+
+    @classmethod
+    def _resolve_instrument_symbols(cls, market, terms, *, allow_unlisted):
         if market not in ("cn", "us"):
             raise ValueError("Choose the CN or US market.")
         if not 1 <= len(terms) <= 100 or any(
@@ -207,16 +240,16 @@ class FileInfo:
                 matches = [(symbol, name) for symbol, name, name_key in names if name_key == key]
                 if not matches:
                     # Explicit tickers may refer to securities absent from today's snapshot.
-                    if (market == "cn" and CN_SYMBOL.fullmatch(code)) or (
+                    if allow_unlisted and ((market == "cn" and CN_SYMBOL.fullmatch(code)) or (
                         market == "us" and term.strip() == code and US_SYMBOL.fullmatch(code)
-                    ):
+                    )):
                         symbols.append(code)
                         continue
                     matches = [(symbol, name) for symbol, name, name_key in names if key in name_key]
             if len(matches) > 1:
                 raise AmbiguousBacktestSymbol(term, sorted(matches))
             if not matches:
-                raise ValueError(f"No match for {term!r} in the latest {market.upper()} market data. Enter the full symbol.")
+                raise InstrumentNotFound(f"No match for {term!r} in the latest {market.upper()} market data. Enter the full symbol.")
             symbols.append(matches[0][0])
         return list(dict.fromkeys(symbols))
 

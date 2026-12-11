@@ -433,6 +433,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                     preset: str | None = None, run_id: str | None = None,
                     local_query: StrategyQuery | None = None, year_return: bool = False) -> dict[str, Any]:
     """SUPERADMIN. Run the exact Dash AI Analysis or Custom Query backend asynchronously.
+    A supplied symbol may be a company name or bare code. It is resolved using the market's latest daily data.
     For page holdings questions, name the holdings in your prompt. For backtest context, pass run_id.
     Custom Query can include a validated local_query or a selected stock's adjusted rolling-year return.
     """
@@ -445,9 +446,11 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         result = ops.backtest_result(run_id)
         context = {"kind": "backtest", "market": result["market"],
                    "date": result["date"], "symbols": result["s"]}
+        market = result["market"]
     else:
         ops.validate_view(view)
-    selected = ops.validate_symbols([symbol])[0] if symbol else ""
+        market = view.split("_", 1)[0]
+    selected = FileInfo.resolve_analysis_instrument(symbol, market, allow_unlisted=view == "backtest")[1] if symbol else ""
     if kind == "stock_analysis" and not selected:
         raise ValueError("A symbol is required for stock_analysis")
     if preset:

@@ -8,6 +8,7 @@
   const question = document.querySelector("#question");
   const history = [];
   let lastStrategyView = null;
+  let lastInstrument = null;
   const running = new Map();
   const chartFrames = new WeakMap();
   let mathReady;
@@ -162,6 +163,7 @@
   function showLogin() {
     history.length = 0;
     lastStrategyView = null;
+    lastInstrument = null;
     login.hidden = false;
     document.querySelector("#chat").hidden = true;
     document.querySelector("#role").textContent = "";
@@ -446,8 +448,8 @@
     }
   }
 
-  function showBacktestSelection({term, request, matches}) {
-    const parent = card("Choose a backtest instrument");
+  function showInstrumentSelection({term, request, matches, analysis}) {
+    const parent = card(analysis ? "Choose an analysis instrument" : "Choose a backtest instrument");
     node("p", `“${term}” matches ${matches.length} instruments. Select a symbol to edit your request.`, parent);
     table(parent, ["Symbol", "Name"], matches);
     const index = request.toLowerCase().indexOf(term.toLowerCase());
@@ -748,7 +750,9 @@
           strategyViews.add(data.view);
         }
       }
-      const response = await streamMessage({text, history: history.slice(-6), theme, strategy_view: lastStrategyView}, (type, data) => {
+      const body = {text, history: history.slice(-6), theme, strategy_view: lastStrategyView, last_instrument: lastInstrument};
+      lastInstrument = null;
+      const response = await streamMessage(body, (type, data) => {
         if (type === "chart") {
           rememberResult(data);
           showResult(data);
@@ -764,9 +768,14 @@
       if (history.length > 6) history.shift();
       for (const output of response.results || []) rememberResult(output);
       if (strategyViews.size) lastStrategyView = strategyViews.size === 1 ? [...strategyViews][0] : null;
+      const lookups = (response.results || []).filter(output => output.tool === "search_instruments");
+      if (lookups.length === 1) {
+        const {market, rows, total} = lookups[0].data;
+        if (total === 1 && rows?.length === 1 && rows[0].SYMBOL) lastInstrument = {market, symbol: rows[0].SYMBOL};
+      }
       if (response.selection) {
         heading.textContent = "Select an instrument to continue.";
-        showBacktestSelection(response.selection);
+        showInstrumentSelection(response.selection);
         finishActivity(heading.textContent);
       } else if (response.confirmation) {
         confirm(response.confirmation, outcome => {

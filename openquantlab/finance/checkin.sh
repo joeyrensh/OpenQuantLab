@@ -4,19 +4,24 @@ set -euo pipefail
 SRC_DIR="./openquantlab"
 DST_DIR="./git-repo/openquantlab/openquantlab"
 RELEASE_VERSION=""
+RELEASE_NOTES=""
+RELEASE_NOTES_FILE=""
 
 usage() {
     cat <<'EOF'
 用法:
-  ./sync_release.sh [-r|--release <版本号>]
+  ./checkin.sh [-r|--release <版本号>] [-n|--notes <说明文本>] [-f|--notes-file <文件路径>]
 
 参数:
-  -r, --release <version>   同步推送 master 后，在 GitHub Releases 创建对应版本（如 v0.1.0 或 0.1.0）
-                            若同名 Release 或远端/本地 tag 已存在，会先删除再重新发布
-  -h, --help                显示帮助信息
+  -r, --release <version>      同步推送 master 后，在 GitHub Releases 创建对应版本
+                               若同名 Release 或远端/本地 tag 已存在，会先删除再重新发布
+  -n, --notes <text>           指定 Release Note 文本（支持多行或 \n 换行）
+  -f, --notes-file <path>      从文件读取 Release Note（如 CHANGELOG.md 或 release_notes.md）
+  -h, --help                   显示帮助信息
 
 默认行为:
   不指定 --release 时，仅复制代码、提交并推送到 origin master。
+  指定 --release 但未传 --notes / --notes-file 时，会自动生成默认说明，或使用 --generate-notes 风格提示。
 EOF
 }
 
@@ -40,6 +45,32 @@ while [[ $# -gt 0 ]]; do
             fi
             shift
             ;;
+        -n|--notes)
+            if [[ -z "${2:-}" ]]; then
+                echo "错误：$1 需要提供说明内容" >&2
+                usage
+                exit 1
+            fi
+            RELEASE_NOTES="$2"
+            shift 2
+            ;;
+        --notes=*)
+            RELEASE_NOTES="${1#*=}"
+            shift
+            ;;
+        -f|--notes-file)
+            if [[ -z "${2:-}" ]]; then
+                echo "错误：$1 需要指定文件路径" >&2
+                usage
+                exit 1
+            fi
+            RELEASE_NOTES_FILE="$2"
+            shift 2
+            ;;
+        --notes-file=*)
+            RELEASE_NOTES_FILE="${1#*=}"
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -51,6 +82,15 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# 若指定了 --notes-file，先校验文件存在性并转为绝对路径（因为后面会 cd 到 DST_DIR）
+if [[ -n "$RELEASE_NOTES_FILE" ]]; then
+    if [[ ! -f "$RELEASE_NOTES_FILE" ]]; then
+        echo "错误：Release Note 文件不存在: $RELEASE_NOTES_FILE" >&2
+        exit 1
+    fi
+    RELEASE_NOTES_FILE="$(cd "$(dirname "$RELEASE_NOTES_FILE")" && pwd)/$(basename "$RELEASE_NOTES_FILE")"
+fi
 
 if [[ -n "$RELEASE_VERSION" ]]; then
     if [[ "$RELEASE_VERSION" != v* ]]; then
@@ -127,9 +167,21 @@ if [[ -n "${RELEASE_TAG:-}" ]]; then
     fi
 
     echo "正在创建并发布 GitHub Release: $RELEASE_TAG ..."
-    gh release create "$RELEASE_TAG" \
-        --target master \
-        --title "$RELEASE_TAG" \
-        --notes "Release $RELEASE_TAG from master"
+    if [[ -n "$RELEASE_NOTES_FILE" ]]; then
+        gh release create "$RELEASE_TAG" \
+            --target master \
+            --title "$RELEASE_TAG" \
+            --notes-file "$RELEASE_NOTES_FILE"
+    elif [[ -n "$RELEASE_NOTES" ]]; then
+        gh release create "$RELEASE_TAG" \
+            --target master \
+            --title "$RELEASE_TAG" \
+            --notes "$RELEASE_NOTES"
+    else
+        gh release create "$RELEASE_TAG" \
+            --target master \
+            --title "$RELEASE_TAG" \
+            --generate-notes
+    fi
     echo "GitHub Release $RELEASE_TAG 发布完成。"
 fi
