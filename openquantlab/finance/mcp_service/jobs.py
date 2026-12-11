@@ -12,6 +12,36 @@ import time
 from uuid import uuid4
 
 
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CREDENTIAL = re.compile(
+    r"""["']?\b(?:authorization|password|secret|api[_ -]?key|(?:access[_ -]?)?token|cookie)\b["']?\s*[:=]"""
+    r"|\bBearer\s+\S+|://[^/\s@]+@",
+    re.IGNORECASE,
+)
+
+
+def cron_log_tail(path):
+    try:
+        with path.open("rb") as log:
+            end = log.seek(0, os.SEEK_END)
+            start = log.seek(max(0, end - 16_384))
+            lines = log.read(end - start).decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    if start:
+        lines = lines[1:]
+    output = []
+    for line in lines:
+        line = _ANSI_ESCAPE.sub("", line)
+        if _CREDENTIAL.search(line):
+            continue
+        line = re.sub(r"[\x00-\x1f\x7f]|[▏▎▍▌▋▊▉█━─]{4,}", "", line).strip()
+        if line and (not output or line != output[-1]):
+            output.append(line[:320])
+    return {"offset": end, "text": "\n".join(output[-24:])}
+
+
 class Jobs:
     def __init__(self, directory: Path):
         self.directory = directory
@@ -96,17 +126,19 @@ class Jobs:
             raise
         return {"job_id": job_id, "kind": kind, "status": "queued"}
 
-    async def watch(self, job_id, owner):
+    async def watch(self, job_id, owner, *, include_cron_log=False):
         from finance.utility.task_stream import stream_state
 
-        filename = f"{job_id}.json"
+        filenames = {f"{job_id}.json"}
+        if include_cron_log:
+            filenames.add(f"{job_id}.log")
         async for state in stream_state(
-            self.directory, partial(self.get, job_id, owner),
-            active={"queued", "running"}, matches=lambda path: Path(path).name == filename,
+            self.directory, partial(self.get, job_id, owner, include_cron_log=include_cron_log),
+            active={"queued", "running"}, matches=lambda path: Path(path).name in filenames,
         ):
             yield state
 
-    def get(self, job_id, owner):
+    def get(self, job_id, owner, *, include_cron_log=False):
         if not re.fullmatch(r"[0-9a-f]{32}", job_id):
             raise ValueError("Invalid job ID")
         try:
@@ -118,4 +150,8 @@ class Jobs:
         if result.pop("instance") != self.instance and result["status"] in ("queued", "running"):
             result["status"] = "failed"
             result["error"] = "Service restarted before the job completed"
+        if include_cron_log and result["kind"] == "cron":
+            tail = cron_log_tail(self.directory / f"{job_id}.log")
+            if tail is not None:
+                result["cron_log"] = tail
         return result

@@ -124,6 +124,40 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
 .confirmation td { overflow-wrap: anywhere; }
 .actions { display: flex; gap: .55rem; margin-top: .65rem; }
 .actions button:last-child { background: var(--surface); color: var(--text); border: 1px solid var(--line); }
+.cron-hint, .cron-feedback, .cron-fields small { color: var(--muted); font-size: .875rem; }
+.cron-form .actions { flex-wrap: wrap; }
+.cron-form .actions button:first-child { background: var(--surface); color: var(--text); border: 1px solid var(--line); }
+.cron-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: .75rem;
+}
+.cron-fields fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: .5rem .7rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.cron-fields legend { padding-inline: .2rem; font-weight: 600; }
+.cron-fields small { display: block; margin-top: .3rem; }
+.cron-fields :is(input:not([type="checkbox"]), select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  padding: .4rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: max(16px, 1rem);
+  color-scheme: light dark;
+}
+.cron-fields input[type="checkbox"] { width: 1em; height: 1em; margin: 0; padding: 0; }
+.cron-choices { display: flex; flex-wrap: wrap; gap: 0 .7rem; }
+.cron-choices label, .cron-toggle { display: inline-flex; gap: .4rem; align-items: center; min-height: 44px; }
+.cron-feedback:empty { display: none; }
 .chart-card { padding: .65rem 0; }
 .chart-card > :is(h2, a, details) { margin-inline: .65rem; }
 .chart-card > a { display: inline-block; margin-top: .25rem; font-size: .875rem; color: var(--muted); }
@@ -188,6 +222,13 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   color: var(--muted);
 }
 .task-activity-scroll li + li { margin-top: .2rem; }
+.cron-log {
+  margin: 0;
+  color: var(--muted);
+  font: .8rem/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .task-reasoning {
   margin-block: .55rem;
   padding-inline-start: .6rem;

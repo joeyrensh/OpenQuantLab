@@ -85,6 +85,44 @@ INT_LIMITS = {
     "trade_date_offset": (0, 365), "target": (1, 2000), "workers": (1, 50),
     "timeout": (1, 30), "max_pages": (1, 10), "batch": (1, 300),
 }
+LOOKBACKS = ("1w", "2w", "3w", "1m", "2m")
+CRON_FIELD_HELP = {
+    "strategies": ("Strategies", "Choose one or more strategies. All must be selected by itself."),
+    "trade_date_offset": ("Trading-day offset", "Use 0 for the latest trading session, 1 for the previous session."),
+    "skip_crawl": ("Skip market data fetch", "Use the market data already on the server."),
+    "force_run": ("Force strategy run", "Run the strategy even if results already exist for the session."),
+    "target": ("Proxy target", "Number of proxies to collect."),
+    "workers": ("Workers", "Number of concurrent proxy checks."),
+    "timeout": ("Timeout (seconds)", "Time limit for each proxy check."),
+    "max_pages": ("Max source pages", "Limit how many source pages are fetched."),
+    "skip_verify": ("Skip proxy verification", "Collect proxy addresses without testing them."),
+    "symbols": ("Symbols", "Separate stock codes with commas or spaces. Leave blank for the configured universe."),
+    "incremental": ("Incremental update", "Fetch corporate actions for recently affected instruments."),
+    "lookback": ("Lookback", "Period to scan in incremental mode."),
+    "start_date": ("Start date", "Earliest date to fetch in full-history mode."),
+    "batch": ("Batch size", "Number of instruments written in each batch."),
+    "force_refresh": ("Force refresh", "Clear the saved checkpoint and fetch the requested history again."),
+}
+
+
+def cron_argument_fields(name: str) -> list[dict]:
+    fields = []
+    for key, (label, help_text) in CRON_FIELD_HELP.items():
+        if key not in CRON_FIELDS[name]:
+            continue
+        field = {"name": key, "label": label, "help": help_text}
+        if key in BOOL_FLAGS:
+            field["type"] = "boolean"
+        elif key in INT_LIMITS:
+            field.update(type="integer", minimum=INT_LIMITS[key][0], maximum=INT_LIMITS[key][1])
+        elif key == "strategies":
+            field.update(type="multi_choice", choices=STRATEGIES[name])
+        elif key == "lookback":
+            field.update(type="choice", choices=LOOKBACKS)
+        else:
+            field["type"] = "date" if key == "start_date" else "symbols"
+        fields.append(field)
+    return fields
 
 
 def chart_views() -> dict:
@@ -421,11 +459,16 @@ def cron_arguments(name: str, overrides: dict) -> tuple[list[str], dict]:
         elif key == "symbols":
             if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
                 raise ValueError("symbols must be a list of stock symbols")
-            command += [option, *validate_symbols(value)]
+            args[key] = validate_symbols(value)
+            command += [option, *args[key]]
         elif key == "start_date":
-            command += [option, date.fromisoformat(value).isoformat()]
+            try:
+                args[key] = date.fromisoformat(value).isoformat()
+            except (TypeError, ValueError) as exc:
+                raise ValueError("start_date must be a valid date in YYYY-MM-DD format") from exc
+            command += [option, args[key]]
         elif key == "lookback":
-            if value not in ("1w", "2w", "3w", "1m", "2m"):
+            if value not in LOOKBACKS:
                 raise ValueError("lookback must be 1w, 2w, 3w, 1m, or 2m")
             command += [option, value]
     return command, args

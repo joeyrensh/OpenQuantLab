@@ -26,7 +26,7 @@ from starlette.responses import FileResponse, HTMLResponse, Response
 from finance import FINANCE_ROOT
 from finance.utility.fileinfo import FileInfo
 from finance.utility.strategy_query import StrategyQuery, execute_strategy_query, query_field_catalog
-from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
+from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
 import operations as ops
@@ -360,7 +360,7 @@ def list_cron_tasks() -> dict[str, Any]:
     """SUPERADMIN. List the active scheduled scripts, schedules and typed allowed arguments."""
     admin()
     return {"jobs": [{"name": name, "schedule": job["schedule"], "defaults": job["defaults"],
-                      "allowed_args": sorted(ops.CRON_FIELDS[name])}
+                      "allowed_args": sorted(ops.CRON_FIELDS[name]), "argument_fields": ops.cron_argument_fields(name)}
                      for name, job in ops.configured_cron().items()]}
 
 
@@ -504,24 +504,26 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
 
 
 @admin_server.tool(annotations=READ)
-def get_job(job_id: str) -> dict[str, Any]:
-    """SUPERADMIN. Read current job status. Use watch_job for streamed progress."""
-    return JOBS.get(job_id, admin().name)
+def get_job(job_id: str, include_cron_log: bool = False) -> dict[str, Any]:
+    """SUPERADMIN. Read current job status, optionally including recent output from a cron job."""
+    return JOBS.get(job_id, admin().name, include_cron_log=include_cron_log)
 
 
 @admin_server.tool(annotations=READ)
-async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False) -> dict[str, Any]:
+async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False,
+                    stream_cron_log: bool = False) -> dict[str, Any]:
     """SUPERADMIN. Stream analysis or cron progress and return the final job.
 
     Call submit_analysis or run_cron_task first. Use get_job to read a
     snapshot without waiting. Only the submitting account can watch a job.
-    Clients that recognize analysis preview messages can set stream_analysis.
+    Clients can opt in to analysis previews or recent cron output.
     """
     step = 0
     previous = []
     previous_preview = ""
     previous_reasoning = {}
-    async with aclosing(JOBS.watch(job_id, admin().name)) as states:
+    previous_log = None
+    async with aclosing(JOBS.watch(job_id, admin().name, include_cron_log=stream_cron_log)) as states:
         async for state in states:
             messages = state.get("progress", [])
             # The on-disk history is bounded. Match the overlapping tail so
@@ -543,6 +545,11 @@ async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False) ->
                 step += 1
                 await ctx.report_progress(step, message=ANALYSIS_REASONING_PREFIX + json.dumps(reasoning, ensure_ascii=False))
                 previous_reasoning = reasoning
+            log = state.get("cron_log")
+            if stream_cron_log and log and log != previous_log:
+                step += 1
+                await ctx.report_progress(step, message=CRON_LOG_PREFIX + json.dumps(log, ensure_ascii=False))
+                previous_log = log
             if state.get("status") not in ("queued", "running"):
                 return state
     raise RuntimeError("Job ended without a terminal state")

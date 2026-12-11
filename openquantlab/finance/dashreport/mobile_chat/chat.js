@@ -20,6 +20,9 @@
     industry_strength: "Industry Strength", strategy: "Strategy Tracking", trade: "Position Trend",
     pnl_trend: "Earnings Trend", industry_position: "Position Weight",
     industry_profit: "Earnings Weight", kline: "Candlestick & Trades"};
+  const cronLabels = {cn_stock: "A-share strategy", us_stock: "US strategy",
+    cn_proxy: "Mainland China proxy data", overseas_proxy: "Overseas proxy data",
+    cn_actions: "A-share corporate actions", us_actions: "US corporate actions"};
 
   window.addEventListener("message", event => {
     const frame = event.source && chartFrames.get(event.source);
@@ -90,8 +93,8 @@
     }).catch(() => {});
   }
 
-  async function api(path, body) {
-    const response = await fetch(path, body === undefined ? {} : {
+  async function api(path, body, signal) {
+    const response = await fetch(path, body === undefined ? {signal} : {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     });
     const value = await response.json();
@@ -423,15 +426,20 @@
     }
     if (tool === "list_cron_tasks" && Array.isArray(data.jobs)) {
       const parent = card("Scheduled tasks", false, container);
-      const labels = {cn_stock: "A-share strategy", us_stock: "US strategy",
-        cn_proxy: "Mainland China proxy data", overseas_proxy: "Overseas proxy data",
-        cn_actions: "A-share corporate actions", us_actions: "US corporate actions"};
       if (data.jobs.length) {
-        table(parent, ["Task", "Cron expression"], data.jobs.map(job => [labels[job.name] || job.name, job.schedule]));
+        table(parent, ["Task", "Cron expression"], data.jobs.map(job => [cronLabels[job.name] || job.name, job.schedule]));
         details(parent, "Full data", data);
       } else {
         node("p", "No matching scheduled tasks.", parent);
       }
+      return;
+    }
+    if (tool === "cron_preview") {
+      const parent = card("Scheduled task preview", false, container);
+      node("p", cronLabels[data.task] || data.task, parent);
+      const args = Object.entries(data.args || {});
+      if (args.length) table(parent, ["Parameter", "Value"], args.map(([key, value]) => [key, JSON.stringify(value)]));
+      else node("p", "This run would use the script defaults.", parent);
       return;
     }
     const titles = {query_table: "Holdings", get_settings: "Strategy settings", list_cron_tasks: "Scheduled tasks",
@@ -467,12 +475,17 @@
     });
   }
 
-  function watch(jobId) {
+  function watch(jobId, kind) {
     if (running.has(jobId)) return;
+    const previousJob = sessionStorage.getItem("openquant_mobile_job");
+    let taskKind = kind || (previousJob === jobId && sessionStorage.getItem("openquant_mobile_job_kind"));
     sessionStorage.setItem("openquant_mobile_job", jobId);
+    if (taskKind) sessionStorage.setItem("openquant_mobile_job_kind", taskKind);
+    else sessionStorage.removeItem("openquant_mobile_job_kind");
     const parent = card("Task progress");
     node("p", jobId, parent).className = "task-id";
     const current = node("p", "Connecting…", parent);
+    current.setAttribute("role", "status");
     const activity = node("details", undefined, parent);
     activity.className = "task-activity";
     activity.open = true;
@@ -486,6 +499,26 @@
     const progress = node("ul", undefined, feed);
     const reasoning = node("div", undefined, feed);
     const reasoningPanels = new Map();
+    const execution = node("details", undefined, parent);
+    execution.open = true;
+    execution.hidden = true;
+    execution.className = "task-activity";
+    node("summary", "Execution log", execution);
+    const log = node("pre", "Waiting for script output…", execution);
+    log.className = "cron-log task-activity-scroll";
+    log.tabIndex = 0;
+    log.setAttribute("aria-label", "Recent execution log");
+    let logOffset = -1;
+    function renderLog(snapshot) {
+      if (!snapshot || snapshot.offset < logOffset) return;
+      execution.hidden = false;
+      const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
+      if (snapshot.text && snapshot.text !== log.textContent) {
+        log.textContent = snapshot.text;
+        if (atBottom) log.scrollTop = log.scrollHeight;
+      }
+      logOffset = snapshot.offset;
+    }
     const summary = node("div", undefined, parent);
     const analysisPreview = node("div", undefined, feed);
     analysisPreview.hidden = true;
@@ -521,9 +554,19 @@
       scrollActivity();
     }
     function render(data, isFinal = false) {
+      if (data.kind === "cron") {
+        taskKind = "cron";
+        if (sessionStorage.getItem("openquant_mobile_job") === jobId) {
+          sessionStorage.setItem("openquant_mobile_job_kind", taskKind);
+        }
+        execution.hidden = false;
+        renderLog(data.cron_log);
+        if (!isFinal) scheduleStatusCheck();
+      }
       const labels = {queued: "Queued", running: "Running", charting: "Backtest complete. Preparing charts…",
         done: "Complete", failed: "Failed", not_found: "Task not found"};
-      current.textContent = labels[data.status] || data.status || "Awaiting status";
+      const label = labels[data.status] || data.status || "Awaiting status";
+      if (current.textContent !== label) current.textContent = label;
       for (const message of Array.isArray(data.progress) ? data.progress : [data.progress]) {
         if (message) add(message);
       }
@@ -568,14 +611,56 @@
         scrollActivity();
       }
     }
+    let finished = false;
+    let statusTimer;
+    let checkingStatus = false;
     function finish() {
+      finished = true;
+      clearTimeout(statusTimer);
       stream.close();
       running.delete(jobId);
-      if (sessionStorage.getItem("openquant_mobile_job") === jobId) sessionStorage.removeItem("openquant_mobile_job");
+      if (sessionStorage.getItem("openquant_mobile_job") === jobId) {
+        sessionStorage.removeItem("openquant_mobile_job");
+        sessionStorage.removeItem("openquant_mobile_job_kind");
+      }
+    }
+    function complete(data) {
+      if (finished) return;
+      render(data, true);
+      finish();
+    }
+    function scheduleStatusCheck(delay = 5000) {
+      if (finished || statusTimer != null || checkingStatus) return;
+      statusTimer = setTimeout(checkCronStatus, delay);
+    }
+    async function checkCronStatus() {
+      statusTimer = undefined;
+      checkingStatus = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const data = await api(path, undefined, controller.signal);
+        if (finished) return;
+        if (["queued", "running"].includes(data.status)) render(data);
+        else complete(data);
+      } catch (error) {
+        if (finished) return;
+        if ([401, 403, 404].includes(error.status)) {
+          current.textContent = error.message;
+          finish();
+        } else {
+          current.textContent = "Reconnecting to task status…";
+        }
+      } finally {
+        clearTimeout(timeout);
+        checkingStatus = false;
+        scheduleStatusCheck();
+      }
     }
     const path = `${prefix}/jobs/${encodeURIComponent(jobId)}`;
     const stream = new EventSource(path + "/events");
     running.set(jobId, stream);
+    if (taskKind === "cron") scheduleStatusCheck();
     stream.addEventListener("state", event => render(JSON.parse(event.data)));
     stream.addEventListener("progress", event => add(JSON.parse(event.data).message));
     stream.addEventListener("analysis_preview", event => {
@@ -583,22 +668,31 @@
       updateAnalysisPreview(data.text, data.html);
     });
     stream.addEventListener("analysis_reasoning", event => updateReasoning(JSON.parse(event.data)));
+    stream.addEventListener("cron_log", event => {
+      if (!finished) renderLog(JSON.parse(event.data));
+    });
     stream.addEventListener("tool", event => {
       const message = toolMessage(JSON.parse(event.data));
       if (message) add(message);
     });
     stream.addEventListener("chart", event => showResult(JSON.parse(event.data), charts));
     stream.addEventListener("complete", event => {
-      render(JSON.parse(event.data), true);
-      finish();
+      complete(JSON.parse(event.data));
     });
     async function disconnected() {
+      if (finished) return;
       stream.close();
+      if (taskKind === "cron") {
+        scheduleStatusCheck(0);
+        return;
+      }
       try {
         const data = await api(path);
+        if (finished) return;
         const active = ["queued", "running"].includes(data.status);
         render(data, !active);
         if (!active && !(data.kind === "backtest" && data.status === "done")) return finish();
+        if (taskKind === "cron") return;
       } catch (error) {
         current.textContent = error.message;
       }
@@ -612,6 +706,90 @@
     }
     stream.addEventListener("unavailable", disconnected, {once: true});
     stream.onerror = disconnected;
+  }
+
+  function cronForm(preview, parent) {
+    node("p", cronLabels[preview.task] || preview.task, parent);
+    if (preview.schedule) node("p", `Schedule: ${preview.schedule}`, parent).className = "cron-hint";
+    node("p", "Review the parameters for this run. Blank fields use the configured or script defaults.", parent)
+      .className = "cron-hint";
+    const form = node("form", undefined, parent);
+    form.className = "cron-form";
+    const grid = node("div", undefined, form);
+    grid.className = "cron-fields";
+    const readers = [];
+    for (const field of preview.fields || []) {
+      const value = preview.args[field.name];
+      const block = node("fieldset", undefined, grid);
+      const title = node("legend", field.label, block);
+      const id = `${preview.id}-${field.name}`;
+      title.id = id;
+      if (field.type === "multi_choice") {
+        const choices = node("div", undefined, block);
+        choices.className = "cron-choices";
+        const options = field.choices.map(choice => {
+          const label = node("label", undefined, choices);
+          const input = node("input", undefined, label);
+          input.type = "checkbox";
+          input.value = choice;
+          input.checked = value?.includes(choice) || false;
+          node("span", choice, label);
+          return input;
+        });
+        choices.addEventListener("change", event => {
+          if (!event.target.checked) return;
+          for (const input of options) {
+            if (input !== event.target && (event.target.value === "all" || input.value === "all")) input.checked = false;
+          }
+        });
+        readers.push([field.name, () => options.filter(input => input.checked).map(input => input.value)]);
+      } else {
+        const wrapper = field.type === "boolean" ? node("label", undefined, block) : block;
+        const control = node(field.type === "choice" ? "select" : "input", undefined, wrapper);
+        control.setAttribute("aria-labelledby", id);
+        control.setAttribute("aria-describedby", `${id}-help`);
+        if (field.type === "boolean") {
+          wrapper.className = "cron-toggle";
+          control.type = "checkbox";
+          control.checked = value === true;
+          node("span", "Enabled", wrapper);
+          readers.push([field.name, () => control.checked]);
+        } else if (field.type === "choice") {
+          node("option", "Configured or script default", control).value = "";
+          for (const choice of field.choices) node("option", choice, control).value = choice;
+          control.value = value ?? "";
+          readers.push([field.name, () => control.value]);
+        } else {
+          control.type = {date: "date", integer: "number"}[field.type] || "text";
+          if (field.type === "integer") {
+            control.min = field.minimum;
+            control.max = field.maximum;
+            control.step = 1;
+            control.placeholder = `${field.minimum}–${field.maximum}`;
+          } else if (field.type === "symbols") {
+            control.autocapitalize = "characters";
+            control.spellcheck = false;
+          }
+          control.value = Array.isArray(value) ? value.join(", ") : value ?? "";
+          readers.push([field.name, () => {
+            if (field.type === "symbols") return control.value.trim().split(/[\s,，]+/).filter(Boolean);
+            if (field.type === "integer" && control.value !== "") return control.valueAsNumber;
+            return control.value;
+          }]);
+        }
+      }
+      const fallback = preview.defaults?.[field.name];
+      const defaultText = Array.isArray(fallback) ? fallback.join(", ") : fallback;
+      node("small", fallback == null ? field.help : `${field.help} Crontab: ${defaultText}.`, block).id = `${id}-help`;
+    }
+    return {
+      form,
+      values() {
+        if (!readers.length) return preview.args;
+        return Object.fromEntries(readers.map(([name, read]) => [name, read()])
+          .filter(([, value]) => Array.isArray(value) ? value.length : value !== ""));
+      },
+    };
   }
 
   function confirm(preview, onSettled) {
@@ -629,6 +807,7 @@
       : isAnalysis ? "Review AI analysis" : "Review scheduled task run";
     const parent = card(title);
     parent.classList.add("confirmation");
+    let editor;
     if (isSetting) {
       table(parent, ["Setting", "Current", "New value"], preview.changes.map(c => [c.path, c.old, c.new]));
       if (Object.keys(preview.previous_schedules || {}).length) {
@@ -651,15 +830,46 @@
       ].filter(([, value]) => value);
       table(parent, ["Analysis parameters", "Value"], rows);
     } else {
-      node("p", preview.task, parent);
-      table(parent, ["Parameter", "Value"], Object.entries(preview.args).map(([key, value]) => [key, JSON.stringify(value)]));
+      editor = cronForm(preview, parent);
     }
-    const actions = node("div", undefined, parent);
+    const actions = node("div", undefined, editor?.form || parent);
     actions.className = "actions";
+    const review = editor && node("button", "Review parameters", actions);
     const button = node("button", "Confirm", actions);
     const cancel = node("button", "Cancel", actions);
+    button.type = cancel.type = "button";
+    if (editor) {
+      const feedback = node("p", undefined, editor.form);
+      feedback.setAttribute("role", "status");
+      feedback.className = "cron-feedback";
+      button.disabled = Boolean(preview.needs_review);
+      function changed() {
+        button.disabled = true;
+        feedback.textContent = "Review the updated parameters before confirming.";
+      }
+      editor.form.addEventListener("input", changed);
+      editor.form.addEventListener("change", changed);
+      editor.form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (review.disabled || !editor.form.reportValidity()) return;
+        const args = editor.values();
+        review.disabled = button.disabled = cancel.disabled = true;
+        const groups = editor.form.querySelectorAll("fieldset");
+        for (const group of groups) group.disabled = true;
+        try {
+          const result = await api(prefix + "/cron-preview", {id: preview.id, args});
+          parent.remove();
+          confirm(result.confirmation, onSettled).focus();
+        } catch (error) {
+          feedback.textContent = error.message;
+          for (const group of groups) group.disabled = false;
+          review.disabled = cancel.disabled = false;
+        }
+      });
+    }
     cancel.addEventListener("click", async () => {
       button.disabled = cancel.disabled = true;
+      if (review) review.disabled = true;
       try {
         await api(prefix + "/cancel", {id: preview.id});
         parent.replaceChildren(node("p", "Canceled."));
@@ -671,6 +881,7 @@
     });
     button.addEventListener("click", async () => {
       button.disabled = cancel.disabled = true;
+      if (review) review.disabled = true;
       button.textContent = "Submitting…";
       try {
         const response = await api(prefix + "/confirm", {id: preview.id});
@@ -679,13 +890,14 @@
           : isSetting ? "Settings saved." : "Task submitted.";
         parent.replaceChildren(node("p", label));
         onSettled(response.saved ? "Settings request complete." : "Task confirmed.");
-        if (response.job) watch(response.job.job_id);
+        if (response.job) watch(response.job.job_id, response.job.kind);
         if (response.saved) details(parent, "Save details", response.saved);
       } catch (error) {
         parent.replaceChildren(node("p", error.message));
         onSettled("The confirmed action failed.");
       }
     }, {once: true});
+    return button;
   }
 
   async function start() {
@@ -782,8 +994,8 @@
           heading.textContent = outcome;
           finishActivity(outcome);
         });
-        heading.textContent = "Ready for review.";
-        finishActivity("Waiting for your confirmation.");
+        heading.textContent = response.confirmation.needs_review ? "Review task parameters." : "Ready for review.";
+        finishActivity(response.confirmation.needs_review ? "Waiting for parameter review." : "Waiting for your confirmation.");
       } else if (response.streamed_charts || response.results?.length || response.watches?.length) {
         heading.textContent = response.streamed_charts
           ? response.reply || "Query complete." : response.results?.length ? "Query complete." : "Connected to task.";

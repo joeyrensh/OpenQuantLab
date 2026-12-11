@@ -31,7 +31,7 @@ from finance.utility.strategy_query import (
     QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
     query_field_catalog, validate_query_fields,
 )
-from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
+from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX
 
 PREFIX = "/dash-financial-report/chat"
 ASSETS = Path(__file__).with_name("mobile_chat")
@@ -213,6 +213,10 @@ class Confirmation(BaseModel):
     id: str = Field(pattern="^[0-9a-f]{32}$")
 
 
+class CronPreviewRequest(Confirmation):
+    args: dict
+
+
 class PageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     offset: int = Field(default=0, ge=0)
@@ -300,6 +304,10 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
         event["chart"] = " ".join(str(arguments[key]) for key in ("symbol", "kind") if arguments.get(key))
 
     async def progress(current, total, message):
+        if (name == "watch_job" and (arguments or {}).get("stream_cron_log")
+                and isinstance(message, str) and message.startswith(CRON_LOG_PREFIX)):
+            await emit("cron_log", json.loads(message.removeprefix(CRON_LOG_PREFIX)))
+            return
         if name == "watch_job" and (arguments or {}).get("stream_analysis") and isinstance(message, str):
             if message.startswith(ANALYSIS_PREVIEW_PREFIX):
                 await emit("analysis_preview", {"text": message.removeprefix(ANALYSIS_PREVIEW_PREFIX)})
@@ -451,7 +459,9 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "For example both ‘修改当前A股策略调度时间到15:30，并保存参数’ and ‘A股以后下午三点半跑’ "
         "mean change_schedule, cn, 15:30, cron null. The backend preserves the calendar and generates the confirmation. "
         "Use null for any genuinely missing or ambiguous market or time. Never supply a settings revision. "
-        "Use run_cron_task with name and typed args only when asked to run a scheduled task. "
+        "Use run_cron_task only when asked to run a scheduled task. cn_stock and us_stock run the market strategy; "
+        "cn_proxy and overseas_proxy fetch proxies; cn_actions and us_actions fetch corporate actions. "
+        "Provide only arguments explicitly specified by the user. The chat asks the user to review the other parameters. "
         "Set dry_run to true only when the user explicitly asks for preview only. "
         "Use at most one write action per turn with no other actions. "
         "Writes are previews and the user must confirm. Never claim execution. "
@@ -765,6 +775,30 @@ def register_mobile_chat(server, session_claims):
                 jobs.pop(key)
         jobs[job_id] = TrackedJob(owner, now + 86400, kind, theme, analysis_kind)
 
+    async def preview_cron(call, arguments, *, reviewed=False):
+        name = arguments.get("name")
+        args = arguments.get("args")
+        if args is None:
+            args = {}
+        if set(arguments) - {"name", "args"} or not isinstance(name, str) or not isinstance(args, dict):
+            raise HTTPException(422, "Choose a scheduled task and supply its parameters.")
+        tasks = await call("list_cron_tasks")
+        task = next((job for job in tasks["jobs"] if job["name"] == name), None)
+        if task is None:
+            raise HTTPException(422, "This task has no active crontab entry.")
+        if set(args) - set(task["allowed_args"]):
+            raise HTTPException(422, "Use the parameters listed for this scheduled task.")
+        raw = {"name": name, "args": args}
+        data = await call("run_cron_task", {**raw, "dry_run": True})
+        return {
+            "task": data["task"],
+            "args": data["args"],
+            "fields": task.get("argument_fields", []),
+            "defaults": task["defaults"],
+            "schedule": task["schedule"],
+            "needs_review": not (reviewed or args),
+        }, raw
+
     async def preview(call, action, arguments, role, owner, *, message):
         if action == ANALYSIS:
             allowed = {"view", "kind", "symbol", "prompt", "preset", "run_id", "local_query", "year_return"}
@@ -890,10 +924,7 @@ def register_mobile_chat(server, session_claims):
             return resolved, resolved
 
         if action == "run_cron_task":
-            if set(arguments) - {"name", "args"}:
-                raise HTTPException(422, "Invalid task parameters.")
-            data = await call(action, {**arguments, "dry_run": True})
-            return {key: data[key] for key in ("task", "args")}, arguments
+            return await preview_cron(call, arguments)
 
         patch = arguments.get("patch")
         if set(arguments) != {"patch"} or not isinstance(patch, dict) or not patch:
@@ -1169,7 +1200,7 @@ def register_mobile_chat(server, session_claims):
                                     return {"reply": "Enter the stock or ETF name or symbol you want to backtest."}
                     if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
                         data, _ = await preview(call, action.name, arguments, role, owner, message=message)
-                        return {"results": [{"tool": "list_cron_tasks", "data": data}]}
+                        return {"results": [{"tool": "cron_preview", "data": data}]}
                     try:
                         data, arguments = await preview(call, action.name, arguments, role, owner, message=message)
                     except ClarificationNeeded as exc:
@@ -1258,6 +1289,33 @@ def register_mobile_chat(server, session_claims):
         pending.pop(owner)
         return {"cancelled": True}
 
+    @server.post(PREFIX + "/cron-preview")
+    async def review_cron(request: Request, change: CronPreviewRequest):
+        role, owner = authorize(request, post=True)
+        if role != "admin":
+            raise HTTPException(403, "Only super admins can prepare scheduled tasks.")
+        item = pending_for(owner)
+        if not item or item.id != change.id or item.name != "run_cron_task":
+            raise HTTPException(409, "This task preview has expired. Start a new request.")
+        try:
+            async with connect_mcp(role) as session:
+                async def call(name, arguments=None):
+                    return await call_tool(session, name, arguments)
+
+                data, arguments = await preview_cron(
+                    call, {"name": item.arguments["name"], "args": change.args}, reviewed=True,
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            LOG.warning("Scheduled task preview failed: %s", type(exc).__name__)
+            raise HTTPException(502, "Could not validate the task parameters through MCP.") from None
+        if pending_for(owner) is not item:
+            raise HTTPException(409, "This task preview has changed. Review the latest preview.")
+        updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, data, item.theme)
+        pending[owner] = updated
+        return {"confirmation": {"id": updated.id, "tool": updated.name, **data}}
+
     @server.post(PREFIX + "/confirm")
     async def confirm(request: Request, confirmation: Confirmation):
         role, owner = authorize(request, post=True)
@@ -1266,6 +1324,8 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(403, "Your role cannot confirm this action.")
         if not item or item.id != confirmation.id:
             raise HTTPException(409, "This preview expired or was already submitted. Start a new request.")
+        if item.name == "run_cron_task" and item.preview["needs_review"]:
+            raise HTTPException(422, "Review the scheduled task parameters before confirming.")
         pending.pop(owner)
         try:
             async with connect_mcp(role) as session:
@@ -1284,7 +1344,7 @@ def register_mobile_chat(server, session_claims):
                 if item.name == "run_cron_task":
                     check = await call_tool(session, item.name, {**item.arguments, "dry_run": True})
                     resolved = {key: check[key] for key in ("task", "args")}
-                    if resolved != item.preview:
+                    if any(resolved[key] != item.preview[key] for key in ("task", "args")):
                         raise HTTPException(409, "The task configuration changed. Request a new preview.")
                     result = await call_tool(session, item.name, {"name": resolved["task"], "args": resolved["args"]})
                     remember_job(result.get("job_id"), owner, kind="cron", theme=item.theme)
@@ -1320,6 +1380,10 @@ def register_mobile_chat(server, session_claims):
             return ("watch_backtest" if watch else "get_backtest"), {"run_id": job_id}
         if watch and job.kind == "analysis":
             return "watch_job", {"job_id": job_id, "stream_analysis": True}
+        if job.kind == "cron":
+            if watch:
+                return "watch_job", {"job_id": job_id, "stream_cron_log": True}
+            return "get_job", {"job_id": job_id, "include_cron_log": True}
         return ("watch_job" if watch else "get_job"), {"job_id": job_id}
 
     async def analysis_html(job, text):
