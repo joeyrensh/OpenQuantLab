@@ -4,10 +4,29 @@ from dash._utils import stringify_id
 import dash_bootstrap_components as dbc
 import pandas as pd
 from finance import FINANCE_ROOT
-from finance.dashreport.utils import Header
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.pages.common_prompt_presets import common_prompt_buttons
+
+
+STRATEGY_PAGE_HEADINGS = {
+    "cn": (
+        "A-share main strategy",
+        "Review A-share portfolio performance, industry trends, and trading activity.",
+    ),
+    "us": (
+        "US main strategy",
+        "Review US portfolio performance, industry trends, and trading activity.",
+    ),
+    "cn_dynamic": (
+        "A-share dynamic strategy",
+        "Review A-share dynamic portfolio performance and current positions.",
+    ),
+    "us_dynamic": (
+        "US dynamic strategy",
+        "Review US dynamic portfolio performance and current positions.",
+    ),
+}
 
 
 class PageLayout:
@@ -110,10 +129,29 @@ class PageLayout:
                     ),
                 )
 
+    def build_page_header(self):
+        heading = STRATEGY_PAGE_HEADINGS.get(self.prefix)
+        if heading is None:
+            return None
+
+        title, description = heading
+        return html.Header(
+            [
+                html.H1(title),
+                html.P(description, className="strategy-page-description"),
+            ],
+            className="strategy-page-heading",
+        )
+
     def build_kpi_section(self):
+        title = (
+            "Portfolio overview"
+            if self.prefix in STRATEGY_PAGE_HEADINGS
+            else "Backtest Data & Metrics"
+        )
         return html.Div(
             [
-                html.H6(["Backtest Data & Metrics"], className="subtitle padded"),
+                html.H6([title], className="subtitle padded"),
                 self._build_description(self.section_descriptions["kpi"]),
                 html.Div(
                     [
@@ -194,11 +232,14 @@ class PageLayout:
             [
                 html.Button(
                     html.H6(
-                        [title + " ‹"],
+                        [title],
                         className="subtitle padded",
                         id=f"{self.prefix}-{chart_type}-title",
                     ),
                     id={"type": "collapse-btn", "page": self.prefix, "index": index},
+                    type="button",
+                    className="report-chart-toggle",
+                    **{"aria-expanded": True},
                     style={
                         "backgroundColor": "transparent",
                         "border": "none",
@@ -718,11 +759,11 @@ class PageLayout:
         # 5. 最终页面整体布局输出
         return html.Div(
             [
-                # Header(self.app),
+                self.build_page_header(),
                 html.Div(
                     sub_page_children,
                     className="sub_page",
                 ),
             ],
-            className="page",
+            className="page strategy-report-page" if self.prefix in STRATEGY_PAGE_HEADINGS else "page",
         )

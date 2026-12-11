@@ -32,6 +32,49 @@
 
 
 
+/* Strategy pages use the same title hierarchy as Backtest and the Assistant. */
+#page-content .strategy-page-heading {
+  --strategy-heading-color: #1b2839;
+  --strategy-heading-muted: #526074;
+  margin: 0 0 16px;
+  padding: 18px 0 12px;
+  border-bottom: 1px solid var(--gridcolor);
+}
+
+@media (prefers-color-scheme: dark) {
+  #page-content .strategy-page-heading {
+    --strategy-heading-color: #edf1f8;
+    --strategy-heading-muted: #afbed1;
+  }
+}
+
+#page-content .strategy-page-heading h1 {
+  margin: 2px 0 6px;
+  color: var(--strategy-heading-color);
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.16;
+  letter-spacing: -.025em;
+}
+
+#page-content .strategy-page-description {
+  margin: 0;
+  color: var(--strategy-heading-muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+@media (max-width: 760px) {
+  #page-content .strategy-page-heading {
+    margin-bottom: 12px;
+    padding-top: 14px;
+  }
+
+  #page-content .strategy-page-heading h1 {
+    font-size: 26px;
+  }
+}
+
 /* KPI cards use the current palette; sign colors remain app-defined. */
 #page-content .subtitle {
   left: auto;
@@ -64,18 +107,7 @@
 }
 
 #page-content .summary-report-title {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 0.25em;
   margin: 0 0 4px;
-}
-
-#page-content .summary-report-title::after {
-  content: "‹";
-}
-
-#page-content .summary-report-details:not([open]) .summary-report-title::after {
-  content: "›";
 }
 
 #page-content .product {
@@ -655,7 +687,7 @@
 
 /* On smaller screens, workspaces inherit the standard report page gutters. */
 @media (width > 760px) {
-  #page-content .page:is(.settings-page, .backtest-page) {
+  #page-content .page:is(.settings-page, .backtest-page, .strategy-report-page) {
     width: min(100%, 1224px) !important;
     padding-inline: 28px;
   }
@@ -1515,7 +1547,7 @@
 }
 
 /* Backtest workspace */
-body:has(.backtest-page) #main-page > .page:has(.header-menu-wrapper)::before {
+body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.header-menu-wrapper)::before {
   position: absolute;
   z-index: -1;
   inset: 0 calc((100% - 100vw) / 2);
@@ -1938,8 +1970,8 @@ body:has(.backtest-page) #main-page > .page:has(.header-menu-wrapper)::before {
 }
 
 @media (max-width: 550px) {
-  body:has(.backtest-page) .all-tabs .navbar { gap: 2px; }
-  body:has(.backtest-page) .all-tabs .navbar > .tab { padding-inline: 2px; }
+  body:has(:is(.backtest-page, .strategy-page-heading)) .header-menu-wrapper .all-tabs .navbar { gap: 2px; }
+  body:has(:is(.backtest-page, .strategy-page-heading)) .header-menu-wrapper .all-tabs .navbar > .tab { padding-inline: 2px; }
   #page-content .backtest-page .bt-run { width: 100%; }
   .backtest-run-controls { flex-direction: column; align-items: stretch; gap: 8px; }
   #page-content .backtest-instruments table { table-layout: fixed; }
@@ -1957,4 +1989,223 @@ body:has(.backtest-page) #main-page > .page:has(.header-menu-wrapper)::before {
 
 @media (max-width: 350px) {
   .backtest-input-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Shared Dash navigation */
+.report-nav-header {
+  --report-nav-text: #172332;
+  --report-nav-muted: #526171;
+  --report-nav-accent: #17644e;
+  position: sticky;
+  top: 0;
+  z-index: 2100;
+  background: var(--background-color);
+}
+
+@media (prefers-color-scheme: dark) {
+  .report-nav-header {
+    --report-nav-text: #e8edf4;
+    --report-nav-muted: #aebdcc;
+    --report-nav-accent: #86d6b7;
+  }
+}
+
+.report-nav-inner {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  width: min(calc(100% - 48px), 260mm);
+  min-height: 54px;
+  margin-inline: auto;
+  padding-block: 6px;
+  border-bottom: 1px solid var(--gridcolor);
+}
+
+.report-nav-header .report-nav-brand {
+  color: var(--report-nav-text);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.report-nav-header .report-nav-source {
+  display: grid;
+  justify-self: end;
+  place-items: center;
+  width: 34px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--learn-more-button-color);
+}
+
+.report-nav-source-icon {
+  position: relative;
+  width: 19px;
+  height: 19px;
+}
+
+.report-nav-source-icon::before,
+.report-nav-source-icon::after {
+  position: absolute;
+  content: "";
+}
+
+.report-nav-source-icon::before {
+  box-sizing: border-box;
+  top: 1px;
+  left: 1px;
+  width: 13px;
+  height: 13px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+.report-nav-source-icon::after {
+  top: 12px;
+  left: 12px;
+  width: 7px;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+  transform: rotate(45deg);
+  transform-origin: 0 50%;
+}
+
+.report-nav-header .all-tabs {
+  width: 100% !important;
+  margin: 0 !important;
+}
+
+.report-nav-header .all-tabs .navbar {
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.report-nav-header .navbar > a.tab {
+  justify-content: center;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 7px;
+  color: var(--report-nav-muted);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.report-nav-header .navbar > a.tab:is(:hover, .active) {
+  color: var(--report-nav-accent);
+  background: color-mix(in srgb, var(--report-nav-accent) 11%, var(--background-color));
+}
+
+.report-nav-header .navbar > a.tab.active {
+  font-size: 17px;
+}
+
+.report-nav-header .all-tabs .tab.active .menu-name {
+  color: inherit !important;
+  border: 0 !important;
+  font-size: inherit;
+  font-weight: 700;
+}
+
+.report-nav-header a:focus-visible {
+  outline: 2px solid var(--report-nav-accent);
+  outline-offset: -2px;
+}
+
+#main-page:has(> .report-nav-header) .settings-sidebar { top: 66px; }
+#main-page:has(> .report-nav-header) .settings-content { scroll-margin-top: 66px; }
+
+@media (max-width: 760px) {
+  .report-nav-inner {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    width: 100%;
+    padding-block: 5px 4px;
+  }
+
+  .report-nav-inner > nav {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    min-width: 0;
+  }
+
+  .report-nav-header .all-tabs .navbar {
+    justify-content: flex-start !important;
+    width: max-content;
+    min-width: 100% !important;
+  }
+
+  .report-nav-header .navbar > a.tab {
+    height: 34px;
+    padding-inline: 13px;
+    font-size: 12px;
+  }
+
+  .report-nav-header .navbar > a.tab.active {
+    font-size: 15px;
+  }
+
+  #main-page:has(> .report-nav-header) .settings-sidebar { top: 72px; }
+  #main-page:has(> .report-nav-header) .settings-content { scroll-margin-top: 138px; }
+
+  #main-page:has(> .report-nav-header) :is(.backtest-results, .backtest-result-card) {
+    scroll-margin-top: 92px;
+  }
+}
+
+@media (max-width: 550px) {
+  .report-nav-inner { width: calc(100% - 16px); }
+}
+
+/* Give chart buttons and native summaries the same open and closed marker. */
+#page-content :is(
+  .report-chart-toggle,
+  .summary-report-toggle,
+  .backtest-chart-card > summary,
+  .settings-json > summary,
+  .ai-summary-prompt-editor > summary
+) {
+  position: relative;
+  padding-inline-start: 19px !important;
+  list-style: none;
+}
+
+#page-content :is(
+  .summary-report-toggle,
+  .backtest-chart-card > summary,
+  .settings-json > summary,
+  .ai-summary-prompt-editor > summary
+)::-webkit-details-marker {
+  display: none;
+}
+
+#page-content :is(
+  .report-chart-toggle,
+  .summary-report-toggle,
+  .backtest-chart-card > summary,
+  .settings-json > summary,
+  .ai-summary-prompt-editor > summary
+)::before {
+  position: absolute;
+  top: .5em;
+  left: 2px;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  content: "";
+}
+
+#page-content :is(
+  .report-chart-toggle[aria-expanded="true"],
+  .summary-report-details[open] > .summary-report-toggle,
+  .backtest-chart-card[open] > summary,
+  .settings-json[open] > summary,
+  .ai-summary-prompt-editor[open] > summary
+)::before {
+  transform: translateY(-2px) rotate(45deg);
 }

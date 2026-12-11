@@ -11,7 +11,7 @@ from finance.dashreport.pages.table_callback import TableCallback
 from finance.dashreport.pages.kpi_callback import KpiCallback
 from finance.dashreport.pages.backtest_page import BacktestPage
 from finance.dashreport.asgi import make_server, register_login, session_role
-from finance.dashreport.utils import Header
+from finance.dashreport.utils import get_menu
 
 server = make_server()
 
@@ -127,9 +127,28 @@ app.layout = html.Div(
             id="main-page",
             style={"display": "none"},
             children=[
-                html.Div(
-                    Header(app),
-                    className="sub_page page",  # 或者直接套用你的 .page 约束类
+                html.Header(
+                    html.Div(
+                        [
+                            dcc.Link(
+                                "OpenQuantLab",
+                                href="/dash-financial-report/a-share",
+                                className="report-nav-brand",
+                            ),
+                            html.Nav(get_menu(), **{"aria-label": "Dashboard pages"}),
+                            html.A(
+                                html.Span(className="report-nav-source-icon", **{"aria-hidden": "true"}),
+                                href="https://github.com/joeyrensh/OpenQuantLab/tree/master/openquantlab/finance",
+                                target="_blank",
+                                rel="noopener noreferrer",
+                                title="Source code",
+                                className="report-nav-source",
+                                **{"aria-label": "Source code"},
+                            ),
+                        ],
+                        className="report-nav-inner",
+                    ),
+                    className="report-nav-header",
                 ),
                 html.Div(id="page-content"),
             ],
@@ -454,13 +473,12 @@ def update_page_content(pathname, authenticated):
 
 @app.callback(
     Output({"type": "collapsible", "page": MATCH, "index": MATCH}, "style"),
-    Output({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "children"),
+    Output({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "aria-expanded"),
     Input({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "n_clicks"),
     State({"type": "collapsible", "page": MATCH, "index": MATCH}, "style"),
-    State({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "children"),
     prevent_initial_call=True,
 )
-def toggle_collapse(n_clicks, current_style, btn_content):
+def toggle_collapse(n_clicks, current_style):
 
     current_style = current_style or {}
 
@@ -476,41 +494,13 @@ def toggle_collapse(n_clicks, current_style, btn_content):
                 "transition": "max-height 0.25s ease",
             }
         )
-        new_arrow = "›"
     else:
         # 展开：移除高度限制，恢复由 aspectRatio 控制
         new_style.pop("maxHeight", None)
         new_style.pop("overflow", None)
         new_style["transition"] = "max-height 0.25s ease"
-        new_arrow = "‹"
 
-    # 解析原标题（去掉箭头）
-    original_text = btn_content["props"]["children"][0].rstrip(" ‹›")
-
-    new_title = html.H6(
-        [f"{original_text} {new_arrow}"],
-        className="subtitle padded",
-    )
-
-    return new_style, new_title
-
-
-# 1. 建立 URL 路径与菜单名称的映射关系字典
-PAGE_TITLE_MAP = {
-    "/dash-financial-report/a-share": "A",
-    "/dash-financial-report/us-stock": "U",
-    "/dash-financial-report/a-picks": "A+",
-    "/dash-financial-report/us-picks": "U+",
-    "/dash-financial-report/backtest": "B",
-    "/dash-financial-report/settings": "S",
-}
-
-
-# 2. 编写回调函数
-@app.callback(Output("header-title", "children"), Input("url", "pathname"))
-def update_header_title(pathname):
-    # 匹配对应页面的名称，如果匹配不到（比如在首页），则回退默认标题
-    return PAGE_TITLE_MAP.get(pathname, "")
+    return new_style, not is_open
 
 
 @app.callback(

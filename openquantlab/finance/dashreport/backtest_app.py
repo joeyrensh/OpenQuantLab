@@ -411,27 +411,19 @@ def update_page_content(pathname, authenticated):
 
 @app.callback(
     Output({"type": "collapsible", "page": MATCH, "index": MATCH}, "style"),
-    Output({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "children"),
+    Output({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "aria-expanded"),
     Input({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "n_clicks"),
     State({"type": "collapsible", "page": MATCH, "index": MATCH}, "style"),
-    State({"type": "collapse-btn", "page": MATCH, "index": MATCH}, "children"),
     prevent_initial_call=True,
 )
-def toggle_collapse(n_clicks, current_style, btn_content):
+def toggle_collapse(n_clicks, current_style):
     # 获取当前显示状态
     current_display = current_style.get("display", "block")
 
     # 切换显示状态
     new_display = "none" if current_display == "block" else "block"
 
-    # 解析原始标题文本（去掉箭头）
-    original_text = btn_content["props"]["children"][0].rstrip(" ‹›")
-    new_arrow = "‹" if new_display == "block" else "›"
-
-    # 构建新的标题元素
-    new_title = html.H6([f"{original_text} {new_arrow}"], className="subtitle padded")
-
-    return {"display": new_display}, new_title
+    return {"display": new_display}, new_display != "none"
 
 
 # 1. 建立 URL 路径与菜单名称的映射关系字典
