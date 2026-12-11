@@ -199,6 +199,12 @@ class BacktraderExec:
                         on_progress(
                             f"Simulation inputs · {len(data_feeds)}/{len(set(self.stocklist))} symbols eligible"
                         )
+                    if not data_feeds:
+                        symbols = ", ".join(dict.fromkeys(self.stocklist))
+                        raise ValueError(
+                            f"No eligible price history for {symbols} on {self.trade_date}. "
+                            "A backtest needs at least 61 daily bars and a bar on the selected end date."
+                        )
 
             # 计算初始资金
             total_cash_needed = 0
@@ -239,6 +245,8 @@ class BacktraderExec:
             if sessions:
                 cerebro.addanalyzer(_SimulationProgress, sessions, on_progress)
             results = cerebro.run()
+            if not results:
+                raise ValueError("The strategy simulation returned no result. Check the input price history.")
             strat = results[0]
 
             # 提取结果（浅拷贝数据，避免绑定分析器）

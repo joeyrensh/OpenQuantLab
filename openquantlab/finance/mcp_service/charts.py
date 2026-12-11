@@ -74,6 +74,7 @@ def make_figure(view, kind, run_id, symbol, industries, theme, days):
     if kind != "heatmap" and kind not in VIEWS_CHARTS[view]:
         raise ValueError(f"{kind} is not available in the {view} view")
     data = ReportDataLoader.load(view, (kind,), copy_data=False).get(kind)
+    meta = {}
     if kind == "annual_return":
         if data is None:
             raise ValueError("No annual return data is available")
@@ -98,10 +99,21 @@ def make_figure(view, kind, run_id, symbol, industries, theme, days):
             "industry_position": builder.industry_position_treemap,
             "industry_profit": builder.industry_profit_treemap,
         }
-        options = {"selected_industries": industries} if kind == "pnl_trend" else {}
+        options = {}
+        if kind == "pnl_trend":
+            choices = builder.get_current_industry_pnl_options(frame)
+            if not choices:
+                raise ValueError("No industry PnL data is available")
+            available = set(map(str, builder.get_industry_pnl_order(frame)))
+            selected = choices[:3] if industries is None else list(dict.fromkeys(industries))
+            if not set(selected) <= available:
+                raise ValueError("One or more requested industries are unavailable")
+            options["selected_industries"] = selected
+            meta["mcp_industry_selector"] = {"options": list(dict.fromkeys(choices + selected)), "selected": selected}
         figure = methods[kind](page=view, df=frame, theme=theme, client_width=width, **options)
     figure.update_layout(meta={
         **(figure.layout.meta or {}),
+        **meta,
         "mcp_strategy_chart": kind,
         "mcp_strategy_theme": theme,
     })

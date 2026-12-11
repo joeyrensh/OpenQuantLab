@@ -9,6 +9,13 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
 #presentation {container-type:inline-size}
 #chart {width:100%;min-height:380px}
 #status {margin:1rem}
+.industry-selector {padding:.45rem .65rem;font-size:.875rem}
+.industry-selector summary {cursor:pointer;font-weight:600}
+.industry-selector fieldset {
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.35rem;
+  padding:.55rem 0 0;margin:0;border:0
+}
+.industry-selector label {display:flex;align-items:center;gap:.35rem;overflow-wrap:anywhere}
 #presentation[data-responsive-chart] #chart {min-height:0}
 #annual-metrics:not([hidden]) {
   display:grid;
@@ -79,6 +86,9 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
     align-content:center;
     padding:.35rem .3rem;
   }
+  [data-mobile-chat] .metric abbr {font-size:.7rem}
+  [data-mobile-chat] .industry-selector {font-size:.8rem}
+  [data-mobile-chat] .industry-selector label {min-height:2rem}
 }
 @container (max-width:270px) {
   [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr)}
@@ -89,6 +99,10 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
 </head>
 <body>
 <main id="presentation">
+  <details id="industry-selector" class="industry-selector" hidden>
+    <summary></summary>
+    <fieldset aria-label="Industries"></fieldset>
+  </details>
   <div id="chart" role="img" aria-label="OpenQuantLab 图表"></div>
   <section id="annual-metrics" aria-label="年度收益指标" hidden></section>
 </main>
@@ -98,6 +112,7 @@ const presentation = document.getElementById("presentation");
 const chart = document.getElementById("chart");
 const metrics = document.getElementById("annual-metrics");
 const status = document.getElementById("status");
+const industrySelector = document.getElementById("industry-selector");
 const metricLabels = {
   "Ann.R": ["AnnR", "Annual Return"],
   "Cum.R": ["CumR", "Cumulative Return"],
@@ -157,10 +172,40 @@ function renderMetrics(yearGroups) {
 function reportSize() {
   if (window.parent !== window) {
     const responsive = presentation.dataset.responsiveChart;
-    const height = responsive && status.hidden
+    const height = (responsive || !industrySelector.hidden) && status.hidden
       ? Math.ceil(presentation.getBoundingClientRect().height)
       : document.body.scrollHeight;
     rpc("ui/notifications/size-changed", {height});
+  }
+}
+
+industrySelector.addEventListener("toggle", reportSize);
+
+function renderIndustrySelector(metadata) {
+  industrySelector.hidden = !metadata?.options?.length;
+  const fieldset = industrySelector.querySelector("fieldset");
+  fieldset.replaceChildren();
+  if (industrySelector.hidden) return;
+  const selected = new Set(metadata.selected);
+  const summary = industrySelector.querySelector("summary");
+  function updateSummary() {
+    summary.textContent = `Industries · ${selected.size} selected`;
+  }
+  updateSummary();
+  for (const industry of metadata.options) {
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = selected.has(industry);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selected.add(industry);
+      else selected.delete(industry);
+      updateSummary();
+      const visible = activeFigure.data.map(trace => selected.has(trace.legendgroup));
+      rendering = rendering.then(() => Plotly.restyle(chart, {visible})).catch(showResizeError);
+    });
+    label.append(checkbox, industry);
+    fieldset.append(label);
   }
 }
 
@@ -170,8 +215,10 @@ async function resizeChart() {
     const width = Math.round(presentation.getBoundingClientRect().width);
     if (!width || width === renderedWidth) return;
     const narrow = width <= 550;
-    const scale = narrow ? .65 : Math.min(1, .85 + .15 * (width - 550) / 890);
-    const fontSize = Math.floor(16 * scale);
+    const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const fontSize = narrow
+      ? (mobileChat ? rootFontSize * .65625 : 11)
+      : Math.min(15, 13 + Math.round((width - 550) / 400));
     const backtest = Boolean(activeFigure.layout.meta?.mcp_backtest_chart);
     const ratio = (kind === "annual_return" || backtest) && !narrow ? 2.2 : 1.6;
     // The iframe grows to fit the cards below the plot.
@@ -193,7 +240,7 @@ async function resizeChart() {
       const annual = kind === "annual_return";
       layout.height = Math.max(annual ? 265 : 285, height);
       layout.margin = {l: narrow ? 26 : 32, r: annual ? (narrow ? 27 : 34) : 8,
-        t: annual ? 31 : 49, b: 23, autoexpand: false};
+        t: annual ? 31 : 49, b: 30, autoexpand: false};
       Object.assign(layout, {
         "legend.orientation": "h", "legend.xref": "container", "legend.yref": "container",
         "legend.x": .02, "legend.xanchor": "left", "legend.y": .99, "legend.yanchor": "top",
@@ -209,13 +256,23 @@ async function resizeChart() {
           layout[key + ".nticks"] = narrow ? 3 : 6;
         }
       }
-      if (narrow && annual) {
-        (activeFigure.layout.annotations || []).forEach((annotation, index) => {
-          layout[`annotations[${index}].font.size`] = fontSize;
-        });
-      }
     }
+    (activeFigure.layout.annotations || []).forEach((_, index) => {
+      layout[`annotations[${index}].font.size`] = fontSize;
+    });
     await Plotly.relayout(chart, layout);
+    const hoverTraces = [];
+    const labelTraces = [];
+    activeFigure.data.forEach((trace, index) => {
+      if (trace.hoverlabel?.font?.size) hoverTraces.push(index);
+      if (trace.textfont) labelTraces.push(index);
+    });
+    if (hoverTraces.length) await Plotly.restyle(chart, {"hoverlabel.font.size": fontSize}, hoverTraces);
+    if (labelTraces.length) {
+      const sizes = labelTraces.map(index => kind === "kline" && activeFigure.data[index].mode?.includes("markers")
+        ? Math.max(9, fontSize - 2) : fontSize);
+      await Plotly.restyle(chart, {"textfont.size": sizes}, labelTraces);
+    }
     renderedWidth = width;
 }
 
@@ -267,6 +324,7 @@ function update(result) {
     delete presentation.dataset.theme;
   }
   renderMetrics(kind === "annual_return" ? (figure.layout.meta.annual_metrics || []) : []);
+  renderIndustrySelector(metadata?.mcp_industry_selector);
   status.hidden = false;
   rendering = rendering.catch(() => {}).then(() => Plotly.react(
     chart, figure.data, figure.layout,

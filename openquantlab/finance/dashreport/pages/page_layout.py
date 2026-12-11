@@ -65,15 +65,7 @@ class PageLayout:
             ).groupby(["buy_date", "industry"], as_index=False, sort=False)[
                 "pnl"
             ].sum()
-            latest_date = industry_pnl["buy_date"].max()
-            latest_industries = (
-                industry_pnl.loc[
-                    industry_pnl["buy_date"] == latest_date, "industry"
-                ]
-                .drop_duplicates()
-                .head(10)
-                .tolist()
-            )
+            latest_industries = self.cb.get_current_industry_pnl_options(industry_pnl)
             self.earnings_industry_options = [
                 {"label": str(industry), "value": str(industry)}
                 for industry in latest_industries

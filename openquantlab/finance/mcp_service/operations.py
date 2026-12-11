@@ -21,6 +21,22 @@ MAIN_CHARTS = (
     "pnl_trend", "industry_position", "industry_profit",
 )
 VIEWS_CHARTS = {view: MAIN_CHARTS if "_" not in view else ("annual_return",) for view in VIEWS}
+CHART_NAMES = {
+    "annual_return": ("Annual Return", ("收益图", "收益曲线图", "累计收益图", "returns and drawdown")),
+    "industry_strength": ("Industry Strength", ("行业强度图", "行业强弱图")),
+    "strategy": ("Strategy Tracking", ("策略跟踪图",)),
+    "trade": ("Position Trend", ("Trade Info", "Position Trend Info", "Trade Trend", "Trend Info", "交易趋势图", "持仓趋势图", "交易信息图")),
+    "pnl_trend": ("Earnings Trend", ("PnL Trend", "Industry PnL Trend", "行业收益趋势图", "行业盈亏趋势图", "收益趋势图")),
+    "industry_position": ("Position Weight", ("行业持仓权重图", "持仓权重图")),
+    "industry_profit": ("Earnings Weight", ("行业收益权重图", "收益权重图", "行业盈利贡献图")),
+    "kline": ("Candlestick & Trades", ("买卖点蜡烛图", "K线图")),
+}
+VIEW_NAMES = {
+    "cn": ("A-share main strategy", "A股主策略", "a-share"),
+    "us": ("US main strategy", "美股主策略", "us-stock"),
+    "cn_dynamic": ("A-share dynamic strategy", "A股动态策略", "a-picks"),
+    "us_dynamic": ("US dynamic strategy", "美股动态策略", "us-picks"),
+}
 TABLES = {
     "cn": ("category", "detail", "detail_short", "cn_etf"),
     "us": ("category", "detail", "detail_short"),
@@ -65,9 +81,18 @@ INT_LIMITS = {
 
 
 def chart_views() -> dict:
+    def catalog(kinds):
+        return [{"kind": kind, "title": CHART_NAMES[kind][0], "aliases": list(CHART_NAMES[kind][1])} for kind in kinds]
+
     return {
-        "views": [{"view": view, "charts": list(VIEWS_CHARTS[view]), "tables": list(TABLES[view])} for view in VIEWS],
-        "backtest": {"charts": ["annual_return", "kline"], "sections": ["summary", "trades", "positions"]},
+        "views": [
+            {"view": view, "title": VIEW_NAMES[view][0], "name_zh": VIEW_NAMES[view][1],
+             "path": f"/dash-financial-report/{VIEW_NAMES[view][2]}",
+             "charts": list(VIEWS_CHARTS[view]), "chart_catalog": catalog(VIEWS_CHARTS[view]), "tables": list(TABLES[view])}
+            for view in VIEWS
+        ],
+        "backtest": {"charts": ["annual_return", "kline"], "chart_catalog": catalog(("annual_return", "kline")),
+                     "sections": ["summary", "trades", "positions"]},
     }
 
 

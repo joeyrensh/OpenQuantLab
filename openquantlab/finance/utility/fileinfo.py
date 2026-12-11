@@ -1,10 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: UTF-8 -*-
+import csv
+from datetime import date
 import os
 import re
+import unicodedata
 from finance import FINANCE_ROOT
 
 """ 获取文件相关信息 """
+
+CN_SYMBOL = re.compile(r"(?:SH|SZ|BJ|ETF)[0-9]{6}")
+US_SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,15}")
+BARE_CN_CODE = re.compile(r"[0-9]{6}")
+
+
+class AmbiguousBacktestSymbol(ValueError):
+    def __init__(self, term, matches):
+        self.term = term
+        self.matches = matches
+        choices = ", ".join(f"{symbol} ({name})" for symbol, name in matches)
+        super().__init__(f"Multiple instruments match {term!r}. Choose a full symbol: {choices}")
+
+
+def _lookup_key(value):
+    return "".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
 class FileInfo:
@@ -121,6 +140,85 @@ class FileInfo:
         # 按 Path 对象按路径/文件名升序排序
         file_list.sort()
         return file_list
+
+    @classmethod
+    def latest_stock_snapshot(cls, market):
+        """Return the latest daily market data file and its date."""
+        for path in reversed(cls("99991231", market).get_file_list):
+            if path.is_file():
+                try:
+                    return path, date.fromisoformat(path.stem.removeprefix("stock_"))
+                except ValueError:
+                    continue
+        return None, None
+
+    @classmethod
+    def latest_instruments(cls, market):
+        """Read full symbols and names from the latest market file."""
+        path, trade_date = cls.latest_stock_snapshot(market)
+        instruments = {}
+        if path:
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    symbol = (row.get("symbol") or "").strip().upper()
+                    if symbol:
+                        instruments[symbol] = (row.get("name") or "").strip()
+        return instruments, trade_date
+
+    @classmethod
+    def search_instruments(cls, market, query, *, etf_only=False):
+        """Find symbols and names containing a search term."""
+        key = _lookup_key(query)
+        instruments, trade_date = cls.latest_instruments(market)
+        matches = []
+        for symbol, name in instruments.items():
+            name_key = _lookup_key(name)
+            # CN symbols encode the instrument type. US daily data names identify ETFs.
+            if etf_only and not (symbol.startswith("ETF") if market == "cn" else "etf" in name_key):
+                continue
+            if key in _lookup_key(symbol) or key in name_key:
+                matches.append((symbol, name))
+        return sorted(matches), trade_date
+
+    @classmethod
+    def resolve_backtest_symbols(cls, market, terms):
+        """Resolve company names and unprefixed CN codes using the market snapshot."""
+        if market not in ("cn", "us"):
+            raise ValueError("Choose the CN or US market.")
+        if not 1 <= len(terms) <= 100 or any(
+            not isinstance(term, str) or not term.strip() or len(term) > 160 for term in terms
+        ):
+            raise ValueError("Enter 1 to 100 stock or ETF symbols or names.")
+        instruments, _ = cls.latest_instruments(market)
+
+        symbols = []
+        for term in terms:
+            key = _lookup_key(term)
+            code = key.upper()
+            if code in instruments:
+                symbols.append(code)
+                continue
+
+            if market == "cn" and BARE_CN_CODE.fullmatch(code):
+                matches = [(symbol, name) for symbol, name in instruments.items()
+                           if CN_SYMBOL.fullmatch(symbol) and symbol.endswith(code)]
+            else:
+                names = [(symbol, name, _lookup_key(name)) for symbol, name in instruments.items() if name]
+                matches = [(symbol, name) for symbol, name, name_key in names if name_key == key]
+                if not matches:
+                    # Explicit tickers may refer to securities absent from today's snapshot.
+                    if (market == "cn" and CN_SYMBOL.fullmatch(code)) or (
+                        market == "us" and term.strip() == code and US_SYMBOL.fullmatch(code)
+                    ):
+                        symbols.append(code)
+                        continue
+                    matches = [(symbol, name) for symbol, name, name_key in names if key in name_key]
+            if len(matches) > 1:
+                raise AmbiguousBacktestSymbol(term, sorted(matches))
+            if not matches:
+                raise ValueError(f"No match for {term!r} in the latest {market.upper()} market data. Enter the full symbol.")
+            symbols.append(matches[0][0])
+        return list(dict.fromkeys(symbols))
 
     """ 返回日数据文件列表，返回List """
 

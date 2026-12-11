@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.pages.cron_manager import CronManager
+from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
 from finance.utility.llm_client import configure_structured_output, get_llm_settings, request_llm
 from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
 
@@ -34,7 +35,7 @@ CHAT_ASSETS["ai_markdown.css"] = ASSETS.parent / "assets" / "ai_markdown.css"
 MATHJAX_ASSETS = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/"
 READ = {
     "get_dashboard", "query_table", "get_chart", "get_settings", "list_views",
-    "list_backtest_candidates", "get_backtest", "watch_backtest",
+    "list_backtest_candidates", "get_backtest", "watch_backtest", "search_instruments",
 }
 BACKTEST = "submit_backtest"
 ANALYSIS = "submit_analysis"
@@ -86,6 +87,41 @@ ANALYSIS_SYMBOL = re.compile(
 )
 NON_SYMBOLS = {"AI", "MCP", "US", "CN", "USA", "SH", "SZ", "BJ", "NYSE", "NASDAQ"}
 PRESETS_WITH_SYMBOL = {"selected_stock_value", "industry_cycle_top10", "industry_main_strategy_value"}
+CHART_REQUEST = re.compile(
+    r"图表|(?:图|曲线)$|\b(?:charts?|trend|tracking|annual return|industry strength|position weight|earnings weight|trade info)\b",
+    re.IGNORECASE,
+)
+ALL_CHARTS = re.compile(r"(?:全部|所有|每张|每个)(?:的)?图表|\b(?:all|every)\s+(?:the\s+)?charts?\b", re.IGNORECASE)
+LIST_CHARTS = re.compile(r"列出|有哪些|图表清单|可用图表|^(?:please\s+)?list\b|\bavailable\b", re.IGNORECASE)
+US_CHART_PAGE = re.compile(r"美股|(?<![a-z0-9])us(?:-stock|-picks|\+)?(?![a-z0-9])", re.IGNORECASE)
+CN_CHART_PAGE = re.compile(r"A\s*股(?:市)?|(?<![a-z0-9])(?:cn|a-share|a-picks|a\+)(?![a-z0-9])", re.IGNORECASE)
+DYNAMIC_CHART_PAGE = re.compile(r"动态|\bdynamic\b|(?<![a-z0-9])(?:us|a)(?:-picks|\+)(?![a-z0-9])", re.IGNORECASE)
+ETF_LOOKUP = re.compile(
+    r"(?:请\s*)?(?:帮我\s*)?(?P<verb>查询|查找|查看|列出|搜索|找出)?\s*"
+    r"(?:(?P<market>A\s*股|美股|CN|US)\s*(?:的\s*)?)?"
+    r"[\"“「『]?(?P<query>[\w·&+.-]{1,40}?)[\"”」』]?\s*ETF\s*"
+    r"(?P<ending>(?:都)?有哪些(?:代码|标的)?|的?(?:代码(?:有哪些)?|列表))?",
+    re.IGNORECASE,
+)
+BACKTEST_DATE_REFERENCE = re.compile(
+    r"(?<!\d)(?:\d{8}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})(?!\d)"
+    r"|\d{1,2}月\s*\d{1,2}[日号]|(?<!\d)\d{1,2}/\d{1,2}(?![\d/])"
+    r"|(?:同一|相同|上次|刚才)(?:的)?日期|\b(?:same|previous) (?:date|cutoff)\b"
+    r"|今天|昨天|今日|昨日|\b(?:today|yesterday)\b",
+    re.IGNORECASE,
+)
+QUOTED_TARGET = r'["“「『]([^"”」』\n]+)["”」』]'
+QUOTED_BACKTEST_TARGET = re.compile(
+    rf"(?:回测\s*(?:一下\s*)?(?:A\s*股|美股)?\s*{QUOTED_TARGET}"
+    rf"|{QUOTED_TARGET}\s*(?:的\s*)?回测)",
+    re.IGNORECASE,
+)
+CN_BACKTEST_CODE = re.compile(r"(?<![A-Z0-9])(?:(?:SH|SZ|BJ|ETF)\s*)?[0-9]{6}(?![A-Z0-9])", re.IGNORECASE)
+CN_BACKTEST_TARGET = re.compile(
+    r"(?:回测\s*(?:一下\s*)?(?:A\s*股|美股)?\s*([\u3400-\u9fff]{2,20})(?=[，。,.！？!?\s]|$)"
+    r"|(?:执行|运行|做|帮我)\s*(?:A\s*股|美股)?\s*([\u3400-\u9fff]{2,20}?)\s*(?:的)?回测)",
+    re.IGNORECASE,
+)
 LOG = logging.getLogger(__name__)
 
 
@@ -241,14 +277,23 @@ def setting_paths(parameters, sections):
     return list(visit({key: parameters[key] for key in sections if key in parameters}))
 
 
-def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets):
+def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog=None):
     prompt = (
         "You route OpenQuantLab chat messages to the supplied MCP tools. "
         "Return JSON only with reply (brief text in the user's language) and actions (up to four objects "
         "with name and arguments_json, a JSON object encoded as a string). "
         "Only use listed tools and schema fields. Use no action for greetings, unsupported requests, "
         "or a clarification if a market or setting is ambiguous. For strategy charts use get_chart. "
+        "Choose an exact view and kind from chart_catalog when present. CN and US main views are cn and us. "
+        "Dynamic views are cn_dynamic and us_dynamic. trade means Position Trend / Trend Info / 交易趋势图, "
+        "and pnl_trend means Earnings Trend / 行业收益趋势图. "
+        "Use list_views to list available charts. "
+        "Use search_instruments for market-wide symbol or ETF name searches, not query_table. "
+        "For ‘消费ETF有哪些代码’ use market cn, kind etf, and query 消费. Use query_table for actual holdings. "
         "For a new stock backtest use submit_backtest alone. Include market and symbols. "
+        "Copy stock or ETF names and bare codes into symbols exactly as the user wrote them. "
+        "Never translate a name into a ticker or add a prefix yourself. The server looks up the latest market file. "
+        "For Chinese ETFs such as 恒生科技 use market cn unless the user specifies another market. "
         "Omit trade_date unless the user explicitly gave a calendar date. "
         "The server resolves the default date and generates the returns and candlestick charts after completion. "
         "For saved backtest charts supply a run_id from recent_jobs. "
@@ -276,6 +321,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "Use a short description of the intended operation, not guessed results.\n"
         + json.dumps({"tools": tools, "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
                       "analysis_presets": analysis_presets,
+                      "chart_catalog": chart_catalog,
                       "history": history, "message": text}, ensure_ascii=False)
     )
     settings, _ = configure_structured_output(get_llm_settings("mobile_chat"), Plan.model_json_schema())
@@ -286,6 +332,29 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     if len(plan.actions) > 4:
         raise ValueError("Too many actions")
     return plan
+
+
+def chart_target(text, catalog):
+    """Recognize page names and plain chart requests without guessing a view."""
+    if re.search(r"回测|\bbacktest\b", text, re.IGNORECASE):
+        return None, None
+    us, cn = US_CHART_PAGE.search(text), CN_CHART_PAGE.search(text)
+    if bool(us) == bool(cn):
+        return None, None
+    dynamic = DYNAMIC_CHART_PAGE.search(text)
+    if dynamic and re.search(r"主策略|\bmain\b", text, re.IGNORECASE):
+        return None, None
+    view = ("us" if us else "cn") + ("_dynamic" if dynamic else "")
+    page = next((page for page in catalog.get("views", []) if page["view"] == view), None)
+    phrase = US_CHART_PAGE.sub("", CN_CHART_PAGE.sub("", text.casefold()))
+    phrase = re.sub(r"主策略|动态策略|动态|主页面|页面|中|的|\b(?:main|dynamic)\b(?:\s+(?:strategy|page))?|\b(?:page|on|for|in|the)\b", " ", phrase)
+    phrase = re.sub(r"^(?:\s*(?:请|帮我|获取|查询|展示|显示|查看|给我|show\b|get\b|display\b|fetch\b|me\b))+", "", phrase)
+    phrase = re.sub(r"(?:\s+chart|图表)$", "", phrase.strip()).strip()
+    phrase = " ".join(phrase.split())
+    kinds = {item["kind"]: item for candidate in catalog.get("views", []) for item in candidate.get("chart_catalog", [])}
+    kind = next((key for key, item in kinds.items()
+                 if phrase in {label.casefold() for label in [key, item["title"], *item["aliases"]]}), None)
+    return page, kind
 
 
 def analysis_plan(text, presets, *, custom, number):
@@ -441,15 +510,18 @@ def register_mobile_chat(server, session_claims):
             market, symbols = arguments.get("market"), arguments.get("symbols")
             if set(arguments) - allowed or market not in ("cn", "us") or not isinstance(symbols, list):
                 raise HTTPException(422, "Specify a market and stock symbols for the backtest.")
-            if any(not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol.strip().upper()) for symbol in symbols):
-                raise HTTPException(422, "Invalid stock symbol.")
-            symbols = list(dict.fromkeys(symbol.strip().upper() for symbol in symbols))
-            if not 1 <= len(symbols) <= 100:
-                raise HTTPException(422, "Enter 1 to 100 distinct stock symbols.")
+            try:
+                symbols = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, symbols)
+            except AmbiguousBacktestSymbol:
+                raise
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
             trade_date = arguments.get("trade_date")
             if not trade_date:
-                dashboard = await call("get_dashboard", {"view": market})
-                trade_date = dashboard.get("as_of")
+                _, available_date = await asyncio.to_thread(FileInfo.latest_stock_snapshot, market)
+                if available_date is None:
+                    raise HTTPException(422, f"No local price history is available for the {market.upper()} market.")
+                trade_date = available_date.isoformat()
             try:
                 trade_date = date.fromisoformat(trade_date).isoformat()
             except (TypeError, ValueError):
@@ -515,6 +587,7 @@ def register_mobile_chat(server, session_claims):
             "Content-Security-Policy": (
                 f"default-src 'self'; script-src 'self' {MATHJAX_ASSETS}; "
                 f"style-src 'self' 'unsafe-inline'; font-src 'self' {MATHJAX_ASSETS}; "
+                "img-src 'self' data:; "
                 "frame-src 'self' https: http://127.0.0.1:*; frame-ancestors 'none'"
             ),
         })
@@ -608,6 +681,40 @@ def register_mobile_chat(server, session_claims):
                     for tool in listed.tools if tool.name in allowed
                 ]
                 offered = {tool["name"] for tool in tools}
+                etf_lookup = ETF_LOOKUP.fullmatch(text)
+                if etf_lookup and (etf_lookup["verb"] or etf_lookup["ending"]) and "回测" not in text:
+                    if "search_instruments" not in offered:
+                        raise HTTPException(502, "Market instrument search is unavailable on the connected MCP service.")
+                    market = "us" if (etf_lookup["market"] or "").upper() in {"US", "美股"} else "cn"
+                    tool = "search_instruments"
+                    data = await call(tool, {"market": market, "query": etf_lookup["query"], "kind": "etf"})
+                    return {"results": [{"tool": tool, "data": data}]}
+                catalog = None
+                page = None
+                direct_kind = None
+                if CHART_REQUEST.search(text) and {"list_views", "get_chart"} <= offered:
+                    catalog = await call("list_views")
+                    page, direct_kind = chart_target(text, catalog)
+                    if LIST_CHARTS.search(text) and not re.search(r"回测|\bbacktest\b", text, re.IGNORECASE):
+                        return {"results": [{"tool": "list_views", "data": {**catalog, "views": [page]} if page else catalog}]}
+                    if ALL_CHARTS.search(text) and not re.search(r"回测|\bbacktest\b", text, re.IGNORECASE):
+                        if not page:
+                            return {"reply": "Specify one page: A-share or US, main or dynamic strategy."}
+                        outputs, failed = [], []
+                        for kind in page["charts"]:
+                            try:
+                                data = await call("get_chart", {"view": page["view"], "kind": kind, "theme": message.theme})
+                            except HTTPException:
+                                failed.append(kind)
+                            else:
+                                output = {"tool": "get_chart", "data": data}
+                                outputs.append(output)
+                                if emit:
+                                    await emit("chart", output)
+                        status = f"Loaded {len(outputs)} of {len(page['charts'])} charts."
+                        if failed:
+                            status += f" Unavailable: {', '.join(failed)}."
+                        return {"reply": status, "results": outputs, "streamed_charts": bool(emit)}
                 schedule_query = SCHEDULE_QUERY.fullmatch(text) or ENGLISH_SCHEDULE_QUERY.fullmatch(text)
                 if schedule_query:
                     if role != "admin":
@@ -621,6 +728,12 @@ def register_mobile_chat(server, session_claims):
                         data = {"jobs": [job for job in data["jobs"] if job["name"] == name]}
                     return {"results": [{"tool": "list_cron_tasks", "data": data}]}
                 plan = None
+                if page and direct_kind:
+                    if direct_kind not in page["charts"]:
+                        return {"reply": f"That chart is unavailable on {page['title']}.",
+                                "results": [{"tool": "list_views", "data": {**catalog, "views": [page]}}]}
+                    args = {"view": page["view"], "kind": direct_kind}
+                    plan = Plan(reply="", actions=[Action(name="get_chart", arguments_json=json.dumps(args))])
                 analysis_presets = []
                 if custom_analysis and {"list_analysis_presets", ANALYSIS} <= offered:
                     analysis_presets = [
@@ -663,7 +776,7 @@ def register_mobile_chat(server, session_claims):
                     async with planner_slots:
                         plan = await asyncio.to_thread(
                             build_plan, message.text, [item[:1500] for item in message.history], tools, paths, recent,
-                            schedules, analysis_presets,
+                            schedules, analysis_presets, catalog,
                         )
                 if run_analysis and plan.actions and all(action.name != ANALYSIS for action in plan.actions):
                     return {"reply": "Choose a preset by number or name and specify the strategy view. "
@@ -687,10 +800,36 @@ def register_mobile_chat(server, session_claims):
                         raise HTTPException(422, "Confirm one change at a time.")
                     action = plan.actions[0]
                     arguments = action_arguments(action)
+                    if action.name == BACKTEST:
+                        cn_market = bool(CN_CHART_PAGE.search(message.text))
+                        us_market = bool(US_CHART_PAGE.search(message.text))
+                        if cn_market != us_market:
+                            arguments["market"] = "cn" if cn_market else "us"
+                        if not BACKTEST_DATE_REFERENCE.search(message.text):
+                            # An undated request uses the selected market's price date.
+                            arguments.pop("trade_date", None)
+                        terms = arguments.get("symbols")
+                        if isinstance(terms, list) and terms and all(isinstance(term, str) for term in terms):
+                            quoted = QUOTED_BACKTEST_TARGET.search(message.text)
+                            cn_codes = CN_BACKTEST_CODE.findall(message.text) if arguments.get("market") == "cn" else []
+                            cn_target = CN_BACKTEST_TARGET.search(message.text)
+                            if len(terms) == 1 and quoted:
+                                arguments["symbols"] = [next(part for part in quoted.groups() if part)]
+                            elif not all(term.strip().casefold() in message.text.casefold() for term in terms):
+                                if len(terms) == 1 and len(cn_codes) == 1:
+                                    arguments["symbols"] = cn_codes
+                                elif len(terms) == 1 and cn_target:
+                                    arguments["symbols"] = [next(part for part in cn_target.groups() if part)]
+                                elif not any(all(term.strip().casefold() in turn.casefold() for term in terms)
+                                             for turn in message.history):
+                                    return {"reply": "Enter the stock or ETF name or symbol you want to backtest."}
                     if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
                         data, _ = await preview(call, action.name, arguments, role, owner)
                         return {"results": [{"tool": "list_cron_tasks", "data": data}]}
-                    data, arguments = await preview(call, action.name, arguments, role, owner)
+                    try:
+                        data, arguments = await preview(call, action.name, arguments, role, owner)
+                    except AmbiguousBacktestSymbol as exc:
+                        return {"selection": {"term": exc.term, "request": message.text, "matches": exc.matches}}
                     now = monotonic()
                     for key in list(pending):
                         if pending[key].expires <= now:
@@ -714,6 +853,12 @@ def register_mobile_chat(server, session_claims):
                             watches.append(job_id)
                             continue
                     if action.name == "get_chart":
+                        if catalog and arguments.get("view") != "backtest":
+                            chosen = next((entry for entry in catalog["views"] if entry["view"] == arguments.get("view")), None)
+                            if not chosen or arguments.get("kind", "annual_return") not in chosen["charts"]:
+                                raise HTTPException(422, "That chart is unavailable on this page. Ask for the available charts.")
+                            if page and chosen["view"] != page["view"]:
+                                raise HTTPException(422, f"The requested chart must be on {page['title']}.")
                         if arguments.get("view") == "backtest":
                             if not arguments.get("run_id"):
                                 raise HTTPException(422, "Submit and confirm a backtest in this chat. Charts will appear when it finishes.")

@@ -19,7 +19,7 @@ from finance.utility.toolkit import ToolKit
 from finance.utility.backtrader_exec import BacktraderExec
 from finance.utility.tickerinfo import TickerInfo
 from finance import FINANCE_ROOT
-from finance.dashreport.data_loader import ReportDataLoader
+from finance.utility.fileinfo import FileInfo
 from finance.dashreport.pages.common_prompt_presets import common_prompt_buttons
 from collections import defaultdict
 
@@ -339,29 +339,9 @@ def load_actions_history(stocks, dt, m):
         return []
 
 
-def get_end_date_from_prefix(prefix: str) -> str:
-    data = ReportDataLoader.load(prefix=prefix, datasets=("overall",), copy_data=False)
-    df_overall = data.get("overall")
-    if df_overall is not None and not df_overall.empty:
-        end_date = df_overall.at[0, "end_date"]
-        if isinstance(end_date, pd.Timestamp):
-            return end_date.strftime("%Y%m%d")
-        else:
-            return str(end_date).replace("-", "")
-    return datetime.now().strftime("%Y%m%d")
-
-
 def get_default_date(market="cn"):
-    try:
-        return get_end_date_from_prefix(market)
-    except Exception:
-        try:
-            if market == "us":
-                return ToolKit.get_us_latest_trade_date(0)
-            else:
-                return ToolKit.get_cn_latest_trade_date(0)
-        except:
-            return datetime.now().strftime("%Y%m%d")
+    _, trade_date = FileInfo.latest_stock_snapshot(market)
+    return trade_date.strftime("%Y%m%d") if trade_date else None
 
 
 class BacktestPage:
@@ -380,9 +360,7 @@ class BacktestPage:
         )
         def init_date(market):
             default = get_default_date(market or "cn")
-            if default:
-                return datetime.strptime(default, "%Y%m%d").strftime("%Y-%m-%d")
-            return no_update
+            return datetime.strptime(default, "%Y%m%d").strftime("%Y-%m-%d") if default else None
 
         # ---------- 2. 加载股票列表 ----------
         @callback(
@@ -547,12 +525,15 @@ class BacktestPage:
         async def submit_backtest(n_clicks, market, date, stocks):
             if session_role() is None or not n_clicks or not stocks:
                 return no_update, no_update
-            stock_list = [s.strip().upper() for s in stocks.split(",") if s.strip()]
+            stock_list = [s.strip() for s in stocks.split(",") if s.strip()]
             if not stock_list:
                 return no_update, "Please enter valid stock codes"
             try:
-                date_str = datetime.strptime(date, "%Y-%m-%d").strftime("%Y%m%d")
-                task_id = await asyncio.to_thread(start_backtest_task, stock_list, date_str, market)
+                date_str = datetime.strptime(date, "%Y-%m-%d").strftime("%Y%m%d") if date else get_default_date(market)
+                if date_str is None:
+                    return no_update, f"No local price history is available for the {market.upper()} market."
+                symbols = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, stock_list)
+                task_id = await asyncio.to_thread(start_backtest_task, symbols, date_str, market)
                 if task_id is None:
                     return no_update, "System is currently running backtest, please wait"
                 return task_id, "Backtest task submitted, running in background..."

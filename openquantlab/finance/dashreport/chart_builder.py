@@ -2159,6 +2159,17 @@ class ChartBuilder:
         return fig
 
     @staticmethod
+    def get_current_industry_pnl_options(df):
+        """Return the first ten eligible industries in the latest source snapshot."""
+        if df.empty:
+            return []
+        valid = df.assign(
+            buy_date=pd.to_datetime(df["buy_date"], errors="coerce"),
+            pnl=pd.to_numeric(df["pnl"], errors="coerce"),
+        ).dropna(subset=["buy_date", "industry", "pnl"])
+        return valid.loc[valid["buy_date"] == valid["buy_date"].max(), "industry"].astype(str).drop_duplicates().head(10).tolist()
+
+    @staticmethod
     def get_industry_pnl_order(df):
         """Preserve the industry order supplied by the source CSV/DataFrame."""
         if df.empty or "industry" not in df.columns:

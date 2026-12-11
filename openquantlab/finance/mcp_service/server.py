@@ -24,6 +24,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, HTMLResponse, Response
 
 from finance import FINANCE_ROOT
+from finance.utility.fileinfo import FileInfo
 from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
@@ -136,8 +137,28 @@ def get_dashboard(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"]) -> dict
 def query_table(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"], table: str = "detail",
                 symbol: str | None = None, industry: str | None = None,
                 offset: int = 0, limit: int = 50) -> dict[str, Any]:
-    """Read positions, closed positions, industries, or ETFs, with pagination."""
+    """Read strategy tables, including CN ETF positions. For market-wide ETF or name lookup, use search_instruments."""
     return ops.table_rows(view, table, symbol, industry, offset, limit)
+
+
+@public_tool()
+def search_instruments(market: Literal["cn", "us"], query: str,
+                       kind: Literal["any", "etf"] = "any", offset: int = 0, limit: int = 100) -> dict[str, Any]:
+    """Find full symbols and names containing a term in the latest local daily market file.
+
+    For ETF code lists, pass kind="etf" and a name keyword, such as query="消费".
+    CN ETF symbols use the ETF prefix. US ETF results use ETF labels in the market data.
+    """
+    if not query.strip() or len(query) > 160 or offset < 0 or not 1 <= limit <= 200:
+        raise ValueError("Provide a search term and valid pagination.")
+    matches, trade_date = FileInfo.search_instruments(market, query, etf_only=kind == "etf")
+    return {
+        "market": market, "kind": kind, "query": query,
+        "as_of": trade_date.isoformat() if trade_date else None,
+        "rows": [{"SYMBOL": symbol, "NAME": name} for symbol, name in matches[offset:offset + limit]],
+        "total": len(matches), "offset": offset,
+        "next_offset": offset + limit if offset + limit < len(matches) else None,
+    }
 
 
 @public_tool()
@@ -159,10 +180,14 @@ def list_backtest_candidates(market: Literal["cn", "us"], limit: int = 100) -> d
 
 
 @public_tool(annotations=WRITE)
-def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date: str,
+def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date: str | None = None,
                     parameter_overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """Start a stock backtest and return a run_id.
 
+    Omit trade_date to use the latest locally available price date for that market.
+    Supply full symbols, company or ETF names as written by the user, or bare
+    six-digit CN codes. Names and bare codes are matched against the latest
+    market data. If several instruments match, ask the user to choose a full symbol.
     By default use online Dash settings. To override parameters only for this
     run, supply a nested patch such as
     {"backtest_settings": {"window_metrics": {"risk_window": 30}}}.
@@ -171,8 +196,13 @@ def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date:
     """
     from finance.dashreport.backtest_tasks import start_backtest_task
 
+    if trade_date is None:
+        _, available_date = FileInfo.latest_stock_snapshot(market)
+        if available_date is None:
+            raise ValueError(f"No local price history is available for the {market.upper()} market.")
+        trade_date = available_date.isoformat()
     date_string = date.fromisoformat(trade_date).strftime("%Y%m%d")
-    normalized = ops.validate_symbols(symbols)
+    normalized = FileInfo.resolve_backtest_symbols(market, symbols)
     with LOCK:
         if not JOBS.slots["cron"].acquire(blocking=False):
             raise ValueError("An MCP cron job is running; retry after it finishes")
@@ -254,8 +284,12 @@ async def get_chart(view: View, kind: Chart = "annual_return", run_id: str | Non
                     symbol: str | None = None, industries: list[str] | None = None,
                     theme: Literal["light", "dark"] = "light", days: int | None = None,
                     include_figure: bool = False) -> CallToolResult:
-    """Render a Dash chart. Return an interactive MCP chart and a browser fallback URL.
-    Set include_figure to return the Plotly data for use by the agent.
+    """Render one Dash chart. Use list_views for the exact charts on each page.
+    Main pages are cn/us. Dynamic pages are cn_dynamic/us_dynamic. For all charts,
+    call get_chart for each listed kind in the selected view, sequentially.
+    trade is Position Trend (Trade Info / 交易趋势图 / Trend Info).
+    pnl_trend is Earnings Trend (industry PnL / 行业收益趋势图).
+    Supply industries to override its default three. Set include_figure for Plotly data.
     """
     if view == "backtest" and run_id:
         check_run(run_id)

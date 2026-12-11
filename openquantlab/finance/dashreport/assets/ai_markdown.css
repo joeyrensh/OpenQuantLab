@@ -159,11 +159,6 @@
 
 @media (max-width: 550px),
        (max-device-width: 550px) and (orientation: portrait) {
-  #chat .ai-summary-response {
-    --ai-summary-font-size: 0.95rem;
-    --ai-summary-code-font-size: 0.82rem;
-  }
-
   :is(#page-content, #chat) .ai-summary-response h1,
   :is(#page-content, #chat) .ai-summary-response h2,
   :is(#page-content, #chat) .ai-summary-response h3,
@@ -221,10 +216,15 @@
     font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 550px),
-       (max-device-width: 550px) and (orientation: portrait) {
-  #chat .ai-summary-response :is(h1, h2) { font-size: 1.12rem; }
-  #chat .ai-summary-response table { font-size: 0.875rem; }
+@media (max-width: 550px) {
+  #chat .ai-summary-response {
+    --ai-summary-font-size: 0.9rem;
+    --ai-summary-code-font-size: 0.78rem;
+    line-height: 1.55;
+  }
+  #chat .ai-summary-response :is(h1, h2) { font-size: 1.0625rem; }
+  #chat .ai-summary-response :is(h3, h4, h5, h6) { font-size: 0.975rem; }
+  #chat .ai-summary-response table { font-size: 0.8rem; }
   #chat .ai-summary-response [data-wide] table { min-width: 36rem; }
   #chat .ai-summary-response :is(th, td) { padding: 0.25rem 0.35rem; }
 }

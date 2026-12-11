@@ -14,10 +14,10 @@
   const markdownVersions = new WeakMap();
   const viewLabels = {cn: "A-share main strategy", us: "US main strategy",
     cn_dynamic: "A-share dynamic strategy", us_dynamic: "US dynamic strategy", backtest: "Backtest"};
-  const chartLabels = {annual_return: "Returns & drawdown", heatmap: "Heatmap",
-    industry_strength: "Industry strength", strategy: "Strategy performance", trade: "Trades",
-    pnl_trend: "Earnings trend", industry_position: "Industry positions",
-    industry_profit: "Industry profit", kline: "Candlestick & trades"};
+  const chartLabels = {annual_return: "Annual Return", heatmap: "Heatmap",
+    industry_strength: "Industry Strength", strategy: "Strategy Tracking", trade: "Position Trend",
+    pnl_trend: "Earnings Trend", industry_position: "Position Weight",
+    industry_profit: "Earnings Weight", kline: "Candlestick & Trades"};
 
   window.addEventListener("message", event => {
     const frame = event.source && chartFrames.get(event.source);
@@ -177,24 +177,114 @@
     node("pre", JSON.stringify(data, null, 2), section);
   }
 
-  function table(parent, headings, records) {
+  function table(parent, headings, records, presentation) {
     if (!records.length) {
       node("p", "No matching records.", parent);
       return;
     }
     const wrapper = node("div", undefined, parent);
-    wrapper.className = "table";
+    wrapper.className = presentation ? "table query-table" : "table";
+    if (presentation) {
+      wrapper.tabIndex = 0;
+      wrapper.setAttribute("role", "region");
+      wrapper.setAttribute("aria-label", "Query results table");
+    }
     const grid = node("table", undefined, wrapper);
     const row = node("tr", undefined, node("thead", undefined, grid));
-    for (const heading of headings) node("th", heading, row).scope = "col";
+    headings.forEach((heading, index) => {
+      const cell = node("th", heading, row);
+      cell.scope = "col";
+      if (presentation?.numeric[index]) cell.classList.add("numeric");
+    });
     const body = node("tbody", undefined, grid);
     for (const record of records) {
       const entry = node("tr", undefined, body);
-      for (const value of record) node("td", value == null ? "—" : String(value), entry);
+      record.forEach((value, index) => {
+        const cell = node("td", undefined, entry);
+        if (presentation) {
+          if (presentation.numeric[index]) cell.classList.add("numeric");
+          if (presentation.keys[index] === "NAME") cell.classList.add("instrument-name");
+          showQueryCell(cell, presentation.keys[index], value);
+        } else {
+          cell.textContent = value == null ? "—" : String(value);
+        }
+      });
+    }
+  }
+
+  const percentColumns = new Set(["MAX DD", "WIN RATE", "PNL RATIO", "TOTAL PNL RATIO", "LRATIO"]);
+  const decimal = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
+  const percent = new Intl.NumberFormat("en-US", {style: "percent", maximumFractionDigits: 2});
+  const isNumeric = value => typeof value === "number"
+    || typeof value === "string" && /^[-+]?\d+(?:\.\d+)?$/.test(value);
+
+  function showQueryCell(cell, key, value) {
+    if (value == null || value === "") {
+      cell.textContent = "—";
+    } else if (key === "DAILY RETURN") {
+      const section = node("details", undefined, cell);
+      node("summary", "View series", section);
+      node("pre", Array.isArray(value) ? JSON.stringify(value) : String(value), section);
+    } else if (key === "PROFIT TREND") {
+      const source = /^<img\s+src=["'](data:image\/svg\+xml;base64,[A-Za-z0-9+/=]+)["']/i.exec(value)?.[1];
+      if (source) {
+        const sparkline = node("img", undefined, cell);
+        sparkline.alt = "Profit trend";
+        sparkline.src = source;
+      } else {
+        cell.textContent = "—";
+      }
+    } else if (cell.classList.contains("numeric") && isNumeric(value)) {
+      cell.textContent = (percentColumns.has(key) ? percent : decimal).format(Number(value));
+      cell.title = String(value);
+    } else {
+      // Dash adds presentational markup to labels such as industry and rank.
+      cell.textContent = String(value).replace(/<\/?(?:span|b|strong|i|em|u)\b[^>]*>/gi, "");
+    }
+  }
+
+  function showQueryTable(parent, data) {
+    const rows = data.rows || [];
+    const fields = Object.keys(rows[0] || {});
+    const leading = ["SYMBOL", "NAME", "IND"].filter(key => fields.includes(key));
+    const keys = [...leading, ...fields.filter(key => !leading.includes(key))];
+    const numeric = keys.map(key => !leading.includes(key) && rows.some(row => isNumeric(row[key]))
+      && rows.every(row => row[key] == null || ["", "-"].includes(row[key]) || isNumeric(row[key])));
+    const headings = {"IND": "Industry", "IDX": "Idx", "SHARPE RATIO": "Sharpe",
+      "SORTINO RATIO": "Sortino", "STRATEGY CNT": "Strategy Count"};
+    table(parent, keys.map(key => headings[key] || key), rows.map(row => keys.map(key => row[key])),
+      {keys, numeric});
+    if (rows.length && data.total != null) {
+      const offset = data.offset || 0;
+      const caption = node("p", `Showing ${decimal.format(offset + 1)}–${decimal.format(offset + rows.length)} of ${decimal.format(data.total)}`, parent);
+      caption.className = "query-table-caption";
     }
   }
 
   function showResult({tool, data, title}, container = messages) {
+    if (tool === "search_instruments") {
+      const market = data.market === "cn" ? "A-share" : "US";
+      const parent = card(`${market} ${data.kind === "etf" ? "ETF" : "instrument"} matches`, false, container);
+      if (data.as_of) {
+        const caption = node("p", `“${data.query}” · Market data as of ${data.as_of}`, parent);
+        caption.className = "query-table-caption";
+        showQueryTable(parent, data);
+      } else {
+        node("p", "No local market data are available.", parent);
+      }
+      return;
+    }
+    if (tool === "list_views" && Array.isArray(data.views) && data.views.every(view => view.chart_catalog)) {
+      const parent = card("Available charts", false, container);
+      for (const view of data.views) {
+        node("h3", `${view.title} (${view.view})`, parent);
+        node("p", `Show all ${view.title} charts · 获取${view.name_zh}所有图表`, parent);
+        table(parent, ["Chart", "Ask for"], view.chart_catalog.map(({kind, title, aliases}) => [
+          `${title} (${kind})`, `获取${view.name_zh}${aliases.find(name => /[\u3400-\u9fff]/.test(name)) || title}`,
+        ]));
+      }
+      return;
+    }
     if (tool === "session_status") {
       const parent = card("Current session", false, container);
       const labels = {submit_backtest: "Backtest", submit_analysis: "AI analysis",
@@ -262,14 +352,30 @@
       list_analysis_presets: "AI analysis presets", list_backtest_candidates: "Backtest candidates"};
     const parent = card(titles[tool] || "Results");
     if (tool === "query_table") {
-      const rows = data.rows || [];
-      const keys = Object.keys(rows[0] || {});
-      table(parent, keys, rows.map(row => keys.map(key => row[key])));
-      if (data.total != null) node("p", `${data.total} total`, parent);
+      showQueryTable(parent, data);
     } else {
       details(parent, "View data", data);
       parent.querySelector("details").open = true;
     }
+  }
+
+  function showBacktestSelection({term, request, matches}) {
+    const parent = card("Choose a backtest instrument");
+    node("p", `“${term}” matches ${matches.length} instruments. Select a symbol to edit your request.`, parent);
+    table(parent, ["Symbol", "Name"], matches);
+    const index = request.toLowerCase().indexOf(term.toLowerCase());
+    if (index < 0) return;
+    const rows = parent.querySelectorAll("tbody tr");
+    matches.forEach(([symbol], i) => {
+      const cell = rows[i].cells[0];
+      cell.textContent = "";
+      const button = node("button", symbol, cell);
+      button.type = "button";
+      button.addEventListener("click", () => {
+        question.value = request.slice(0, index) + symbol + request.slice(index + term.length);
+        question.focus();
+      });
+    });
   }
 
   function watch(jobId) {
@@ -544,6 +650,10 @@
     try {
       const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       const response = await streamMessage({text, history: history.slice(-6), theme}, (type, data) => {
+        if (type === "chart") {
+          showResult(data);
+          return;
+        }
         const description = type === "tool" ? toolMessage(data) : data.message;
         if (!description) return;
         activity.hidden = false;
@@ -552,16 +662,23 @@
       });
       history.push(text);
       if (history.length > 6) history.shift();
-      if (response.confirmation) {
+      if (response.selection) {
+        heading.textContent = "Select an instrument to continue.";
+        showBacktestSelection(response.selection);
+        finishActivity(heading.textContent);
+      } else if (response.confirmation) {
         confirm(response.confirmation, outcome => {
           heading.textContent = outcome;
           finishActivity(outcome);
         });
         heading.textContent = "Ready for review.";
         finishActivity("Waiting for your confirmation.");
-      } else if (response.results?.length || response.watches?.length) {
-        heading.textContent = response.results?.length ? "Query complete." : "Connected to task.";
-        for (const output of response.results || []) showResult(output);
+      } else if (response.streamed_charts || response.results?.length || response.watches?.length) {
+        heading.textContent = response.streamed_charts
+          ? response.reply : response.results?.length ? "Query complete." : "Connected to task.";
+        if (!response.streamed_charts) {
+          for (const output of response.results || []) showResult(output);
+        }
         for (const jobId of response.watches || []) watch(jobId);
         finishActivity(heading.textContent);
       } else {
