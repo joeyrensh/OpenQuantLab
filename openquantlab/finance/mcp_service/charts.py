@@ -100,6 +100,11 @@ def make_figure(view, kind, run_id, symbol, industries, theme, days):
         }
         options = {"selected_industries": industries} if kind == "pnl_trend" else {}
         figure = methods[kind](page=view, df=frame, theme=theme, client_width=width, **options)
+    figure.update_layout(meta={
+        **(figure.layout.meta or {}),
+        "mcp_strategy_chart": kind,
+        "mcp_strategy_theme": theme,
+    })
     return figure, dashboard(view)["as_of"]
 
 

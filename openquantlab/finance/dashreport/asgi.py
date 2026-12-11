@@ -4,7 +4,9 @@ import configparser
 import os
 from contextvars import ContextVar
 from urllib.parse import urlsplit
+from uuid import uuid4
 
+from dotenv import dotenv_values
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from itsdangerous import BadSignature, URLSafeTimedSerializer
@@ -102,7 +104,7 @@ def make_server():
         else:
             response.set_cookie(
                 _COOKIE,
-                _SIGNER.dumps({"role": role}),
+                _SIGNER.dumps({"role": role, "sid": uuid4().hex}),
                 max_age=_SESSION_SECONDS,
                 httponly=True,
                 secure=request.url.scheme == "https",
@@ -110,6 +112,15 @@ def make_server():
             )
         return response
 
+    chat_enabled = os.getenv("OPENQUANT_MOBILE_CHAT_ENABLED")
+    if chat_enabled is None:
+        chat_enabled = dotenv_values(
+            FINANCE_ROOT.parent / ".env", interpolate=False
+        ).get("OPENQUANT_MOBILE_CHAT_ENABLED")
+    if chat_enabled == "1":
+        from finance.dashreport.chat import register_mobile_chat
+
+        register_mobile_chat(server, lambda: _read_session(_session.get()))
     return server
 
 

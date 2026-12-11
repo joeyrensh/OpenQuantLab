@@ -5,16 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import shlex
 import subprocess
-import tempfile
 from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
 from finance import FINANCE_ROOT
+from finance.dashreport.pages.cron_manager import CronManager
 
 VIEWS = ("cn", "us", "cn_dynamic", "us_dynamic")
 MAIN_CHARTS = (
@@ -33,7 +32,7 @@ DEFAULT_CONFIG = CONFIG.with_name("default_scoring_weights.json")
 WRITABLE = {
     "weights", "sub_weights", "stock_filter", "chart_display",
     "grouping_settings_cn", "grouping_settings_us", "grouping_settings_etf",
-    "backtest_settings",
+    "backtest_settings", "schedule_settings",
 }
 SELECTION_KEYS = {"weights", "sub_weights", "stock_filter"}
 CRON = {
@@ -251,32 +250,23 @@ def save_settings(patch: dict, expected_revision: str) -> dict:
     if old["revision"] != expected_revision:
         raise ValueError("Active settings changed; call get_settings again before updating")
     if not patch or set(patch) - WRITABLE:
-        raise ValueError("Only the listed writable strategy, chart, and backtest sections can be updated")
+        raise ValueError("Only the listed writable settings sections can be updated")
+    schedules = patch.get("schedule_settings", {})
+    if not isinstance(schedules, dict) or set(schedules) - set(CronManager.SCRIPT_MAPPING.values()):
+        raise ValueError("Unknown schedule fields")
+    if schedules:
+        schedules = {key: CronManager.normalize_schedule(value) for key, value in schedules.items()}
+        patch = {**patch, "schedule_settings": schedules}
     after = _merge(old["parameters"], patch)
     changed = sorted(key for key in patch if old["parameters"][key] != after[key])
-    if not changed:
+    if not changed and not schedules:
         return {"status": "unchanged", "revision": old["revision"], "changed_sections": []}
 
-    raw = (json.dumps(after, ensure_ascii=False, indent=4, allow_nan=False) + "\n").encode()
-    original_mode = CONFIG.stat().st_mode & 0o777
-    replaced = False
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=CONFIG.parent, prefix=".mcp-settings-", delete=False) as file:
-            temporary = Path(file.name)
-            file.write(raw)
-            file.flush()
-            os.fsync(file.fileno())
-        temporary.chmod(original_mode)
-        if settings()["revision"] != expected_revision:
-            raise ValueError("Active settings changed while preparing the update")
-        temporary.replace(CONFIG)
-        replaced = True
-    finally:
-        if not replaced and temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-    response = {"status": "saved", "revision": hashlib.sha256(raw).hexdigest(), "changed_sections": changed}
+    saved = CronManager.save_config(
+        CONFIG, after, schedules=schedules, required=schedules, expected_revision=expected_revision,
+    )
+    status = "saved" if changed or saved["cron_status"] == "updated" else "unchanged"
+    response = {**saved, "status": status, "changed_sections": changed}
     if SELECTION_KEYS.intersection(changed):
         try:
             from finance.dashreport.pages.settings import export_dynamic_list
@@ -314,13 +304,12 @@ def _parse_cron_flags(tokens: list[str]) -> dict:
 
 
 def configured_cron() -> dict:
-    result = subprocess.run(
-        ["/usr/bin/crontab", "-l"], capture_output=True, text=True, timeout=5,
-    )
-    if result.returncode:
-        raise ValueError("The service account's crontab could not be read")
+    try:
+        content = CronManager.read_crontab()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("The service account's crontab could not be read") from exc
     jobs = {}
-    for line in result.stdout.splitlines():
+    for line in content.splitlines():
         parts = line.strip().split(None, 5)
         if not parts or parts[0].startswith("#") or len(parts) != 6 or "=" in parts[0]:
             continue

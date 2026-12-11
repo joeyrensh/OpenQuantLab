@@ -20,13 +20,15 @@ class Jobs:
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="openquant-mcp")
         self.slots = {kind: threading.BoundedSemaphore(1) for kind in ("analysis", "cron")}
 
-    def start(self, kind, owner, operation):
+    def start(self, kind, owner, operation, *, stream_output=False):
         if not self.slots[kind].acquire(blocking=False):
             raise ValueError(f"Another {kind} job is running")
         job_id = uuid4().hex
         path = self.directory / f"{job_id}.json"
         state = {"job_id": job_id, "kind": kind, "owner": owner, "status": "queued",
                  "progress": [], "instance": self.instance}
+        preview = ""
+        last_preview_at = 0
 
         def publish():
             pending = path.with_suffix(".tmp")
@@ -38,11 +40,24 @@ class Jobs:
                 state["progress"] = (state["progress"] + [str(message)[:1200]])[-30:]
                 publish()
 
+        def text_delta(delta):
+            nonlocal preview, last_preview_at
+            if not delta or len(preview) >= 16_000:
+                return
+            preview = (preview + delta)[:16_000]
+            now = time.monotonic()
+            if now - last_preview_at >= 0.35 or len(preview) == 16_000:
+                state["analysis_preview"] = preview
+                publish()
+                last_preview_at = now
+
         def run():
             try:
                 state["status"] = "running"
                 publish()
-                state["result"] = operation(job_id, progress)
+                state["result"] = (
+                    operation(job_id, progress, text_delta) if stream_output else operation(job_id, progress)
+                )
                 state["status"] = "done"
             except Exception as exc:
                 logging.getLogger(__name__).exception("%s job failed: %s", kind, job_id)
@@ -50,6 +65,7 @@ class Jobs:
                 state["error"] = str(exc)[:350] if isinstance(exc, ValueError) else f"{type(exc).__name__}; see service journal"
             finally:
                 try:
+                    state.pop("analysis_preview", None)
                     publish()
                 finally:
                     self.slots[kind].release()

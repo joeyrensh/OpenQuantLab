@@ -231,3 +231,4 @@ watchfiles==1.3.0
 
 # OpenQuantLab MCP (private Streamable HTTP)
 mcp==2.3.0
+httpx2==2.18.1

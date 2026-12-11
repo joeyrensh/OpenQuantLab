@@ -106,6 +106,15 @@ providers:
       - type: web_search
 
 features:
+  mobile_chat:
+    timeout_seconds: 35
+    max_output_tokens: 1600
+    sdk_max_retries: 0
+    tools: []
+    structured_output:
+      mode: auto
+      schema_name: mobile_chat_plan
+
   stock_analysis:
     prompt_file: prompts/stock_analysis.md
     timeout_seconds: 180

@@ -2769,7 +2769,11 @@ def run_custom_query(
             active_page=active_strategy,
             selected_symbol=selected_symbol,
         )
+        if on_progress:
+            on_progress("Query planner · Using the fallback query plan.")
 
+    if on_progress:
+        on_progress("Loading local data for the analysis…")
     data_context = ""
     active_holdings = pd.DataFrame()
     backtest_symbols = None
@@ -2995,10 +2999,16 @@ def run_custom_query(
         data_context=data_context,
         selected_symbol=selected_symbol or "not specified",
     )
+    if on_progress:
+        on_progress("Answer model · Starting analysis…")
+
+    def report_answer_event(message):
+        on_progress(f"Answer model · {message}")
+
     return request_llm(
         get_llm_settings("custom_query"),
         final_prompt,
         on_text_delta=on_text_delta,
-        on_progress=on_progress,
+        on_progress=report_answer_event if on_progress else None,
         on_thinking_delta=report_answer_reasoning if on_thinking_delta else None,
     )

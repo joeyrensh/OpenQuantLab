@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Strategy Assistant | OpenQuantLab</title>
+  <link rel="stylesheet" href="/dash-financial-report/chat/static/chat.css">
+  <link rel="stylesheet" href="/dash-financial-report/chat/static/ai_markdown.css">
+  <script src="/dash-financial-report/chat/static/chat.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><a class="brand" href="/dash-financial-report/a-share">OpenQuantLab</a><h1>Strategy Assistant</h1></div>
+      <p id="role"></p>
+    </header>
+    <form id="login" hidden>
+      <h2>Sign in</h2>
+      <p>Use your OpenQuantLab account to continue.</p>
+      <label>Username <input name="username" autocomplete="username" required></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+      <button>Sign in</button>
+    </form>
+    <p id="status" role="status"></p>
+    <section id="chat" hidden>
+      <div id="messages" role="log" aria-label="Conversation">
+        <p class="intro"></p>
+      </div>
+      <form id="composer">
+        <label class="sr-only" for="question">Message</label>
+        <textarea id="question" maxlength="1500" rows="2" placeholder="Ask about a strategy or run a backtest…" required></textarea>
+        <button>Send</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

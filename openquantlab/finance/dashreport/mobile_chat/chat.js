@@ -1,0 +1,524 @@
+(() => {
+  "use strict";
+  const prefix = "/dash-financial-report/chat";
+  const login = document.querySelector("#login");
+  const composer = document.querySelector("#composer");
+  const messages = document.querySelector("#messages");
+  const status = document.querySelector("#status");
+  const question = document.querySelector("#question");
+  const history = [];
+  const running = new Map();
+  const chartFrames = new WeakMap();
+  let mathReady;
+  let mathQueue = Promise.resolve();
+  const markdownVersions = new WeakMap();
+  const viewLabels = {cn: "A-share main strategy", us: "US main strategy",
+    cn_dynamic: "A-share dynamic strategy", us_dynamic: "US dynamic strategy", backtest: "Backtest"};
+  const chartLabels = {annual_return: "Returns & drawdown", heatmap: "Heatmap",
+    industry_strength: "Industry strength", strategy: "Strategy performance", trade: "Trades",
+    pnl_trend: "Earnings trend", industry_position: "Industry positions",
+    industry_profit: "Industry profit", kline: "Candlestick & trades"};
+
+  window.addEventListener("message", event => {
+    const frame = event.source && chartFrames.get(event.source);
+    const message = event.data;
+    const height = message?.params?.height;
+    if (frame?.isConnected && event.origin === "null" &&
+        message?.method === "ui/notifications/size-changed" &&
+        Number.isFinite(height) && height > 0 && height <= 12000) {
+      frame.style.setProperty("--mcp-chart-height", `${Math.ceil(height)}px`);
+    }
+  });
+
+  function node(tag, text, parent) {
+    const element = document.createElement(tag);
+    if (text !== undefined) element.textContent = text;
+    if (parent) parent.append(element);
+    return element;
+  }
+
+  function loadMathJax() {
+    if (!mathReady) {
+      window.MathJax = {
+        startup: {typeset: false},
+        loader: {load: ["ui/safe"]},
+        options: {enableMenu: false, safeOptions: {
+          allow: {URLs: "none", classes: "none", cssIDs: "none", styles: "none"},
+        }},
+        tex: {inlineMath: [["$", "$"], ["\\(", "\\)"]]},
+      };
+      mathReady = new Promise((resolve, reject) => {
+        const script = node("script");
+        script.src = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js";
+        script.onload = () => window.MathJax.startup.promise.then(() => resolve(window.MathJax), reject);
+        script.onerror = reject;
+        document.head.append(script);
+      });
+    }
+    return mathReady;
+  }
+
+  function renderMarkdown(element, text, html) {
+    const version = (markdownVersions.get(element) || 0) + 1;
+    markdownVersions.set(element, version);
+    window.MathJax?.typesetClear?.([element]);
+    if (typeof html === "string") element.innerHTML = html;
+    else element.textContent = text;
+    if (!element.querySelector(".analysis-math")) return;
+    mathQueue = mathQueue.then(async () => {
+      const math = await loadMathJax();
+      if (element.isConnected && markdownVersions.get(element) === version) {
+        await math.typesetPromise([...element.querySelectorAll(".analysis-math")]);
+      }
+    }).catch(() => {});
+  }
+
+  async function api(path, body) {
+    const response = await fetch(path, body === undefined ? {} : {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+    });
+    const value = await response.json();
+    if (!response.ok) {
+      if (response.status === 401) showLogin();
+      const error = new Error(typeof value.detail === "string" ? value.detail : "The request failed. Check your input and try again.");
+      error.status = response.status;
+      throw error;
+    }
+    return value;
+  }
+
+  async function streamMessage(body, onEvent) {
+    const response = await fetch(prefix + "/messages", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", Accept: "text/event-stream"},
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      if (response.status === 401) showLogin();
+      const value = await response.json().catch(() => ({}));
+      throw new Error(typeof value.detail === "string" ? value.detail : "Could not send the message. Try again.");
+    }
+    if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
+      return response.json();
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let receivedResult = false;
+    try {
+      while (true) {
+        const {value, done} = await reader.read();
+        if (done) throw new Error("The connection ended before a result arrived. Try the query again.");
+        buffer += decoder.decode(value, {stream: true});
+        const events = buffer.split("\n\n");
+        buffer = events.pop();
+        for (const event of events) {
+          const lines = event.split("\n");
+          const type = lines.find(line => line.startsWith("event: "))?.slice(7);
+          const payload = lines.find(line => line.startsWith("data: "))?.slice(6);
+          if (!type || !payload) continue;
+          const data = JSON.parse(payload);
+          if (type === "result") {
+            receivedResult = true;
+            return data;
+          }
+          if (type === "error") throw new Error(data.detail);
+          onEvent(type, data);
+        }
+      }
+    } finally {
+      if (!receivedResult) await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
+  function toolMessage({name, phase, message, current, total, chart}) {
+    const label = chart ? `${name} (${chart})` : name;
+    if (phase === "start") return `Calling MCP · ${label}`;
+    if (phase === "done") return `MCP completed · ${label}`;
+    if (phase === "failed") return `MCP failed · ${label}`;
+    if (message) return message;
+    if (Number.isFinite(current)) return `${name} · ${current}${total != null ? "/" + total : ""}`;
+    return "";
+  }
+
+  function showLogin() {
+    login.hidden = false;
+    document.querySelector("#chat").hidden = true;
+    document.querySelector("#role").textContent = "";
+  }
+
+  function card(title, user = false, parent = messages) {
+    const container = node("article", user ? title : undefined, parent);
+    container.className = user ? "message user" : "message";
+    if (!user && title) node("h2", title, container);
+    return container;
+  }
+
+  function details(parent, title, data) {
+    const section = node("details", undefined, parent);
+    node("summary", title, section);
+    node("pre", JSON.stringify(data, null, 2), section);
+  }
+
+  function table(parent, headings, records) {
+    if (!records.length) {
+      node("p", "No matching records.", parent);
+      return;
+    }
+    const wrapper = node("div", undefined, parent);
+    wrapper.className = "table";
+    const grid = node("table", undefined, wrapper);
+    const row = node("tr", undefined, node("thead", undefined, grid));
+    for (const heading of headings) node("th", heading, row).scope = "col";
+    const body = node("tbody", undefined, grid);
+    for (const record of records) {
+      const entry = node("tr", undefined, body);
+      for (const value of record) node("td", value == null ? "—" : String(value), entry);
+    }
+  }
+
+  function showResult({tool, data, title}, container = messages) {
+    if (tool === "session_status") {
+      const parent = card("Current session", false, container);
+      const labels = {submit_backtest: "Backtest", submit_analysis: "AI analysis",
+        run_cron_task: "Scheduled task", update_settings: "Settings change"};
+      if (data.pending) node("p", `${labels[data.pending]} is awaiting confirmation.`, parent);
+      if (!data.jobs.length) {
+        node("p", "No tasks have been submitted in this session.", parent);
+      } else {
+        const types = {backtest: "Backtest", analysis: "AI analysis", cron: "Scheduled task"};
+        const statuses = {queued: "Queued", running: "Running", done: "Complete", failed: "Failed", not_found: "Expired"};
+        table(parent, ["Type", "Task ID", "Status"],
+          data.jobs.map(job => [types[job.kind], job.id, statuses[job.status] || job.status]));
+      }
+      return;
+    }
+    if (tool === "get_chart") {
+      const heading = title || `${viewLabels[data.view] || data.view} · ${chartLabels[data.kind] || "Chart"}`;
+      const parent = card(heading, false, container);
+      parent.classList.add("chart-card");
+      const url = new URL(data.view_url, window.location.origin);
+      const valid = url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1");
+      if (!valid || !/^\/charts\/[a-f0-9]{32}$/.test(url.pathname)) {
+        node("p", "This chart link is invalid.", parent);
+        return;
+      }
+      const chart = node("iframe");
+      chart.title = heading;
+      chart.sandbox = "allow-scripts";
+      chart.referrerPolicy = "no-referrer";
+      parent.append(chart);
+      chartFrames.set(chart.contentWindow, chart);
+      const embeddedUrl = new URL(url);
+      embeddedUrl.searchParams.set("embed", "mobile-chat");
+      chart.src = embeddedUrl.href;
+      const link = node("a", "Open chart in a new tab", parent);
+      link.href = url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      if (data.figure) details(parent, "Chart data", data.figure);
+      return;
+    }
+    if (tool === "get_dashboard") {
+      const parent = card(`${viewLabels[data.view] || data.view} · ${data.as_of || "Strategy overview"}`);
+      const latest = data.latest || {};
+      const shown = { "Positions": latest.stock_cnt, "Total assets": latest.final_value, "Cash": latest.cash };
+      table(parent, ["Metric", data.currency || "Value"], Object.entries(shown));
+      details(parent, "Full data", data);
+      return;
+    }
+    if (tool === "list_cron_tasks" && Array.isArray(data.jobs)) {
+      const parent = card("Scheduled tasks", false, container);
+      const labels = {cn_stock: "A-share strategy", us_stock: "US strategy",
+        cn_proxy: "Mainland China proxy data", overseas_proxy: "Overseas proxy data",
+        cn_actions: "A-share corporate actions", us_actions: "US corporate actions"};
+      if (data.jobs.length) {
+        table(parent, ["Task", "Cron expression"], data.jobs.map(job => [labels[job.name] || job.name, job.schedule]));
+        details(parent, "Full data", data);
+      } else {
+        node("p", "No matching scheduled tasks.", parent);
+      }
+      return;
+    }
+    const titles = {query_table: "Holdings", get_settings: "Strategy settings", list_cron_tasks: "Scheduled tasks",
+      list_views: "Strategy views", get_backtest: "Backtest data", get_job: "Task status",
+      list_analysis_presets: "AI analysis presets", list_backtest_candidates: "Backtest candidates"};
+    const parent = card(titles[tool] || "Results");
+    if (tool === "query_table") {
+      const rows = data.rows || [];
+      const keys = Object.keys(rows[0] || {});
+      table(parent, keys, rows.map(row => keys.map(key => row[key])));
+      if (data.total != null) node("p", `${data.total} total`, parent);
+    } else {
+      details(parent, "View data", data);
+      parent.querySelector("details").open = true;
+    }
+  }
+
+  function watch(jobId) {
+    if (running.has(jobId)) return;
+    sessionStorage.setItem("openquant_mobile_job", jobId);
+    const parent = card("Task progress");
+    node("p", jobId, parent).className = "task-id";
+    const current = node("p", "Connecting…", parent);
+    const progress = node("ul", undefined, parent);
+    const summary = node("div", undefined, parent);
+    const analysisPreview = node("div", undefined, summary);
+    analysisPreview.hidden = true;
+    node("h2", "Answer in progress", analysisPreview);
+    const analysisText = node("div", undefined, analysisPreview);
+    analysisText.className = "ai-summary-response";
+    const charts = node("div", undefined, messages);
+    const shown = new Set();
+    function updateAnalysisPreview(text, html) {
+      renderMarkdown(analysisText, text, html);
+      analysisPreview.hidden = !text;
+    }
+    function render(data, isFinal = false) {
+      const labels = {queued: "Queued", running: "Running", charting: "Backtest complete. Preparing charts…",
+        done: "Complete", failed: "Failed", not_found: "Task not found"};
+      current.textContent = labels[data.status] || data.status || "Awaiting status";
+      for (const message of Array.isArray(data.progress) ? data.progress : [data.progress]) {
+        if (message) add(message);
+      }
+      if (isFinal || data.analysis_preview) {
+        updateAnalysisPreview(isFinal ? "" : data.analysis_preview, isFinal ? undefined : data.analysis_preview_html);
+      }
+      if (isFinal && data.error) node("p", data.error, summary);
+      if (isFinal && data.result?.analysis) {
+        node("h2", "AI analysis results", summary);
+        const answer = node("div", undefined, summary);
+        answer.className = "ai-summary-response";
+        renderMarkdown(answer, data.result.analysis, data.result.analysis_html);
+      } else if (isFinal && data.result) {
+        details(summary, "Task result", data.result);
+      }
+      if (data.kind === "backtest" && ["charting", "done"].includes(data.status) && data.symbols?.length) {
+        summary.replaceChildren();
+        const currency = data.market === "us" ? "USD" : "CNY";
+        const money = new Intl.NumberFormat("en", {style: "currency", currency});
+        const format = value => typeof value === "number" ? money.format(value) : "—";
+        const pct = typeof data.return_pct === "number" ? `${data.return_pct.toFixed(2)}%` : "—";
+        table(summary, ["Backtest metric", "Result"], [
+          ["Symbols", data.symbols.join(", ")], ["Backtest date", data.date],
+          ["Return", pct], ["Ending portfolio value", format(data.total_value)], ["Ending cash", format(data.cash)]
+        ]);
+        if (isFinal) details(summary, "Backtest details", data);
+      }
+    }
+    function add(message) {
+      if (!shown.has(message)) {
+        shown.add(message);
+        node("li", message, progress);
+      }
+    }
+    function finish() {
+      stream.close();
+      running.delete(jobId);
+      if (sessionStorage.getItem("openquant_mobile_job") === jobId) sessionStorage.removeItem("openquant_mobile_job");
+    }
+    const path = `${prefix}/jobs/${encodeURIComponent(jobId)}`;
+    const stream = new EventSource(path + "/events");
+    running.set(jobId, stream);
+    stream.addEventListener("state", event => render(JSON.parse(event.data)));
+    stream.addEventListener("progress", event => add(JSON.parse(event.data).message));
+    stream.addEventListener("analysis_preview", event => {
+      const data = JSON.parse(event.data);
+      updateAnalysisPreview(data.text, data.html);
+    });
+    stream.addEventListener("tool", event => {
+      const message = toolMessage(JSON.parse(event.data));
+      if (message) add(message);
+    });
+    stream.addEventListener("chart", event => showResult(JSON.parse(event.data), charts));
+    stream.addEventListener("complete", event => {
+      render(JSON.parse(event.data), true);
+      finish();
+    });
+    async function disconnected() {
+      stream.close();
+      try {
+        const data = await api(path);
+        const active = ["queued", "running"].includes(data.status);
+        render(data, !active);
+        if (!active && !(data.kind === "backtest" && data.status === "done")) return finish();
+      } catch (error) {
+        current.textContent = error.message;
+      }
+      const retry = node("button", "Reconnect", parent);
+      retry.addEventListener("click", () => {
+        running.delete(jobId);
+        parent.remove();
+        charts.remove();
+        watch(jobId);
+      }, {once: true});
+    }
+    stream.addEventListener("unavailable", disconnected, {once: true});
+    stream.onerror = disconnected;
+  }
+
+  function confirm(preview, onSettled) {
+    const isSetting = preview.tool === "update_settings";
+    const isBacktest = preview.tool === "submit_backtest";
+    const isAnalysis = preview.tool === "submit_analysis";
+    const isCron = preview.tool === "run_cron_task";
+    const valid = typeof preview.id === "string" &&
+      (isSetting && Array.isArray(preview.changes) ||
+       isBacktest && Array.isArray(preview.symbols) && typeof preview.trade_date === "string" ||
+       isAnalysis && typeof preview.kind === "string" ||
+       isCron && typeof preview.task === "string" && preview.args && typeof preview.args === "object");
+    if (!valid) throw new Error("The action preview is incomplete. Refresh the page and try again.");
+    const title = isSetting ? "Review settings changes" : isBacktest ? "Review backtest"
+      : isAnalysis ? "Review AI analysis" : "Review scheduled task run";
+    const parent = card(title);
+    parent.classList.add("confirmation");
+    if (isSetting) {
+      table(parent, ["Setting", "Current", "New value"], preview.changes.map(c => [c.path, c.old, c.new]));
+      if (Object.keys(preview.previous_schedules || {}).length) {
+        node("p", "Confirm to save the active settings JSON and update the system crontab.", parent);
+      }
+    } else if (isBacktest) {
+      table(parent, ["Backtest parameters", "Value"], [
+        ["Market", preview.market === "us" ? "US" : "A-shares"],
+        ["Symbols", preview.symbols.join(", ")], ["Date", preview.trade_date],
+      ]);
+      if (preview.parameter_overrides) details(parent, "Run-only overrides", preview.parameter_overrides);
+      node("p", "Returns, drawdown, and trade charts will appear when the backtest finishes.", parent);
+    } else if (isAnalysis) {
+      const rows = [
+        ["View", preview.view], ["Type", preview.kind === "stock_analysis" ? "Stock analysis" : "Custom query"],
+        ["Symbols", preview.symbol], ["Preset", preview.preset], ["Custom question", preview.prompt],
+        ["Run ID", preview.run_id],
+      ].filter(([, value]) => value);
+      table(parent, ["Analysis parameters", "Value"], rows);
+    } else {
+      node("p", preview.task, parent);
+      table(parent, ["Parameter", "Value"], Object.entries(preview.args).map(([key, value]) => [key, JSON.stringify(value)]));
+    }
+    const actions = node("div", undefined, parent);
+    actions.className = "actions";
+    const button = node("button", "Confirm", actions);
+    const cancel = node("button", "Cancel", actions);
+    cancel.addEventListener("click", async () => {
+      button.disabled = cancel.disabled = true;
+      try {
+        await api(prefix + "/cancel", {id: preview.id});
+        parent.replaceChildren(node("p", "Canceled."));
+        onSettled("Confirmation canceled.");
+      } catch (error) {
+        parent.replaceChildren(node("p", error.message));
+        onSettled("Could not cancel this preview.");
+      }
+    });
+    button.addEventListener("click", async () => {
+      button.disabled = cancel.disabled = true;
+      button.textContent = "Submitting…";
+      try {
+        const response = await api(prefix + "/confirm", {id: preview.id});
+        const label = response.saved?.status === "unchanged" ? "The settings already match the requested values."
+          : response.saved?.cron_status === "updated" ? "Settings saved and crontab updated."
+          : isSetting ? "Settings saved." : "Task submitted.";
+        parent.replaceChildren(node("p", label));
+        onSettled(response.saved ? "Settings request complete." : "Task confirmed.");
+        if (response.job) watch(response.job.job_id);
+        if (response.saved) details(parent, "Save details", response.saved);
+      } catch (error) {
+        parent.replaceChildren(node("p", error.message));
+        onSettled("The confirmed action failed.");
+      }
+    }, {once: true});
+  }
+
+  async function start() {
+    try {
+      const session = await api(prefix + "/session");
+      document.querySelector("#role").textContent = session.role === "admin" ? "Super Admin" : "Member";
+      document.querySelector(".intro").textContent = session.role === "admin"
+        ? "Explore strategies and charts, run backtests or AI analysis, and manage settings and scheduled tasks."
+        : "Explore strategies, view charts and settings, or run a backtest.";
+      login.hidden = true;
+      document.querySelector("#chat").hidden = false;
+      status.textContent = "";
+      const previous = sessionStorage.getItem("openquant_mobile_job");
+      if (previous) watch(previous);
+    } catch (error) {
+      showLogin();
+      status.textContent = error.status === 401 ? "" : error.message;
+    }
+  }
+
+  login.addEventListener("submit", async event => {
+    event.preventDefault();
+    const submit = login.querySelector("button");
+    submit.disabled = true;
+    try {
+      await api("/dash-financial-report/_session", Object.fromEntries(new FormData(login)));
+      login.reset();
+      await start();
+    } catch (error) {
+      status.textContent = "Could not sign in. Check your username and password.";
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  composer.addEventListener("submit", async event => {
+    event.preventDefault();
+    const text = question.value.trim();
+    if (!text) return;
+    const submit = composer.querySelector("button");
+    submit.disabled = true;
+    question.value = "";
+    card(text, true);
+    const progress = card("Working…");
+    const heading = progress.querySelector("h2");
+    heading.setAttribute("role", "status");
+    const activity = node("details", undefined, progress);
+    activity.hidden = true;
+    activity.open = true;
+    node("summary", "Activity", activity);
+    const steps = node("ul", undefined, activity);
+    function finishActivity(message) {
+      node("li", message, steps);
+      activity.hidden = false;
+      activity.open = false;
+    }
+    try {
+      const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      const response = await streamMessage({text, history: history.slice(-6), theme}, (type, data) => {
+        const description = type === "tool" ? toolMessage(data) : data.message;
+        if (!description) return;
+        activity.hidden = false;
+        node("li", description, steps);
+        heading.textContent = type === "tool" ? "Waiting for MCP…" : description;
+      });
+      history.push(text);
+      if (history.length > 6) history.shift();
+      if (response.confirmation) {
+        confirm(response.confirmation, outcome => {
+          heading.textContent = outcome;
+          finishActivity(outcome);
+        });
+        heading.textContent = "Ready for review.";
+        finishActivity("Waiting for your confirmation.");
+      } else if (response.results?.length || response.watches?.length) {
+        heading.textContent = response.results?.length ? "Query complete." : "Connected to task.";
+        for (const output of response.results || []) showResult(output);
+        for (const jobId of response.watches || []) watch(jobId);
+        finishActivity(heading.textContent);
+      } else {
+        heading.textContent = response.reply || "No results to display.";
+        finishActivity("Request closed. No action submitted.");
+      }
+    } catch (error) {
+      heading.textContent = error.message;
+      finishActivity("Request ended before completion.");
+    } finally {
+      submit.disabled = false;
+      composer.scrollIntoView({block: "end"});
+    }
+  });
+  start();
+})();

@@ -1,0 +1,186 @@
+/* Shared analysis response typography for Dash and Strategy Assistant. */
+#chat .ai-summary-response {
+    --text-color: var(--text);
+    --background-color: var(--surface);
+    --kpi-background: var(--background);
+    --gridcolor: var(--line);
+    --blue-line-color: var(--focus);
+    --ai-summary-font-size: 1.3rem;
+    --ai-summary-code-font-size: 1.15rem;
+}
+
+#chat .ai-summary-response .analysis-math {
+    max-width: 100%;
+}
+
+#chat .ai-summary-response div.analysis-math {
+    overflow-x: auto;
+}
+
+:is(#page-content, #chat) .ai-summary-response {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    color: var(--text-color);
+    font-family: inherit;
+    font-size: var(--ai-summary-font-size);
+    line-height: inherit;
+    /* Dash 4.x emits whitespace between Markdown blocks. Collapse it even
+       when the summary panel uses pre-wrap. This also applies to Dash 3.x. */
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+:is(#page-content, #chat) .ai-summary-response > :first-child {
+    margin-top: 0;
+}
+
+:is(#page-content, #chat) .ai-summary-response > :last-child {
+    margin-bottom: 0;
+}
+
+:is(#page-content, #chat) .ai-summary-response h1,
+:is(#page-content, #chat) .ai-summary-response h2,
+:is(#page-content, #chat) .ai-summary-response h3,
+:is(#page-content, #chat) .ai-summary-response h4,
+:is(#page-content, #chat) .ai-summary-response h5,
+:is(#page-content, #chat) .ai-summary-response h6 {
+    font-size: 1.5rem;
+    line-height: 1.35;
+    font-weight: 650;
+    margin: 0.5em 0 0.3em;
+}
+
+:is(#page-content, #chat) .ai-summary-response h1 {
+    font-weight: 700;
+    padding-bottom: 0.3em;
+    border-bottom: 1px solid var(--gridcolor);
+}
+
+:is(#page-content, #chat) .ai-summary-response h2 {
+    font-weight: 700;
+    padding-left: 0.45em;
+    border-left: 0.2em solid var(--blue-line-color);
+}
+
+:is(#page-content, #chat) .ai-summary-response h3,
+:is(#page-content, #chat) .ai-summary-response h4 {
+    font-weight: 650;
+}
+
+:is(#page-content, #chat) .ai-summary-response h5,
+:is(#page-content, #chat) .ai-summary-response h6 {
+    font-weight: 600;
+}
+
+:is(#page-content, #chat) .ai-summary-response p,
+:is(#page-content, #chat) .ai-summary-response ul,
+:is(#page-content, #chat) .ai-summary-response ol,
+:is(#page-content, #chat) .ai-summary-response blockquote {
+    margin-top: 0;
+    margin-bottom: 0.35em;
+}
+
+/* Use native list markers in Dash 3.x and 4.x so a paragraph in a list item
+   starts on the same line as its marker. Keep spacing local to the response. */
+:is(#page-content, #chat) .ai-summary-response :is(ul, ol) {
+    padding-inline-start: 1.6rem;
+}
+
+:is(#page-content, #chat) .ai-summary-response li {
+    list-style-type: revert;
+    list-style-position: outside;
+    font-size: inherit;
+    margin-bottom: 0.25rem;
+}
+
+:is(#page-content, #chat) .ai-summary-response li::before {
+    content: none;
+}
+
+:is(#page-content, #chat) .ai-summary-response hr {
+    margin: 0.5em 0;
+    border-color: var(--gridcolor);
+    opacity: 0.75;
+}
+
+:is(#page-content, #chat) .ai-summary-response table {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    background-color: var(--background-color);
+    color: var(--text-color);
+}
+
+:is(#page-content, #chat) .ai-summary-response tr:nth-child(odd) {
+    background-color: var(--background-color);
+}
+
+:is(#page-content, #chat) .ai-summary-response tr:nth-child(even) {
+    background-color: var(--kpi-background);
+}
+
+:is(#page-content, #chat) .ai-summary-response th,
+:is(#page-content, #chat) .ai-summary-response td {
+    padding: 0.2em 0.45em;
+    border: 1px solid var(--gridcolor);
+    background-color: transparent;
+    color: var(--text-color);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    vertical-align: top;
+}
+
+:is(#page-content, #chat) .ai-summary-response thead th {
+    background-color: var(--kpi-background);
+    font-weight: 700;
+    text-align: left;
+}
+
+:is(#page-content, #chat) .ai-summary-response pre {
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+:is(#page-content, #chat) .ai-summary-response code {
+    background-color: var(--kpi-background);
+    border-color: var(--gridcolor);
+    color: var(--text-color);
+    font-size: var(--ai-summary-code-font-size);
+}
+
+:is(#page-content, #chat) .ai-summary-response a {
+    color: var(--blue-line-color);
+}
+
+@media (max-width: 550px),
+       (max-device-width: 550px) and (orientation: portrait) {
+  #chat .ai-summary-response {
+    --ai-summary-font-size: 1.05rem;
+    --ai-summary-code-font-size: 0.95rem;
+  }
+
+  :is(#page-content, #chat) .ai-summary-response h1,
+  :is(#page-content, #chat) .ai-summary-response h2,
+  :is(#page-content, #chat) .ai-summary-response h3,
+  :is(#page-content, #chat) .ai-summary-response h4,
+  :is(#page-content, #chat) .ai-summary-response h5,
+  :is(#page-content, #chat) .ai-summary-response h6 {
+    font-size: 1.3rem;
+  }
+
+  :is(#page-content, #chat) .ai-summary-response th,
+  :is(#page-content, #chat) .ai-summary-response td {
+    padding: 0.15em 0.25em;
+  }
+
+  :is(#page-content, #chat) .ai-summary-response th code,
+  :is(#page-content, #chat) .ai-summary-response td code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}

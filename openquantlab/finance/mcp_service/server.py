@@ -24,6 +24,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, HTMLResponse, Response
 
 from finance import FINANCE_ROOT
+from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
 import operations as ops
@@ -287,8 +288,10 @@ def get_settings(source: Literal["active", "default"] = "active") -> dict[str, A
 
 @admin_server.tool(annotations=WRITE)
 def update_settings(patch: dict[str, Any], expected_revision: str) -> dict[str, Any]:
-    """SUPERADMIN. Save a partial update to active online strategy parameters.
-    First get the current revision with get_settings. Updates do not edit crontab.
+    """SUPERADMIN. Save a partial update to active settings.
+    Get expected_revision from get_settings first. Changes under schedule_settings
+    take five-field cron expressions and update both the active JSON and the
+    corresponding existing crontab entries.
     """
     admin()
     with LOCK:
@@ -397,7 +400,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
     if kind == "custom_query" and (not prompt or len(prompt) > 8000):
         raise ValueError("Custom Query needs a prompt between 1 and 8,000 characters")
 
-    def execute(job_id, progress):
+    def execute(job_id, progress, text_delta):
         from finance.utility.llm_client import get_llm_settings, load_llm_prompt, request_llm
 
         def omit_reasoning(_):
@@ -406,18 +409,18 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         if kind == "stock_analysis":
             answer = request_llm(
                 get_llm_settings("stock_analysis"), load_llm_prompt("stock_analysis", symbol=selected),
-                on_progress=progress, on_thinking_delta=omit_reasoning,
+                on_text_delta=text_delta, on_progress=progress, on_thinking_delta=omit_reasoning,
             )
         else:
             from finance.utility.custom_query import run_custom_query
 
             answer = run_custom_query(
                 prompt, page=view, selected_symbol=selected, query_context=context,
-                on_progress=progress, on_thinking_delta=omit_reasoning,
+                on_text_delta=text_delta, on_progress=progress, on_thinking_delta=omit_reasoning,
             )
         return {"analysis": answer, "view": view, "symbol": selected or None, "run_id": run_id}
 
-    return JOBS.start("analysis", identity.name, execute)
+    return JOBS.start("analysis", identity.name, execute, stream_output=True)
 
 
 @admin_server.tool(annotations=READ)
@@ -427,14 +430,16 @@ def get_job(job_id: str) -> dict[str, Any]:
 
 
 @admin_server.tool(annotations=READ)
-async def watch_job(job_id: str, ctx: Context) -> dict[str, Any]:
+async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False) -> dict[str, Any]:
     """SUPERADMIN. Stream analysis or cron progress and return the final job.
 
     Call submit_analysis or run_cron_task first. Use get_job to read a
     snapshot without waiting. Only the submitting account can watch a job.
+    Clients that recognize analysis preview messages can set stream_analysis.
     """
     step = 0
     previous = []
+    previous_preview = ""
     async with aclosing(JOBS.watch(job_id, admin().name)) as states:
         async for state in states:
             messages = state.get("progress", [])
@@ -447,6 +452,11 @@ async def watch_job(job_id: str, ctx: Context) -> dict[str, Any]:
                 step += 1
                 await ctx.report_progress(step, message=message)
             previous = messages
+            preview = state.get("analysis_preview", "")
+            if stream_analysis and preview and preview != previous_preview:
+                step += 1
+                await ctx.report_progress(step, message=ANALYSIS_PREVIEW_PREFIX + preview)
+                previous_preview = preview
             if state.get("status") not in ("queued", "running"):
                 return state
     raise RuntimeError("Job ended without a terminal state")

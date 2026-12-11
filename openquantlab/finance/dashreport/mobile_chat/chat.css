@@ -1,0 +1,112 @@
+:root {
+  color-scheme: light dark;
+  --background: #f4f6f8;
+  --surface: #fff;
+  --text: #172332;
+  --muted: #526171;
+  --line: #d5dee5;
+  --accent: #17644e;
+  --on-accent: #fff;
+  --focus: #17644e;
+  --reply: #e4f1eb;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #10161d;
+    --surface: #151a22;
+    --text: #e8edf4;
+    --muted: #aebdcc;
+    --line: #354454;
+    --accent: #86d6b7;
+    --on-accent: #10241c;
+    --focus: #86d6b7;
+    --reply: #223d37;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--background); color: var(--text); }
+main {
+  max-width: 72rem; min-height: 100svh; margin: auto;
+  padding: 0 max(clamp(.5rem, 2vw, 1.25rem), env(safe-area-inset-right))
+    0 max(clamp(.5rem, 2vw, 1.25rem), env(safe-area-inset-left));
+  display: flex; flex-direction: column;
+}
+header {
+  display: flex; justify-content: space-between; align-items: center; gap: .5rem;
+  padding: max(.85rem, env(safe-area-inset-top)) .35rem .8rem;
+  border-bottom: 1px solid var(--line);
+}
+.brand { font-size: .8125rem; font-weight: 650; color: var(--muted); text-decoration: none; }
+.brand:hover { text-decoration: underline; }
+h1 { margin: .125rem 0 0; font-size: clamp(1.25rem, 4vw, 1.65rem); line-height: 1.2; }
+#role, #status, .intro { color: var(--muted); }
+#role { margin: 0; padding: .25rem .5rem; border: 1px solid var(--line); border-radius: 1rem; font-size: .75rem; text-align: center; }
+#role:empty { display: none; }
+#status { margin: .65rem auto; font-size: .875rem; }
+#status:empty { display: none; }
+#login {
+  width: min(100%, 26rem); margin: clamp(1.25rem, 8vh, 4.5rem) auto 0; padding: clamp(1rem, 5vw, 2rem);
+  background: var(--surface); border: 1px solid var(--line); border-radius: .9rem;
+}
+#login h2 { margin: 0; font-size: 1.25rem; }
+#login p, .intro { font-size: .9rem; }
+#login p { margin: .35rem 0 1rem; color: var(--muted); }
+#login label { display: grid; gap: .25rem; margin: .65rem 0; }
+#login button { width: 100%; margin-top: .55rem; }
+input, textarea {
+  width: 100%; min-width: 0; font: inherit; color: inherit;
+  background: var(--surface); border: 1px solid var(--line); border-radius: .55rem; padding: .65rem;
+}
+button {
+  background: var(--accent); color: var(--on-accent); border: 0; border-radius: .55rem;
+  padding: .55rem .9rem; min-height: 2.75rem; font: inherit; cursor: pointer;
+}
+button:disabled { opacity: .55; cursor: default; }
+:where(a, button, input, textarea, summary):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#chat:not([hidden]) { flex: 1; display: flex; flex-direction: column; }
+#messages { flex: 1; }
+.intro { margin: .95rem .35rem; }
+.message { margin: .7rem 0; padding: .85rem; border-radius: .75rem; background: var(--surface); }
+.message.user {
+  width: fit-content; max-width: 92%; margin-left: auto; background: var(--reply);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.message p, .message h2 { margin: 0 0 .5rem; }
+.message h2 { font-size: 1rem; }
+.message a { color: inherit; }
+details { overflow: auto; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.table { overflow: auto; }
+table { border-collapse: collapse; width: 100%; }
+td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--line); }
+.confirmation table { table-layout: fixed; }
+.confirmation th:first-child { width: 58%; }
+.confirmation td { overflow-wrap: anywhere; }
+.actions { display: flex; gap: .55rem; margin-top: .65rem; }
+.actions button:last-child { background: var(--surface); color: var(--text); border: 1px solid var(--line); }
+.chart-card { padding: .65rem 0; }
+.chart-card > :is(h2, a, details) { margin-inline: .65rem; }
+.chart-card > a { display: inline-block; margin-top: .25rem; font-size: .875rem; color: var(--muted); }
+.chart-card iframe {
+  display: block;
+  width: 100%;
+  height: var(--mcp-chart-height, auto);
+  aspect-ratio: 2.2;
+  background: var(--surface);
+  border: 0;
+}
+@media (max-width: 550px) {
+  .chart-card iframe { aspect-ratio: 1.6; }
+}
+#composer {
+  position: sticky; bottom: 0; display: flex; align-items: end; gap: .6rem;
+  padding: .7rem 0 calc(.75rem + max(.7rem, env(safe-area-inset-bottom))); background: var(--background);
+}
+#composer textarea { min-height: 6.65rem; resize: vertical; }
+#composer button { flex: none; white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.analysis-text { font: inherit; margin-bottom: 0; }
+
+.message li, .task-id { overflow-wrap: anywhere; }

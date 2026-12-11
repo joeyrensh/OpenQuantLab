@@ -1,6 +1,8 @@
 from datetime import datetime
+from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import shutil
 import numpy as np
 import pandas as pd
@@ -46,19 +48,6 @@ def load_config() -> dict:
     init_config_files()
     with open(JSON_FILE_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
-
-
-def save_config(config: dict):
-    """保存当前配置到 scoring_weights.json"""
-    with open(JSON_FILE_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=4)
-
-
-def save_as_default_config(config: dict):
-    """保存最新配置到 default_scoring_weights.json 和 scoring_weights.json"""
-    with open(DEFAULT_JSON_FILE_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=4)
-    save_config(config)
 
 
 # 【界面名称映射】
@@ -1979,7 +1968,10 @@ def register_callbacks(app: Dash):
 
         schedule_vals = args[idx : idx + len(SCHEDULE_KEYS)]
 
-        current_cfg = load_config()
+        init_config_files()
+        raw_config = Path(JSON_FILE_PATH).read_bytes()
+        current_cfg = json.loads(raw_config)
+        old_schedule = current_cfg.get("schedule_settings", {})
 
         current_cfg["weights"] = dict(zip(ROOT_KEYS, root_vals))
         current_cfg["sub_weights"]["industry"] = dict(zip(IND_KEYS, ind_vals))
@@ -2033,18 +2025,23 @@ def register_callbacks(app: Dash):
                 )
             else:
                 try:
+                    saved = CronManager.save_config(
+                        JSON_FILE_PATH,
+                        current_cfg,
+                        schedules=schedule_dict,
+                        required={key for key, value in schedule_dict.items() if old_schedule.get(key) != value},
+                        expected_revision=sha256(raw_config).hexdigest(),
+                    )
                     if triggered_id == "btn-save-default":
-                        save_as_default_config(current_cfg)
+                        active = Path(JSON_FILE_PATH).read_bytes()
+                        Path(DEFAULT_JSON_FILE_PATH).write_bytes(active)
                         msg_text = "✅ Saved to both default & active configurations successfully."
                     else:
-                        save_config(current_cfg)
                         msg_text = "✅ Active configuration saved successfully."
 
                     export_dynamic_list()
 
-                    cron_updated = CronManager.update_system_cron(schedule_dict)
-
-                    if not cron_updated:
+                    if saved["cron_status"] == "unavailable":
                         msg_text += " (Crontab update failed)"
 
                     msg = html.Span(msg_text, style={"color": "#198754"})

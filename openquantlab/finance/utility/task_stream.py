@@ -5,6 +5,8 @@ from contextlib import aclosing
 
 from watchfiles import awatch
 
+ANALYSIS_PREVIEW_PREFIX = "openquantlab:analysis-preview:"
+
 
 async def stream_state(directory, read, *, active, matches):
     # Read once for reconnects and already-finished jobs. A bounded server-side
