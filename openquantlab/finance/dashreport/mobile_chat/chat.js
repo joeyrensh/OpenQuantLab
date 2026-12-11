@@ -7,6 +7,7 @@
   const status = document.querySelector("#status");
   const question = document.querySelector("#question");
   const history = [];
+  let lastStrategyView = null;
   const running = new Map();
   const chartFrames = new WeakMap();
   let mathReady;
@@ -159,6 +160,8 @@
   }
 
   function showLogin() {
+    history.length = 0;
+    lastStrategyView = null;
     login.hidden = false;
     document.querySelector("#chat").hidden = true;
     document.querySelector("#role").textContent = "";
@@ -314,6 +317,10 @@
   }
 
   function showResult({tool, data, title, pagination}, container = messages) {
+    if (tool === "chart_error") {
+      card(`${viewLabels[data.view]} · Could not load ${chartLabels[data.kind] || data.kind}`, false, container);
+      return;
+    }
     if (tool === "table_catalog") {
       const parent = card("Available strategy tables", false, container);
       if (data.unavailable) node("p", "The requested table is unavailable on this page.", parent);
@@ -708,8 +715,15 @@
     }
     try {
       const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-      const response = await streamMessage({text, history: history.slice(-6), theme}, (type, data) => {
+      const strategyViews = new Set();
+      function rememberResult({data}) {
+        if (data.view && data.view !== "backtest" && Object.hasOwn(viewLabels, data.view)) {
+          strategyViews.add(data.view);
+        }
+      }
+      const response = await streamMessage({text, history: history.slice(-6), theme, strategy_view: lastStrategyView}, (type, data) => {
         if (type === "chart") {
+          rememberResult(data);
           showResult(data);
           return;
         }
@@ -721,6 +735,8 @@
       });
       history.push(text);
       if (history.length > 6) history.shift();
+      for (const output of response.results || []) rememberResult(output);
+      if (strategyViews.size) lastStrategyView = strategyViews.size === 1 ? [...strategyViews][0] : null;
       if (response.selection) {
         heading.textContent = "Select an instrument to continue.";
         showBacktestSelection(response.selection);
@@ -734,10 +750,8 @@
         finishActivity("Waiting for your confirmation.");
       } else if (response.streamed_charts || response.results?.length || response.watches?.length) {
         heading.textContent = response.streamed_charts
-          ? response.reply : response.results?.length ? "Query complete." : "Connected to task.";
-        if (!response.streamed_charts) {
-          for (const output of response.results || []) showResult(output);
-        }
+          ? response.reply || "Query complete." : response.results?.length ? "Query complete." : "Connected to task.";
+        for (const output of response.results || []) showResult(output);
         for (const jobId of response.watches || []) watch(jobId);
         finishActivity(heading.textContent);
       } else {
