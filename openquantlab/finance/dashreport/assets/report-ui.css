@@ -364,7 +364,7 @@
 }
 
 #page-content .annual-return-layout:has(.dash-graph) {
-  height: calc(100cqw / 2.2);
+  height: calc(100cqw / var(--dash-chart-aspect-ratio, 2.2));
 }
 
 #page-content .annual-return-layout > .chart-container {
@@ -496,8 +496,8 @@
 
 @media (max-width: 550px) {
 
-  #page-content .annual-return-layout:has(.dash-graph) {
-    height: calc(100cqw / 1.6);
+  #page-content {
+    --dash-chart-aspect-ratio: 1.37;
   }
 
   #page-content .annual-return-chip {
@@ -1983,6 +1983,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   body:has(:is(.backtest-page, .strategy-page-heading)) .header-menu-wrapper .all-tabs .navbar > .tab { padding-inline: 2px; }
   #page-content .backtest-page .bt-run { width: 100%; }
   .backtest-run-controls { flex-direction: column; align-items: stretch; gap: 8px; }
+  #page-content .backtest-page .backtest-instruments { max-height: none; }
   #page-content .backtest-instruments table { table-layout: fixed; }
   #page-content .backtest-page .backtest-instruments table :is(th, td) { padding-inline: 4px !important; }
   #page-content .backtest-page .backtest-instruments :is(th, td):nth-child(1) { width: 35%; }

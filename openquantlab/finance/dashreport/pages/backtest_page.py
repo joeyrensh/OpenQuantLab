@@ -717,7 +717,7 @@ class BacktestPage:
                     "padding": 0,
                     "width": "100%",
                     "height": "100%",
-                    "aspectRatio": 1.6 if width <= 550 else 2.2,
+                    "aspectRatio": "var(--dash-chart-aspect-ratio, 2.2)",
                 }
                 if is_last:
                     base_style["marginBottom"] = "5px"

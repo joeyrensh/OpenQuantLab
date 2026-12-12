@@ -82,7 +82,7 @@ class ChartCallback:
             base_style["height"] = "100%"
             return base_style
 
-        base_style["aspectRatio"] = "1.6 / 1"
+        base_style["aspectRatio"] = "var(--dash-chart-aspect-ratio, 1.6)"
         return base_style
 
     @staticmethod
