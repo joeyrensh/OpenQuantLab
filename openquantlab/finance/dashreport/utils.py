@@ -971,6 +971,14 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             )
         )
 
+    mobile_pinned_column = {
+        "category": "IND",
+        "detail": "NAME",
+        "cn_etf": "NAME",
+        "detail_short": "NAME",
+        "trade": "NAME",
+    }.get(table_name)
+
     table_id = {
         "type": "auto-table",
         "page": market,
@@ -1075,6 +1083,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             ),
         ],
         className="default-table",
+        **{"data-mobile-pinned-column": mobile_pinned_column},
         style={
             "position": "relative",
             "width": "100%",

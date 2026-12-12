@@ -14,6 +14,8 @@ from finance.dashreport.asgi import make_server, register_login, session_role
 from finance.dashreport.utils import get_menu
 
 server = make_server()
+assistant_path = "/dash-financial-report/chat"
+assistant_enabled = any(route.path == assistant_path for route in server.routes)
 
 app = dash.Dash(
     __name__,
@@ -136,14 +138,28 @@ app.layout = html.Div(
                                 className="report-nav-brand",
                             ),
                             html.Nav(get_menu(), **{"aria-label": "Dashboard pages"}),
-                            html.A(
-                                html.Span(className="report-nav-source-icon", **{"aria-hidden": "true"}),
-                                href="https://github.com/joeyrensh/OpenQuantLab/tree/master/openquantlab/finance",
-                                target="_blank",
-                                rel="noopener noreferrer",
-                                title="Source code",
-                                className="report-nav-source",
-                                **{"aria-label": "Source code"},
+                            html.Div(
+                                [
+                                    html.A(
+                                        [
+                                            html.Span("Strategy Assistant", className="report-nav-assistant-full"),
+                                            html.Span("Assistant", className="report-nav-assistant-short"),
+                                        ],
+                                        href=assistant_path,
+                                        className="report-nav-assistant",
+                                        **{"aria-label": "Strategy Assistant"},
+                                    ) if assistant_enabled else None,
+                                    html.A(
+                                        html.Span(className="report-nav-source-icon", **{"aria-hidden": "true"}),
+                                        href="https://github.com/joeyrensh/OpenQuantLab/tree/master/openquantlab/finance",
+                                        target="_blank",
+                                        rel="noopener noreferrer",
+                                        title="Source code",
+                                        className="report-nav-source",
+                                        **{"aria-label": "Source code"},
+                                    ),
+                                ],
+                                className="report-nav-actions",
                             ),
                         ],
                         className="report-nav-inner",
