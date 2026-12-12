@@ -1102,7 +1102,7 @@ class BacktestPage:
     def build_annual_return_card(self):
         return html.Details(
             [
-                html.Summary("Returns & drawdowns"),
+                html.Summary(html.H6("Returns & drawdowns", className="subtitle padded")),
                 html.P(
                     "Review cumulative returns and portfolio drawdown over the test period.",
                     className="text-secondary small page-sub-desc",
@@ -1151,7 +1151,7 @@ class BacktestPage:
     def build_kline_card(self):
         return html.Details(
             [
-                html.Summary("Candlestick charts & trade signals"),
+                html.Summary(html.H6("Candlestick charts & trade signals", className="subtitle padded")),
                 html.P(
                     "Inspect price action with historical buy and sell signals.",
                     className="text-secondary small page-sub-desc",
