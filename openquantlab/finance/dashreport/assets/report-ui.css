@@ -2292,35 +2292,33 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 }
 
 /* Pin the identifying column when it reaches the left edge, in its existing order. */
-@media (max-width: 550px) {
-  #page-content .dash-spreadsheet-inner :is(th, td):is(
-    .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
-    .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
-  ) {
-    position: sticky;
-    left: 0;
-    background: var(--background-color) !important;
-    box-shadow: 1px 0 var(--gridcolor);
-  }
+#page-content .dash-spreadsheet-inner :is(th, td):is(
+  .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
+  .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
+) {
+  position: sticky;
+  left: 0;
+  background: var(--background-color) !important;
+  box-shadow: 1px 0 var(--gridcolor);
+}
 
-  #page-content .dash-spreadsheet-inner th:is(
-    .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
-    .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
-  ) {
-    z-index: 12 !important;
-  }
+#page-content .dash-spreadsheet-inner th:is(
+  .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
+  .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
+) {
+  z-index: 12 !important;
+}
 
-  #page-content .dash-spreadsheet-inner th:not(.dash-filter):is(
-    .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
-    .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
-  ) {
-    background: color-mix(in srgb, var(--text-color) 6%, var(--background-color)) !important;
-  }
+#page-content .dash-spreadsheet-inner th:not(.dash-filter):is(
+  .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
+  .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
+) {
+  background: color-mix(in srgb, var(--text-color) 6%, var(--background-color)) !important;
+}
 
-  #page-content .dash-spreadsheet-inner td:is(
-    .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
-    .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
-  ) {
-    z-index: 2;
-  }
+#page-content .dash-spreadsheet-inner td:is(
+  .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
+  .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
+) {
+  z-index: 2;
 }

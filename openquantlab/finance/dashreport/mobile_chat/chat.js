@@ -9,6 +9,7 @@
   const history = [];
   let lastStrategyView = null;
   let lastInstrument = null;
+  let lastBacktestId = null;
   const running = new Map();
   const chartFrames = new WeakMap();
   let mathReady;
@@ -167,6 +168,7 @@
     history.length = 0;
     lastStrategyView = null;
     lastInstrument = null;
+    lastBacktestId = null;
     login.hidden = false;
     document.querySelector("#chat").hidden = true;
     document.querySelector("#role").textContent = "";
@@ -565,6 +567,7 @@
       }
       scrollActivity();
     }
+    let rememberedBacktest = false;
     function render(data, isFinal = false) {
       if (data.kind === "cron") {
         taskKind = "cron";
@@ -600,6 +603,10 @@
         details(summary, "Task result", data.result);
       }
       if (data.kind === "backtest" && ["charting", "done"].includes(data.status) && data.symbols?.length) {
+        if (!rememberedBacktest) {
+          lastBacktestId = jobId;
+          rememberedBacktest = true;
+        }
         summary.replaceChildren();
         const currency = data.market === "us" ? "USD" : "CNY";
         const money = new Intl.NumberFormat("en", {style: "currency", currency});
@@ -969,12 +976,18 @@
     try {
       const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       const strategyViews = new Set();
-      function rememberResult({data}) {
+      function rememberResult({tool, data}) {
+        if (tool === "get_backtest" && data.status === "done" && data.symbols?.length) {
+          lastBacktestId = data.run_id;
+        }
         if (data.view && data.view !== "backtest" && Object.hasOwn(viewLabels, data.view)) {
           strategyViews.add(data.view);
         }
       }
-      const body = {text, history: history.slice(-6), theme, strategy_view: lastStrategyView, last_instrument: lastInstrument};
+      const body = {
+        text, history: history.slice(-6), theme, strategy_view: lastStrategyView,
+        last_instrument: lastInstrument, last_backtest_id: lastBacktestId,
+      };
       lastInstrument = null;
       const response = await streamMessage(body, (type, data) => {
         if (type === "chart") {

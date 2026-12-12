@@ -78,6 +78,7 @@ class ChatMessage(BaseModel):
     theme: Literal["light", "dark"] = "light"
     strategy_view: StrategyView | None = None
     last_instrument: InstrumentLookup | None = None
+    last_backtest_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class Action(BaseModel):
@@ -162,7 +163,7 @@ class InstrumentSearchIntent(BaseModel):
 
 class InstrumentReference(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: Literal["last_lookup"]
+    source: Literal["last_lookup", "last_backtest"]
 
 
 class StrategyResearchIntent(BaseModel):
@@ -417,11 +418,12 @@ def setting_paths(parameters, sections):
 
 
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
-               last_instrument=None, pending_action=None):
+               last_instrument=None, pending_action=None, last_backtest_id=None):
     context = {
         "tools": tools, "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
         "analysis_presets": analysis_presets, "chart_catalog": chart_catalog, "last_strategy_view": strategy_view,
         "last_instrument_lookup": last_instrument.model_dump() if last_instrument else None,
+        "last_backtest_id": last_backtest_id,
         "pending_action": pending_action, "history": history, "message": text,
     }
     prompt = CHAT_ROUTER_PROMPT.read_text(encoding="utf-8") + "\n" + json.dumps(context, ensure_ascii=False)
@@ -898,6 +900,10 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(403, "Only super admins can view this task.")
         return job
 
+    def backtest_in_conversation(owner, run_id):
+        job = jobs.get(run_id)
+        return bool(job and job.owner == owner and job.kind == "backtest" and job.expires > monotonic())
+
     def owned_job(request, job_id):
         role, owner = authorize(request)
         return role, tracked_job(role, owner, job_id)
@@ -958,7 +964,34 @@ def register_mobile_chat(server, session_claims):
                 raise HTTPException(422, "Supply a run ID only for backtest analysis.")
 
             last = message.last_instrument
-            if term == {"source": "last_lookup"}:
+            if term == {"source": "last_backtest"}:
+                chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
+
+                def ask(zh, en):
+                    raise ClarificationNeeded(zh if chinese else en)
+
+                run_id = message.last_backtest_id
+                if not backtest_in_conversation(owner, run_id):
+                    ask("当前对话没有可引用的已完成回测。请指定公司名称或代码。",
+                        "There is no completed backtest to reference in this conversation. Specify a company name or ticker.")
+                result = await call("get_backtest", {"run_id": run_id})
+                if result.get("status") != "done":
+                    ask("该回测尚无已完成的结果。请指定公司名称或代码。",
+                        "That backtest has no completed result yet. Specify a company name or ticker.")
+                result_market = result.get("market")
+                symbols = list(dict.fromkeys(result.get("symbols") or []))
+                if result_market not in {"cn", "us"} or not symbols:
+                    ask("这次回测没有可分析的标的。请指定公司名称或代码。",
+                        "This backtest has no instrument to analyze. Specify a company name or ticker.")
+                if market and market != result_market:
+                    ask("指定市场与回测标的的市场不同。请指定要分析的公司名称或代码。",
+                        "The requested market differs from the backtest market. Specify a company name or ticker.")
+                if len(symbols) != 1:
+                    choices = ", ".join(symbols)
+                    ask(f"这次回测包含多个标的（{choices}）。你要分析哪一只？",
+                        f"This backtest contains several instruments ({choices}). Which should I analyze?")
+                term, market = symbols[0], result_market
+            elif term == {"source": "last_lookup"}:
                 if last is None:
                     raise ClarificationNeeded("上一步没有查到唯一标的，请指定公司名称或代码。"
                                               if re.search(r"[\u3400-\u9fff]", message.text) else
@@ -1232,11 +1265,14 @@ def register_mobile_chat(server, session_claims):
                 if emit:
                     await emit("stage", {"message": "Planning the request…"})
                 pending_action = pending_for(owner)
+                last_backtest_id = message.last_backtest_id
+                if not backtest_in_conversation(owner, last_backtest_id):
+                    last_backtest_id = None
                 async with planner_slots:
                     plan = await asyncio.to_thread(
                         build_plan, message.text, [item[:1500] for item in message.history], tools, paths, recent,
                         schedules, analysis_presets, catalog, message.strategy_view, message.last_instrument,
-                        pending_action.name if pending_action else None,
+                        pending_action.name if pending_action else None, last_backtest_id,
                     )
                 session_actions = [action for action in plan.actions if isinstance(action, SessionIntent)]
                 if session_actions:
