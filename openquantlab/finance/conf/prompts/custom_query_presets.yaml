@@ -5,13 +5,16 @@ presets:
       分析持仓列表所有股票，结合基本面和近1年走势，是否存在低估价值或者成长价值比较明显的股票。
   - value: selected_stock_value
     label: Selected Stock Analysis
+    requires_symbol: true
     prompt: >-
       分析选中股票的基本面和近1年走势，评估当前是否具备投资价值。
   - value: industry_cycle_top10
     label: Industry Cycle Stage
+    requires_symbol: true
     prompt: >-
       分析选中股票所属行业。依据当前市场行业映射获取行业成分股，按最新总市值从高到低选取前10只，结合这些股票近1年调整后K线价格收益和可获得的基本面信息，判断行业所处阶段（如周期底部、顶部、复苏或反转）。列出样本覆盖情况、关键依据和主要风险；数据不足时明确说明，不要用行业排名代替周期判断。
   - value: industry_main_strategy_value
     label: Industry Stock Opportunities
+    requires_symbol: true
     prompt: >-
       以当前选中股票所属行业为分析范围，依据当前市场的行业映射获取完整成分股列表，不限于任何策略持仓或回测命中列表。先根据本地可用的近一年调整后K线收益和基本面数据筛查行业成分股，再对最有希望的候选进行联网核验。判断是否存在比选中股票更具投资价值的成分股，并列出候选股票、比较依据、使用的数据窗口及主要风险。明确说明数据覆盖或字段缺失；不要仅按策略是否命中筛选，也不要把行业排名当作个股收益。

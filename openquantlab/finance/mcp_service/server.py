@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 from threading import Lock
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
@@ -24,11 +24,18 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, HTMLResponse, Response
 
 from finance import FINANCE_ROOT
+from finance.mcp_service.schemas.strategy_reads import (
+    ComposedQueryOutput, IndustryFilter, InstrumentKind, InstrumentSearchOutput, Market,
+    Offset, PageSize, QueryPipeline, SearchTerm, StrategyTableOutput, SymbolFilter,
+)
 from finance.utility.fileinfo import FileInfo
-from finance.utility.strategy_query import StrategyQuery, execute_strategy_query, query_field_catalog
+from finance.utility.strategy_query import (
+    StrategyQuery, StrategyTable, StrategyView, execute_strategy_query, query_field_catalog,
+)
 from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
+from scheduled_runs import ScheduledRunStatus, StrategyTask, strategy_run_status
 import operations as ops
 
 STATE = Path(os.getenv("OPENQUANT_MCP_STATE", "/var/lib/openquantlab-mcp"))
@@ -135,53 +142,63 @@ def get_dashboard(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"]) -> dict
 
 
 @public_tool()
-def query_table(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"],
-                table: Literal["category", "detail", "detail_short", "cn_etf"] = "detail",
-                symbol: str | None = None, industry: str | None = None,
-                offset: int = 0, limit: int = 50) -> dict[str, Any]:
-    """Read an exact strategy table with pagination. See the table catalog in list_views.
+def query_table(view: StrategyView, table: StrategyTable = "detail",
+                symbol: SymbolFilter | None = None, industry: IndustryFilter | None = None,
+                offset: Offset = 0, limit: PageSize = 50) -> StrategyTableOutput:
+    """Return one strategy page's table in its existing order, optionally filtered.
 
     category = Industries List (行业明细); detail = Position Holding (持仓明细);
     detail_short = Position Reduction (减仓明细); cn_etf = ETF Position Holding (ETF持仓明细).
     The CN main view supports all four. The US main view has no ETF table.
-    Dynamic views only support detail. For market-wide ETF/name lookup use search_instruments.
+    Dynamic views only support detail. Use list_views for the page and table IDs.
+    Use query_strategy_data for aggregation or ranking, and search_instruments for market-wide name/code lookup.
+    Use next_offset to fetch another page with the same filters.
     """
-    return ops.table_rows(view, table, symbol, industry, offset, limit)
+    return StrategyTableOutput.model_validate(ops.table_rows(view, table, symbol, industry, offset, limit))
 
 
 @public_tool()
-def query_strategy_data(query: StrategyQuery, offset: int = 0, limit: int = 10) -> CallToolResult:
+def query_strategy_data(query: QueryPipeline, offset: Offset = 0,
+                        limit: PageSize = 10) -> Annotated[CallToolResult, ComposedQueryOutput]:
     """Run a read-only table or industry-members pipeline with filtering, sorting, top N and COUNT.
 
     References take a field from an earlier 1-based step. For the leading industry use
     category (view=null for the query's page), sort IDX ascending, top 1, then industry_members with that step's IND.
-    Industry scope market returns mapped equities; holdings restricts to the selected strategy.
+    Industry scope market returns all mapped equities; holdings restricts to the selected strategy.
+    For industries with the most dynamic holdings, start with detail, group_count by IND with distinct SYMBOL,
+    then sort the generated COUNT descending. Use the field catalog in list_views for field IDs.
+    Top N and counts run on unpaginated data. Use next_offset for the next page of the final result.
     """
     try:
         data = execute_strategy_query(query, tables=ops.TABLES, get_dashboard=ops.dashboard, offset=offset, limit=limit)
     except ValueError as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
-    return CallToolResult(content=[TextContent(type="text", text=f"{data['total']} rows")], structuredContent=data)
+    result = ComposedQueryOutput.model_validate(data)
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"{result.total} rows")],
+        structuredContent=result.model_dump(mode="json", exclude_unset=True),
+    )
 
 
 @public_tool()
-def search_instruments(market: Literal["cn", "us"], query: str,
-                       kind: Literal["any", "etf"] = "any", offset: int = 0, limit: int = 100) -> dict[str, Any]:
-    """Find full symbols and names containing a term in the latest local daily market file.
+def search_instruments(market: Market, query: SearchTerm, kind: InstrumentKind = "any",
+                       offset: Offset = 0, limit: PageSize = 100) -> InstrumentSearchOutput:
+    """Find market-wide symbol/name matches in the specified market's latest daily file.
 
+    Accepts names, tickers, and bare codes. A search may return multiple candidates; use the selected row's
+    canonical SYMBOL with subsequent analysis or backtest tools.
     For ETF code lists, pass kind="etf" and a name keyword, such as query="消费".
     CN ETF symbols use the ETF prefix. US ETF results use ETF labels in the market data.
+    This searches the market file independently of strategy holdings. Use next_offset for more matches.
     """
-    if not query.strip() or len(query) > 160 or offset < 0 or not 1 <= limit <= 200:
-        raise ValueError("Provide a search term and valid pagination.")
     matches, trade_date = FileInfo.search_instruments(market, query, etf_only=kind == "etf")
-    return {
+    return InstrumentSearchOutput.model_validate({
         "market": market, "kind": kind, "query": query,
         "as_of": trade_date.isoformat() if trade_date else None,
         "rows": [{"SYMBOL": symbol, "NAME": name} for symbol, name in matches[offset:offset + limit]],
         "total": len(matches), "offset": offset,
         "next_offset": offset + limit if offset + limit < len(matches) else None,
-    }
+    })
 
 
 @public_tool()
@@ -362,6 +379,19 @@ def list_cron_tasks() -> dict[str, Any]:
     return {"jobs": [{"name": name, "schedule": job["schedule"], "defaults": job["defaults"],
                       "allowed_args": sorted(ops.CRON_FIELDS[name]), "argument_fields": ops.cron_argument_fields(name)}
                      for name, job in ops.configured_cron().items()]}
+
+
+
+@admin_server.tool(annotations=READ)
+def get_scheduled_strategy_status(task: StrategyTask) -> ScheduledRunStatus:
+    """SUPERADMIN. Summarize the latest A-share or US strategy execution from its scheduled log.
+
+    Use this for whether the scheduled batch completed or reported an error. The log is independent of
+    Chat job IDs. Only use list_cron_tasks for the schedule itself, and get_job for a particular saved job ID.
+    Includes log freshness, observable progress, and safe evidence for the conclusion. Never launches a task.
+    """
+    admin()
+    return strategy_run_status(FINANCE_ROOT, task)
 
 
 def cron_is_running() -> bool:

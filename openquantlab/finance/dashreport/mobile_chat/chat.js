@@ -434,6 +434,18 @@
       }
       return;
     }
+    if (tool === "get_scheduled_strategy_status") {
+      const parent = card(`${cronLabels[data.task] || data.task} · Execution log`, false, container);
+      const metadata = [["Source", data.source]];
+      if (data.log_updated_at) metadata.push(["Log updated", data.log_updated_at]);
+      if (data.elapsed) metadata.push(["Elapsed", data.elapsed]);
+      table(parent, ["Field", "Value"], metadata);
+      if (data.evidence.length) {
+        const entries = node("ul", null, parent);
+        for (const line of data.evidence) node("li", line, entries);
+      }
+      return;
+    }
     if (tool === "cron_preview") {
       const parent = card("Scheduled task preview", false, container);
       node("p", cronLabels[data.task] || data.task, parent);

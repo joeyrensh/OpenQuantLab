@@ -22,7 +22,7 @@ MAIN_CHARTS = (
 )
 VIEWS_CHARTS = {view: MAIN_CHARTS if "_" not in view else ("annual_return",) for view in VIEWS}
 CHART_NAMES = {
-    "annual_return": ("Annual Return", ("收益图", "收益曲线图", "累计收益图", "returns and drawdown")),
+    "annual_return": ("Annual Return", ("收益图", "收益曲线图", "累计收益图", "累计收益曲线", "净值曲线", "returns and drawdown")),
     "industry_strength": ("Industry Strength", ("行业强度图", "行业强弱图")),
     "strategy": ("Strategy Tracking", ("策略跟踪图",)),
     "trade": ("Position Trend", ("Trade Info", "Position Trend Info", "Trade Trend", "Trend Info", "交易趋势图", "持仓趋势图", "交易信息图")),

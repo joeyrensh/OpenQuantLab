@@ -1,0 +1,101 @@
+"""Wire contracts shared by the MCP read tools and the Strategy Assistant."""
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+
+from finance.utility.strategy_query import StrategyQuery, StrategyTable, StrategyView
+
+
+Market = Literal["cn", "us"]
+InstrumentKind = Literal["any", "etf"]
+Offset = Annotated[int, Field(ge=0, description="Zero-based row offset. Use next_offset from the preceding page.")]
+PageSize = Annotated[int, Field(ge=1, le=200, description="Maximum rows in this response. Does not limit the calculation.")]
+SymbolFilter = Annotated[str, Field(description="Exact canonical Dash symbol, such as SZ000858 or ETF513130.")]
+IndustryFilter = Annotated[str, Field(description="Literal substring of a strategy table's industry name.")]
+SearchTerm = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=160, pattern=r"\S"),
+    Field(description="Company or ETF name, ticker, or bare code. Keep codes as strings to preserve leading zeros."),
+]
+QueryPipeline = Annotated[
+    StrategyQuery,
+    Field(description="Ordered steps over the selected strategy view or market industry map. Earlier results use 1-based references."),
+]
+
+
+class PageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    offset: Offset = 0
+
+
+class StrategyTableInput(PageInput):
+    view: StrategyView
+    table: StrategyTable = "detail"
+    symbol: SymbolFilter | None = None
+    industry: IndustryFilter | None = None
+    limit: PageSize = 50
+
+
+class ComposedQueryInput(PageInput):
+    query: QueryPipeline
+    limit: PageSize = 10
+
+
+class InstrumentSearchInput(PageInput):
+    market: Market
+    query: SearchTerm
+    kind: InstrumentKind = "any"
+    limit: PageSize = 100
+
+
+class PageOutput(BaseModel):
+    total: int = Field(ge=0, description="Number of matching result rows before pagination.")
+    offset: Offset
+    next_offset: Offset | None = Field(description="Offset for the next page, or null after the last page.")
+
+
+class StrategyTableOutput(PageOutput):
+    view: StrategyView
+    view_title: str
+    table: StrategyTable
+    title: str
+    as_of: str | None = Field(description="Date of the strategy snapshot, if available.")
+    rows: list[dict[str, JsonValue]] = Field(
+        description="Original table columns keyed by their Dash field IDs. See list_views for supported query fields."
+    )
+
+
+class ComposedQueryOutput(PageOutput):
+    view: StrategyView
+    as_of: str | None = Field(description="Date of the strategy snapshot.")
+    holdings_as_of: str | None = Field(description="Date of the holdings snapshot used for enrichment.")
+    rows: list[dict[str, JsonValue]] = Field(
+        description="Columns depend on the final step. Count returns COUNT; group_count returns the grouping field and COUNT."
+    )
+    table: StrategyTable | None = None
+    source_view: StrategyView | None = None
+    industries: list[str] | None = None
+    scope: Literal["market", "holdings"] | None = None
+    holdings_view: StrategyView | None = None
+    market_as_of: str | None = None
+    holdings_available: bool | None = None
+    held_count: int | None = Field(default=None, ge=0, description="Number of held instruments in the unpaginated result.")
+    currency: Literal["CNY", "USD"] | None = None
+    industry_ranks: dict[str, int] | None = Field(default=None, description="One-based original page rank by industry.")
+    ranking_view: StrategyView | None = None
+    ranking_as_of: str | None = None
+
+
+class InstrumentMatch(BaseModel):
+    SYMBOL: str = Field(description="Canonical symbol to pass to subsequent tools.")
+    NAME: str = Field(description="Name from the market snapshot.")
+
+
+class InstrumentSearchOutput(PageOutput):
+    market: Market
+    kind: InstrumentKind
+    query: str
+    as_of: str | None = Field(description="Trading date of this market's source file (ISO date), if available.")
+    rows: list[InstrumentMatch]
