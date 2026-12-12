@@ -1190,8 +1190,11 @@ class BacktestPage:
     def build_trade_log_card(self):
         return html.Section(
             [
-                html.H3("Trade log", className="backtest-panel-heading"),
-                html.P("Latest recorded trade for each instrument.", className="backtest-help"),
+                html.H6("Trade log", className="subtitle padded"),
+                html.P(
+                    "Latest recorded trade for each instrument.",
+                    className="text-secondary small page-sub-desc",
+                ),
                 html.Div(
                     dcc.Loading(
                         id="loading-backtest-table",
@@ -1201,11 +1204,11 @@ class BacktestPage:
                         target_components={"backtest-trade-table": "children"},
                         children=html.Div(id="backtest-trade-table"),
                     ),
-                    className="table_custom backtest-trades-scroll",
+                    className="table_custom",
                 ),
             ],
             id="backtest-trades",
-            className="backtest-panel backtest-result-card",
+            className="backtest-table-card backtest-result-card",
         )
 
     def get_layout(self):
