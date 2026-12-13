@@ -506,10 +506,28 @@
     --dash-chart-aspect-ratio: 1.37;
   }
 
+  #page-content .annual-return-layout {
+    --dash-chart-aspect-ratio: 1.17;
+  }
+
+  #page-content .annual-return-year-row {
+    align-items: start;
+    gap: 4px;
+  }
+
+  #page-content .annual-return-year-label {
+    padding-block-start: 5px;
+  }
+
+  #page-content .annual-return-chip-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+
   #page-content .annual-return-chip {
-    gap: 2px;
-    /* Add 2.5% per side for 5% overall height; use tighter horizontal padding. */
-    padding: calc(4.25px + 0.03em) 2px;
+    gap: 4px;
+    padding: 5px;
   }
 
   #page-content .annual-return-metric-label > abbr {
