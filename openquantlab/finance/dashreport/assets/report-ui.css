@@ -621,6 +621,8 @@
 }
 
 #page-content .default-table .dash-spreadsheet-inner td {
+  /* Keep the table surface visible when an inline background shorthand is removed. */
+  background-color: transparent;
   border: 0 !important;
   border-bottom: 1px solid var(--gridcolor) !important;
   vertical-align: middle !important;
