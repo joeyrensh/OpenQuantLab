@@ -37,7 +37,7 @@
 
   /* 字体 */
   --font-weight-number: 400;
-  --plot-font-size: clamp(1.05rem, 2.5cqw, 1.5rem);
+  --plot-font-size: clamp(1.05rem, 2.5cqw, 1.3rem);
 }
 
 /* --- 深色主题 --- */

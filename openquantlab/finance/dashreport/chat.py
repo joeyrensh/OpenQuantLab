@@ -21,7 +21,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from finance import FINANCE_ROOT
 from finance.dashreport.analysis_markdown import render_analysis_html
@@ -109,6 +109,18 @@ class ScheduleChangeIntent(BaseModel):
     time: str | None
     cron: str | None
     job: str | None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_schedule_fields(cls, data):
+        if not isinstance(data, dict) or data.get("intent") != "change_schedule":
+            return data
+        fields = {"market": None, "time": None, "cron": None, "job": None, **data}
+        time = fields["time"]
+        if isinstance(time, str) or type(time) in (int, float):
+            clock = normalize("NFKC", str(time)).replace(".", ":")
+            fields["time"] = ":".join(part.strip() for part in clock.split(":"))
+        return fields
 
 
 class StrategyTableIntent(BaseModel):
@@ -222,6 +234,12 @@ class ModelPlan(BaseModel):
         | StrategyResearchIntent | AnalysisPresetIntent | BacktestIntent | BacktestCandidatesIntent | SessionIntent
         | ScheduleReadIntent | ScheduledStatusIntent | ScheduleChangeIntent | Action
     ]
+
+
+class SchedulePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reply: str
+    actions: list[ScheduleReadIntent | ScheduledStatusIntent | ScheduleChangeIntent]
 
 
 class IntentEvidence(BaseModel):
@@ -418,6 +436,14 @@ def setting_paths(parameters, sections):
     return list(visit({key: parameters[key] for key in sections if key in parameters}))
 
 
+def request_plan(settings, prompt, plan_type, *, schema=None):
+    configured, _ = configure_structured_output(settings, schema or plan_type.model_json_schema())
+    answer = request_llm(configured, prompt).strip()
+    if answer.startswith("```"):
+        answer = answer.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    return plan_type.model_validate_json(answer)
+
+
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
                last_instrument=None, pending_action=None, last_backtest_id=None):
     context = {
@@ -427,7 +453,8 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "last_backtest_id": last_backtest_id,
         "pending_action": pending_action, "history": history, "message": text,
     }
-    prompt = CHAT_ROUTER_PROMPT.read_text(encoding="utf-8") + "\n" + json.dumps(context, ensure_ascii=False)
+    instructions = CHAT_ROUTER_PROMPT.read_text(encoding="utf-8") + "\n"
+    prompt = instructions + json.dumps(context, ensure_ascii=False)
     schema = ModelPlan.model_json_schema()
     typed_tools = {BACKTEST, "get_settings", "list_backtest_candidates", "query_table", "query_strategy_data", "search_instruments",
                    "list_cron_tasks", "get_scheduled_strategy_status"}
@@ -435,13 +462,34 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     if legacy_tools:
         schema["$defs"]["Action"]["properties"]["name"]["enum"] = legacy_tools
     llm_settings = get_llm_settings("mobile_chat")
-    settings, _ = configure_structured_output(llm_settings, schema)
-    answer = request_llm(settings, prompt).strip()
-    if answer.startswith("```"):
-        answer = answer.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    plan = ModelPlan.model_validate_json(answer)
+    plan = request_plan(llm_settings, prompt, ModelPlan, schema=schema)
     if len(plan.actions) > 4:
         raise ValueError("Too many actions")
+
+    rejected = [
+        index for index, action in enumerate(plan.actions)
+        if isinstance(action, Action) and action.name in {"update_settings", "list_cron_tasks"}
+        and uses_generic_schedule_tool(action.name, action_arguments(action))
+    ]
+    if rejected:
+        repair_prompt = instructions + json.dumps({
+            "schedule_replan": True,
+            "message": text,
+            "history": history,
+            "schedule_settings": schedules,
+        }, ensure_ascii=False)
+        repair_settings = {
+            **llm_settings,
+            "structured_output": {**(llm_settings.get("structured_output") or {}), "schema_name": "mobile_chat_schedule"},
+        }
+        repaired = request_plan(repair_settings, repair_prompt, SchedulePlan)
+        actions = [action for index, action in enumerate(plan.actions) if index not in rejected]
+        actions[rejected[0]:rejected[0]] = repaired.actions
+        if len(actions) > 4:
+            raise ValueError("Too many actions")
+        plan.actions = actions
+        plan.reply = repaired.reply
+
     supply_plan_evidence(plan, context, llm_settings)
     return plan
 
@@ -541,6 +589,17 @@ def action_arguments(action):
     raise HTTPException(422, "The assistant generated invalid tool arguments.")
 
 
+def uses_generic_schedule_tool(name, arguments):
+    if name == "list_cron_tasks":
+        return True
+    patch = arguments.get("patch")
+    if name != "update_settings" or not isinstance(patch, dict) or "schedule_settings" not in patch:
+        return False
+    if set(patch) != {"schedule_settings"}:
+        raise HTTPException(422, "Confirm one change at a time.")
+    return True
+
+
 def industry_rank_query(intent: IndustryRankIntent, view: StrategyView) -> StrategyQuery:
     rank_fields = {"page_rank": "IDX", "holding_count": "COUNT", "profit": "PROFIT",
                    "pnl_ratio": "PNL RATIO", "win_rate": "WIN RATE"}
@@ -595,10 +654,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
     for intent in plan.actions:
         if isinstance(intent, Action):
             arguments = action_arguments(intent)
-            patch = arguments.get("patch")
-            if intent.name == "list_cron_tasks" or (
-                intent.name == "update_settings" and isinstance(patch, dict) and "schedule_settings" in patch
-            ):
+            if uses_generic_schedule_tool(intent.name, arguments):
                 raise HTTPException(422, "The assistant did not provide a structured schedule request.")
             if intent.name in {"query_strategy_data", BACKTEST, "get_scheduled_strategy_status"}:
                 ask("请补充这项操作的市场、策略或标的。",
@@ -734,7 +790,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if intent.time and intent.cron:
                 ask("这次只改时间，还是也要修改执行日期规则？", "Change only the time, or also the calendar?")
             if intent.time:
-                when = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", intent.time)
+                when = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", intent.time)
                 if not when:
                     ask("请提供 00:00 到 23:59 之间的时间。", "Enter a time between 00:00 and 23:59.")
             schedules = (await call("list_cron_tasks"))["jobs"]
