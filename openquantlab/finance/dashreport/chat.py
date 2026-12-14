@@ -30,13 +30,16 @@ from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryInput, ComposedQueryOutput, InstrumentKind, InstrumentSearchInput,
     InstrumentSearchOutput, Market, PageSize, StrategyTableInput, StrategyTableOutput,
 )
+from finance.mcp_service.scheduled_runs import ScheduledTask
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, CN_SYMBOL, FileInfo
 from finance.utility.llm_client import configure_structured_output, get_llm_settings, request_llm
 from finance.utility.strategy_query import (
     QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
     query_field_catalog, validate_query_fields,
 )
-from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX
+from finance.utility.task_stream import (
+    ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
+)
 
 PREFIX = "/dash-financial-report/chat"
 CHAT_ROUTER_PROMPT = FINANCE_ROOT / "conf/prompts/mobile_chat.md"
@@ -54,8 +57,13 @@ BACKTEST = "submit_backtest"
 ANALYSIS = "submit_analysis"
 ADMIN_WRITE = {"update_settings", "run_cron_task", ANALYSIS}
 WRITE = ADMIN_WRITE | {BACKTEST}
-ADMIN_READ = {"list_cron_tasks", "get_scheduled_strategy_status", "get_job", "watch_job", "list_analysis_presets"}
+SCHEDULED_LOG_WATCH = "watch_scheduled_strategy_log"
+ADMIN_READ = {
+    "list_cron_tasks", "get_scheduled_strategy_status", SCHEDULED_LOG_WATCH,
+    "get_job", "watch_job", "list_analysis_presets",
+}
 SCHEDULE_JOBS = {"oversea_proxy_cron": "overseas_proxy"}
+STRATEGY_TASK_BY_MARKET = {"cn": "cn_stock", "us": "us_stock"}
 ACTIVE = {"queued", "running"}
 JOB_ID = re.compile("[0-9a-f]{32}")
 LOG = logging.getLogger(__name__)
@@ -79,6 +87,8 @@ class ChatMessage(BaseModel):
     theme: Literal["light", "dark"] = "light"
     strategy_view: StrategyView | None = None
     last_instrument: InstrumentLookup | None = None
+    last_scheduled_task: ScheduledTask | None = None
+    last_scheduled_market: Market | None = None
     last_backtest_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
@@ -97,9 +107,9 @@ class ScheduleReadIntent(BaseModel):
 
 class ScheduledStatusIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    intent: Literal["scheduled_status"]
-    market: Market | None
-    market_reference: str | None
+    intent: Literal["scheduled_status", "watch_scheduled_strategy"]
+    task: ScheduledTask | None
+    task_reference: str | None
 
 
 class ScheduleChangeIntent(BaseModel):
@@ -247,7 +257,7 @@ class IntentEvidence(BaseModel):
     action: int
     page_reference: str | None
     basis_reference: str | None
-    market_reference: str | None
+    task_reference: str | None
 
 
 class PlanEvidence(BaseModel):
@@ -354,10 +364,16 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
         event["chart"] = " ".join(str(arguments[key]) for key in ("symbol", "kind") if arguments.get(key))
 
     async def progress(current, total, message):
-        if (name == "watch_job" and (arguments or {}).get("stream_cron_log")
-                and isinstance(message, str) and message.startswith(CRON_LOG_PREFIX)):
-            await emit("cron_log", json.loads(message.removeprefix(CRON_LOG_PREFIX)))
-            return
+        if isinstance(message, str):
+            if name == SCHEDULED_LOG_WATCH and message.startswith(SCHEDULED_LOG_STATE_PREFIX):
+                await emit("state", json.loads(message.removeprefix(SCHEDULED_LOG_STATE_PREFIX)))
+                return
+            streams_log = name == SCHEDULED_LOG_WATCH or (
+                name == "watch_job" and (arguments or {}).get("stream_cron_log")
+            )
+            if streams_log and message.startswith(CRON_LOG_PREFIX):
+                await emit("cron_log", json.loads(message.removeprefix(CRON_LOG_PREFIX)))
+                return
         if name == "watch_job" and (arguments or {}).get("stream_analysis") and isinstance(message, str):
             if message.startswith(ANALYSIS_PREVIEW_PREFIX):
                 await emit("analysis_preview", {"text": message.removeprefix(ANALYSIS_PREVIEW_PREFIX)})
@@ -373,8 +389,9 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
     if emit:
         await emit("tool", {**event, "phase": "start"})
     try:
+        read_timeout = None if name == SCHEDULED_LOG_WATCH else (3600 if watch else 100)
         result = await session.call_tool(
-            name, arguments or {}, read_timeout_seconds=3600 if watch else 100,
+            name, arguments or {}, read_timeout_seconds=read_timeout,
             progress_callback=progress if emit else None,
         )
         if result.is_error or not isinstance(result.structured_content, dict):
@@ -445,19 +462,20 @@ def request_plan(settings, prompt, plan_type, *, schema=None):
 
 
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
-               last_instrument=None, pending_action=None, last_backtest_id=None):
+               last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None):
     context = {
         "tools": tools, "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
         "analysis_presets": analysis_presets, "chart_catalog": chart_catalog, "last_strategy_view": strategy_view,
         "last_instrument_lookup": last_instrument.model_dump() if last_instrument else None,
         "last_backtest_id": last_backtest_id,
+        "last_scheduled_task": last_scheduled_task,
         "pending_action": pending_action, "history": history, "message": text,
     }
     instructions = CHAT_ROUTER_PROMPT.read_text(encoding="utf-8") + "\n"
     prompt = instructions + json.dumps(context, ensure_ascii=False)
     schema = ModelPlan.model_json_schema()
     typed_tools = {BACKTEST, "get_settings", "list_backtest_candidates", "query_table", "query_strategy_data", "search_instruments",
-                   "list_cron_tasks", "get_scheduled_strategy_status"}
+                   "list_cron_tasks", "get_scheduled_strategy_status", SCHEDULED_LOG_WATCH}
     legacy_tools = [tool["name"] for tool in tools if tool["name"] not in typed_tools]
     if legacy_tools:
         schema["$defs"]["Action"]["properties"]["name"]["enum"] = legacy_tools
@@ -477,6 +495,8 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
             "message": text,
             "history": history,
             "schedule_settings": schedules,
+            "last_scheduled_task": last_scheduled_task,
+            "last_strategy_view": strategy_view,
         }, ensure_ascii=False)
         repair_settings = {
             **llm_settings,
@@ -504,8 +524,9 @@ def supply_plan_evidence(plan, context, settings):
             fields.append("page_reference")
         if isinstance(action, IndustryRankIntent) and action.basis and not action.basis_reference:
             fields.append("basis_reference")
-        if isinstance(action, ScheduledStatusIntent) and action.market and not action.market_reference:
-            fields.append("market_reference")
+        if isinstance(action, ScheduledStatusIntent) and action.task and not action.task_reference:
+            if action.task not in (context["last_scheduled_task"], _view_schedule_task(current_view)):
+                fields.append("task_reference")
         if fields:
             missing[index] = fields
     if not missing:
@@ -627,7 +648,12 @@ def mentions(text, value, *, whole_symbol=False):
     return needle in text
 
 
-async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None, history=()):
+def _view_schedule_task(view):
+    return STRATEGY_TASK_BY_MARKET.get(view.split("_", 1)[0]) if view else None
+
+
+async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
+                       history=(), last_scheduled_task=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -656,7 +682,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             arguments = action_arguments(intent)
             if uses_generic_schedule_tool(intent.name, arguments):
                 raise HTTPException(422, "The assistant did not provide a structured schedule request.")
-            if intent.name in {"query_strategy_data", BACKTEST, "get_scheduled_strategy_status"}:
+            if intent.name in {"query_strategy_data", BACKTEST, "get_scheduled_strategy_status", SCHEDULED_LOG_WATCH}:
                 ask("请补充这项操作的市场、策略或标的。",
                     "Specify the market, strategy, or instrument for this request.")
             if intent.name == "list_backtest_candidates":
@@ -694,12 +720,14 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, ScheduledStatusIntent):
             if role != "admin":
                 raise HTTPException(403, "Only super admins can read scheduled execution logs.")
-            if not intent.market or (
-                not quoted_in_conversation(intent.market_reference)
-                and (not strategy_view or strategy_view.split("_", 1)[0] != intent.market)
+            if not intent.task or not (
+                quoted_in_conversation(intent.task_reference)
+                or (not intent.task_reference and intent.task in (last_scheduled_task, _view_schedule_task(strategy_view)))
             ):
-                ask("要查 A 股还是美股策略的执行日志？", "Which strategy run should I check, A-shares or US?")
-            calls.append(PlannedCall("get_scheduled_strategy_status", {"task": f"{intent.market}_stock"}))
+                ask("要查看哪个调度任务的日志？可指定 A 股或美股策略、国内或海外代理、A 股或美股除权。",
+                    "Which scheduled log should I check? Specify the market strategy, proxy refresh, or corporate-actions task.")
+            name = SCHEDULED_LOG_WATCH if intent.intent == "watch_scheduled_strategy" else "get_scheduled_strategy_status"
+            calls.append(PlannedCall(name, {"task": intent.task}))
             continue
 
         if isinstance(intent, BacktestIntent):
@@ -1325,11 +1353,15 @@ def register_mobile_chat(server, session_claims):
                 last_backtest_id = message.last_backtest_id
                 if not backtest_in_conversation(owner, last_backtest_id):
                     last_backtest_id = None
+                last_scheduled_task = message.last_scheduled_task or _view_schedule_task(
+                    message.last_scheduled_market
+                )
                 async with planner_slots:
                     plan = await asyncio.to_thread(
                         build_plan, message.text, [item[:1500] for item in message.history], tools, paths, recent,
                         schedules, analysis_presets, catalog, message.strategy_view, message.last_instrument,
                         pending_action.name if pending_action else None, last_backtest_id,
+                        last_scheduled_task,
                     )
                 session_actions = [action for action in plan.actions if isinstance(action, SessionIntent)]
                 if session_actions:
@@ -1352,6 +1384,7 @@ def register_mobile_chat(server, session_claims):
                     actions = await resolve_plan(
                         plan, call, catalog, role=role, text=text, repair_field=repair_field,
                         strategy_view=message.strategy_view, history=message.history,
+                        last_scheduled_task=last_scheduled_task,
                     )
                 except ClarificationNeeded as exc:
                     return {"reply": str(exc)}
@@ -1385,9 +1418,14 @@ def register_mobile_chat(server, session_claims):
 
                 outputs = []
                 watches = []
+                scheduled_watches = []
                 streamed_charts = False
                 for action in actions:
                     arguments = action.arguments.copy()
+                    if action.name == SCHEDULED_LOG_WATCH:
+                        if arguments not in scheduled_watches:
+                            scheduled_watches.append(arguments)
+                        continue
                     if action.name in {"get_backtest", "watch_backtest", "get_job", "watch_job"}:
                         backtest = action.name in {"get_backtest", "watch_backtest"}
                         job_id = arguments.get("run_id" if backtest else "job_id")
@@ -1447,14 +1485,14 @@ def register_mobile_chat(server, session_claims):
                     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
                     if chinese:
                         labels = {"completed": "日志记录显示已完成。", "error_in_log": "日志有异常记录，未见完成标记。",
-                                  "unconfirmed": "日志尚不能确认这次执行是否完成。", "unavailable": "暂时无法读取对应的策略日志。"}
+                                  "unconfirmed": "日志尚不能确认这次执行是否完成。", "unavailable": "暂时无法读取对应的执行日志。"}
                     else:
                         labels = {"completed": "The log records a completed run.",
                                   "error_in_log": "The log records an error and no completion marker.",
-                                  "unconfirmed": "The log does not confirm completion.", "unavailable": "The strategy log is unavailable."}
+                                  "unconfirmed": "The log does not confirm completion.", "unavailable": "The execution log is unavailable."}
                     reply = labels[state["status"]]
                 return {"reply": reply, "results": outputs, "watches": watches,
-                        "streamed_charts": streamed_charts}
+                        "scheduled_watches": scheduled_watches, "streamed_charts": streamed_charts}
         except HTTPException:
             raise
         except Exception as exc:
@@ -1592,6 +1630,23 @@ def register_mobile_chat(server, session_claims):
         except Exception:
             raise HTTPException(502, "Task status is temporarily unavailable.") from None
         return JSONResponse(await format_job_state(job, state), headers={"Cache-Control": "no-store"})
+
+    @server.get(PREFIX + "/scheduled-logs/{task}/events")
+    async def scheduled_log_events(request: Request, task: ScheduledTask):
+        role, _ = authorize(request)
+        if role != "admin":
+            raise HTTPException(403, "Only super admins can watch scheduled execution logs.")
+
+        async def watch(emit):
+            try:
+                async with connect_mcp(role) as session:
+                    state = await call_tool(session, SCHEDULED_LOG_WATCH, {"task": task}, emit=emit, watch=True)
+                    await emit("complete", state)
+            except Exception as exc:
+                LOG.warning("Scheduled log watch failed: %s", type(exc).__name__)
+                await emit("unavailable", {})
+
+        return stream_events(watch, {"complete", "unavailable"})
 
     @server.get(PREFIX + "/jobs/{job_id}/events")
     async def events(request: Request, job_id: str):

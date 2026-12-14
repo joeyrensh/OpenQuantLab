@@ -8,9 +8,11 @@
   const question = document.querySelector("#question");
   const history = [];
   let lastStrategyView = null;
+  let lastScheduledTask = null;
   let lastInstrument = null;
   let lastBacktestId = null;
   const running = new Map();
+  const scheduledStreams = new Map();
   const chartFrames = new WeakMap();
   let mathReady;
   let mathQueue = Promise.resolve();
@@ -165,8 +167,11 @@
   }
 
   function showLogin() {
+    for (const stream of scheduledStreams.values()) stream.close();
+    scheduledStreams.clear();
     history.length = 0;
     lastStrategyView = null;
+    lastScheduledTask = null;
     lastInstrument = null;
     lastBacktestId = null;
     login.hidden = false;
@@ -438,7 +443,9 @@
     }
     if (tool === "get_scheduled_strategy_status") {
       const parent = card(`${cronLabels[data.task] || data.task} · Execution log`, false, container);
-      const metadata = [["Source", data.source]];
+      const status = {completed: "Complete", error_in_log: "Error recorded",
+        unconfirmed: "Completion unconfirmed", unavailable: "Log unavailable"};
+      const metadata = [["Source", data.source], ["Status", status[data.status]]];
       if (data.log_updated_at) metadata.push(["Log updated", data.log_updated_at]);
       if (data.elapsed) metadata.push(["Elapsed", data.elapsed]);
       table(parent, ["Field", "Value"], metadata);
@@ -489,6 +496,78 @@
     });
   }
 
+  function executionLog(parent) {
+    const execution = node("details", undefined, parent);
+    execution.open = true;
+    execution.hidden = true;
+    execution.className = "task-activity";
+    node("summary", "Execution log", execution);
+    const log = node("pre", "Waiting for script output…", execution);
+    log.className = "cron-log task-activity-scroll";
+    log.tabIndex = 0;
+    log.setAttribute("aria-label", "Recent execution log");
+    let logOffset = -1;
+    function renderLog(snapshot) {
+      if (!snapshot || snapshot.offset < logOffset) return;
+      execution.hidden = false;
+      const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
+      if (snapshot.text && snapshot.text !== log.textContent) {
+        log.textContent = snapshot.text;
+        if (atBottom) log.scrollTop = log.scrollHeight;
+      }
+      logOffset = snapshot.offset;
+    }
+    return {execution, renderLog};
+  }
+
+  function watchScheduled(task) {
+    if (!Object.hasOwn(cronLabels, task) || scheduledStreams.has(task)) return;
+    const parent = card(`${cronLabels[task]} · Live execution log`);
+    const current = node("p", "Connecting…", parent);
+    current.setAttribute("role", "status");
+    const source = node("p", undefined, parent);
+    source.hidden = true;
+    const {execution, renderLog} = executionLog(parent);
+    const stream = new EventSource(`${prefix}/scheduled-logs/${encodeURIComponent(task)}/events`);
+    scheduledStreams.set(task, stream);
+    const labels = {
+      running: "Running",
+      done: "Complete",
+      failed: "Failed",
+      not_running: "No scheduled run is active.",
+      unconfirmed: "The run ended without a completion record.",
+      unavailable: "The execution log is unavailable.",
+      disconnected: "The connection closed. The run's final status is unknown.",
+    };
+    const isCurrent = () => scheduledStreams.get(task) === stream;
+    function render(data) {
+      current.textContent = labels[data.status] || "Awaiting status";
+      if (data.source) {
+        source.hidden = false;
+        source.textContent = `Source · ${data.source}`;
+      }
+      if (data.status === "running") execution.hidden = false;
+      renderLog(data.cron_log);
+    }
+    function finish(data) {
+      if (!isCurrent()) return;
+      render(data);
+      if (data.error) node("p", data.error, parent);
+      // Opening a new subscription could watch a later run of the same task.
+      stream.close();
+      scheduledStreams.delete(task);
+    }
+    stream.addEventListener("state", event => {
+      if (isCurrent()) render(JSON.parse(event.data));
+    });
+    stream.addEventListener("cron_log", event => {
+      if (isCurrent()) renderLog(JSON.parse(event.data));
+    });
+    stream.addEventListener("complete", event => finish(JSON.parse(event.data)));
+    stream.addEventListener("unavailable", () => finish({status: "unavailable"}));
+    stream.onerror = () => finish({status: "disconnected"});
+  }
+
   function watch(jobId, kind) {
     if (running.has(jobId)) return;
     const previousJob = sessionStorage.getItem("openquant_mobile_job");
@@ -513,26 +592,7 @@
     const progress = node("ul", undefined, feed);
     const reasoning = node("div", undefined, feed);
     const reasoningPanels = new Map();
-    const execution = node("details", undefined, parent);
-    execution.open = true;
-    execution.hidden = true;
-    execution.className = "task-activity";
-    node("summary", "Execution log", execution);
-    const log = node("pre", "Waiting for script output…", execution);
-    log.className = "cron-log task-activity-scroll";
-    log.tabIndex = 0;
-    log.setAttribute("aria-label", "Recent execution log");
-    let logOffset = -1;
-    function renderLog(snapshot) {
-      if (!snapshot || snapshot.offset < logOffset) return;
-      execution.hidden = false;
-      const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
-      if (snapshot.text && snapshot.text !== log.textContent) {
-        log.textContent = snapshot.text;
-        if (atBottom) log.scrollTop = log.scrollHeight;
-      }
-      logOffset = snapshot.offset;
-    }
+    const {execution, renderLog} = executionLog(parent);
     const summary = node("div", undefined, parent);
     const analysisPreview = node("div", undefined, feed);
     analysisPreview.hidden = true;
@@ -976,9 +1036,13 @@
     try {
       const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       const strategyViews = new Set();
+      const scheduledTaskResults = new Set();
       function rememberResult({tool, data}) {
         if (tool === "get_backtest" && data.status === "done" && data.symbols?.length) {
           lastBacktestId = data.run_id;
+        }
+        if (tool === "get_scheduled_strategy_status" && Object.hasOwn(cronLabels, data.task)) {
+          scheduledTaskResults.add(data.task);
         }
         if (data.view && data.view !== "backtest" && Object.hasOwn(viewLabels, data.view)) {
           strategyViews.add(data.view);
@@ -986,6 +1050,7 @@
       }
       const body = {
         text, history: history.slice(-6), theme, strategy_view: lastStrategyView,
+        last_scheduled_task: lastScheduledTask,
         last_instrument: lastInstrument, last_backtest_id: lastBacktestId,
       };
       lastInstrument = null;
@@ -1004,7 +1069,14 @@
       history.push(text);
       if (history.length > 6) history.shift();
       for (const output of response.results || []) rememberResult(output);
+      const scheduledWatches = (response.scheduled_watches || []).filter(
+        ({task}) => Object.hasOwn(cronLabels, task)
+      );
+      for (const {task} of scheduledWatches) scheduledTaskResults.add(task);
       if (strategyViews.size) lastStrategyView = strategyViews.size === 1 ? [...strategyViews][0] : null;
+      if (scheduledTaskResults.size) {
+        lastScheduledTask = scheduledTaskResults.size === 1 ? [...scheduledTaskResults][0] : null;
+      }
       const lookups = (response.results || []).filter(output => output.tool === "search_instruments");
       if (lookups.length === 1) {
         const {market, rows, total} = lookups[0].data;
@@ -1021,11 +1093,14 @@
         });
         heading.textContent = response.confirmation.needs_review ? "Review task parameters." : "Ready for review.";
         finishActivity(response.confirmation.needs_review ? "Waiting for parameter review." : "Waiting for your confirmation.");
-      } else if (response.streamed_charts || response.results?.length || response.watches?.length) {
+      } else if (response.streamed_charts || response.results?.length || response.watches?.length || scheduledWatches.length) {
         heading.textContent = response.streamed_charts
-          ? response.reply || "Query complete." : response.results?.length ? "Query complete." : "Connected to task.";
+          ? response.reply || "Query complete."
+          : scheduledWatches.length ? "Following scheduled execution log."
+          : response.results?.length ? "Query complete." : "Connected to task.";
         for (const output of response.results || []) showResult(output);
         for (const jobId of response.watches || []) watch(jobId);
+        for (const {task} of scheduledWatches) watchScheduled(task);
         finishActivity(heading.textContent);
       } else {
         heading.textContent = response.reply || "No results to display.";

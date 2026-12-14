@@ -20,6 +20,13 @@ _CREDENTIAL = re.compile(
 )
 
 
+def clean_cron_log_line(line):
+    line = _ANSI_ESCAPE.sub("", line)
+    if _CREDENTIAL.search(line):
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f]|[▏▎▍▌▋▊▉█━─]{4,}", "", line).strip()[:320]
+
+
 def cron_log_tail(path):
     try:
         with path.open("rb") as log:
@@ -33,12 +40,9 @@ def cron_log_tail(path):
         lines = lines[1:]
     output = []
     for line in lines:
-        line = _ANSI_ESCAPE.sub("", line)
-        if _CREDENTIAL.search(line):
-            continue
-        line = re.sub(r"[\x00-\x1f\x7f]|[▏▎▍▌▋▊▉█━─]{4,}", "", line).strip()
+        line = clean_cron_log_line(line)
         if line and (not output or line != output[-1]):
-            output.append(line[:320])
+            output.append(line)
     return {"offset": end, "text": "\n".join(output[-24:])}
 
 

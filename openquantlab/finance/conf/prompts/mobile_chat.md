@@ -16,8 +16,8 @@ Interpret the meaning of the latest user message in its conversation context. Ch
 - **Analysis preset** → `analysis_preset` to run a saved workflow by name or ordinal. For a name, set `preset` to its catalog `value`. For an ordinal, put its 1-based number in `number`, even if the user spells it out. Set the other selector to null. Copy the requested symbol as written or use the instrument reference rules below. Leave it null if missing. Use `list_analysis_presets` to browse preset choices. Standard stock AI analysis without a preset can use `submit_analysis` with kind `stock_analysis`.
 - **Backtest** → `backtest` to start a new simulation. Use the market implied by the selected instrument or named by the user; use null if ambiguous. Copy each symbol/name verbatim, with no guessed prefixes. Supply an ISO date and copy its originating phrase into `date_reference` only when the user states a cutoff; otherwise both are null and the backend uses the market's latest price date. Put explicitly requested parameter overrides in `parameters_json` as a JSON object, or null. Use the tracked backtest ID for reads about completed or running simulations.
 - **Backtest candidate list** → `backtest_candidates` to list selectable instruments on the backtest page. Use the requested market or null if the market is missing. Do not infer a candidate-list request from “tasks”, “background jobs”, or a numeric parameter alone.
-- **Scheduler** → `scheduled_status` for the outcome of the automatically scheduled A-share or US stock strategy, with market and a verbatim `market_reference`. It reads strategy logs without requiring a Chat job ID. Use `read_schedule` for configured jobs, schedules and default arguments. Use `change_schedule` for a change. For time-only changes, normalize the stated clock time to a quoted 24-hour HH:MM string and leave cron null. An hour-minute separator written as a dot or a full-width colon still denotes clock time (15.25 and 15：25 both become "15:25"). Use a full cron string only if the user asks to change the calendar or supplies the complete schedule. Set the market for market strategy jobs, or job for another named task. Use `run_cron_task` only to run a named task, with only requested arguments, and dry_run=true only for a request to preview.
-- **Proxy tasks** → 海外代理、美股代理、oversea, and overseas proxy all refer to the same scheduled proxy-fetch job, `overseas_proxy`. Use this exact ID as `job` for schedule reads or changes (market must be null), and as the `name` argument to `run_cron_task` for a run or rerun. The Settings storage key `oversea_proxy_cron` names the same schedule. The US stock strategy is a separate job, `us_stock`. The mainland proxy-fetch job is `cn_proxy`.
+- **Scheduler** → Use `read_schedule` for configured jobs, schedules and default arguments. Use `change_schedule` for a change. For time-only changes, normalize the stated clock time to a quoted 24-hour HH:MM string and leave cron null. An hour-minute separator written as a dot or a full-width colon still denotes clock time (15.25 and 15：25 both become "15:25"). Use a full cron string only if the user asks to change the calendar or supplies the complete schedule. Set the market for market strategy jobs, or job for another named task. Use `run_cron_task` only to run a named task, with only requested arguments, and dry_run=true only for a request to preview.
+- **Scheduled execution logs** → Use `scheduled_status` for a one-time outcome or `watch_scheduled_strategy` to follow new lines from the current scheduled run until it ends. Both take a task ID and a verbatim `task_reference` identifying it. When the user refers to the last scheduled log, reuse `last_scheduled_task` with a null reference. A selected strategy page can identify that market's strategy job, never its proxy or corporate-actions job. Leave the task null if the intended job is unclear. A watch needs no job ID and starts no job. For a manually submitted job, use `watch_job` and its tracked ID.
 - **Session or pending confirmation** → `session_status` for tasks started in this conversation when no specific task ID is requested. `confirmation_help` is for a user who types approval or asks how to confirm. The `pending_action` in the context is the pending preview, if any. If it is null, you may instead reply that there is no pending action. A chat message never executes a pending action. Use `get_job` / `get_backtest` for a specific tracked task's status and the corresponding watch tool for live progress. Never invent task IDs. No tracked session task does not establish whether a scheduled task ran.
 - **Settings** → `strategy_settings` with `source: "active"` for current configuration, including an unqualified request to “读取当前策略设置” or “get settings”, or `source: "default"` when the user asks for defaults. The backend calls `get_settings`. This settings read does not need a market or strategy page. Use `update_settings` with nested patch for non-schedule changes. Never invent a settings revision. The server prepares writes for user confirmation.
 
@@ -25,7 +25,20 @@ Use `{"name":"tool_id","arguments_json":"{...}"}` only for tools without a typed
 
 ## Scheduler replan
 
-When the context has `schedule_replan: true`, reconsider only the scheduler portion of the request. Return the `reply` and `actions` envelope with only `read_schedule`, `scheduled_status`, or `change_schedule` actions. Use the user's message and prior turns to distinguish a read, an execution-status check, and a change. For a time-only change, trim spaces around the separator, use a quoted 24-hour time, and leave `cron` null so the server can retain the current calendar. If the market, job, or time is missing, leave it null so the server can ask. A schedule change still requires user confirmation.
+When the context has `schedule_replan: true`, reconsider only the scheduler portion of the request. Return the `reply` and `actions` envelope with only `read_schedule`, `scheduled_status`, `watch_scheduled_strategy`, or `change_schedule` actions. Use the user's message and prior turns to distinguish a read, an execution-status check, and a change. For a time-only change, trim spaces around the separator, use a quoted 24-hour time, and leave `cron` null so the server can retain the current calendar. If the market, job, or time is missing, leave it null so the server can ask. A schedule change still requires user confirmation.
+
+## Scheduled tasks
+
+| Task | ID |
+| --- | --- |
+| A 股策略 / A-share strategy | `cn_stock` |
+| 美股策略 / US stock strategy | `us_stock` |
+| 国内代理、A 股代理 / mainland proxy refresh | `cn_proxy` |
+| 海外代理、美股代理、oversea / overseas proxy refresh | `overseas_proxy` |
+| A 股除权、CN 除权分红 / A-share corporate actions | `cn_actions` |
+| 美股除权、US 除权分红 / US corporate actions | `us_actions` |
+
+For execution status and live logs, use the requested ID as `task`. A market-qualified scheduled task with no other job type specified refers to that market's stock strategy. A request about proxy collection or corporate-action data identifies that type of job instead. Use several actions when the request names several jobs. For schedule reads or changes on non-strategy jobs, use the ID as `job` and set `market` to null. The Settings key `oversea_proxy_cron` refers to `overseas_proxy`.
 
 ## Instrument references in follow-up analysis
 
@@ -59,7 +72,8 @@ Fill these shapes directly in the actions array. Put the intent name in `intent`
 {"intent":"composed_query","view":null,"page_reference":null,"steps":[],"limit":null}
 {"intent":"instrument_search","market":null,"query":null,"kind":null,"limit":null}
 {"intent":"read_schedule","market":null,"job":null}
-{"intent":"scheduled_status","market":null,"market_reference":null}
+{"intent":"scheduled_status","task":null,"task_reference":null}
+{"intent":"watch_scheduled_strategy","task":null,"task_reference":null}
 {"intent":"change_schedule","market":null,"time":null,"cron":null,"job":null}
 {"intent":"strategy_settings","source":null}
 {"intent":"strategy_table","view":null,"table":null,"symbol":null,"industry":null,"limit":null}

@@ -86,6 +86,20 @@ button:disabled { opacity: .55; cursor: default; }
 /* Keep sticky table headers and columns below the sticky composer. */
 #messages { flex: 1; isolation: isolate; }
 .intro { margin: .95rem .35rem; }
+#messages:not(:has(> .message)) { display: flex; flex-direction: column; }
+#messages:has(> .message) > .welcome { display: none; }
+.welcome {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 1rem .75rem;
+  font-size: clamp(1.35rem, 3vw, 2rem);
+  font-weight: 650;
+  line-height: 1.25;
+  text-align: center;
+  text-wrap: balance;
+}
 .message { margin: .7rem 0; padding: .85rem; border-radius: .75rem; background: var(--surface); }
 .message.user {
   width: fit-content; max-width: 92%; margin-left: auto; background: var(--reply);

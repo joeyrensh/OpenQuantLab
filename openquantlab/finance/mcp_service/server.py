@@ -32,10 +32,12 @@ from finance.utility.fileinfo import FileInfo
 from finance.utility.strategy_query import (
     StrategyQuery, StrategyTable, StrategyView, execute_strategy_query, query_field_catalog,
 )
-from finance.utility.task_stream import ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX
+from finance.utility.task_stream import (
+    ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
+)
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
-from scheduled_runs import ScheduledRunStatus, StrategyTask, strategy_run_status
+from scheduled_runs import ScheduledRunStatus, ScheduledTask, follow_scheduled_log, scheduled_run_status
 import operations as ops
 
 STATE = Path(os.getenv("OPENQUANT_MCP_STATE", "/var/lib/openquantlab-mcp"))
@@ -383,15 +385,39 @@ def list_cron_tasks() -> dict[str, Any]:
 
 
 @admin_server.tool(annotations=READ)
-def get_scheduled_strategy_status(task: StrategyTask) -> ScheduledRunStatus:
-    """SUPERADMIN. Summarize the latest A-share or US strategy execution from its scheduled log.
+def get_scheduled_strategy_status(task: ScheduledTask) -> ScheduledRunStatus:
+    """SUPERADMIN. Summarize the latest run of an allowlisted scheduled task from its execution log.
 
-    Use this for whether the scheduled batch completed or reported an error. The log is independent of
-    Chat job IDs. Only use list_cron_tasks for the schedule itself, and get_job for a particular saved job ID.
+    Tasks include A-share and US strategies, mainland and overseas proxy refreshes, and A-share and US
+    corporate actions. Use list_cron_tasks for the schedule itself, and get_job for a saved Chat job ID.
     Includes log freshness, observable progress, and safe evidence for the conclusion. Never launches a task.
     """
     admin()
-    return strategy_run_status(FINANCE_ROOT, task)
+    return scheduled_run_status(FINANCE_ROOT, task)
+
+
+@admin_server.tool(annotations=READ)
+async def watch_scheduled_strategy_log(task: ScheduledTask, ctx: Context) -> dict[str, Any]:
+    """SUPERADMIN. Follow new output from the current run of an allowlisted scheduled task.
+
+    Select the strategy, proxy refresh, or corporate-actions job by its task ID. The watch ends when the current
+    writer stops. Use get_scheduled_strategy_status for a summary of an existing log. Never launches a task.
+    """
+    admin()
+    step = 0
+    async with aclosing(follow_scheduled_log(FINANCE_ROOT, task)) as states:
+        async for state in states:
+            if state["status"] == "running" and step == 0:
+                step += 1
+                await ctx.report_progress(step, message=SCHEDULED_LOG_STATE_PREFIX + json.dumps({
+                    "task": state["task"], "source": state["source"], "status": state["status"],
+                }))
+            if log := state.get("cron_log"):
+                step += 1
+                await ctx.report_progress(step, message=CRON_LOG_PREFIX + json.dumps(log, ensure_ascii=False))
+            if state["status"] != "running":
+                return state
+    raise RuntimeError("The scheduled log stream ended without a final status.")
 
 
 def cron_is_running() -> bool:

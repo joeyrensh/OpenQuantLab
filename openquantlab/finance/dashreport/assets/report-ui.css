@@ -589,7 +589,9 @@
 #page-content .default-table .dash-spreadsheet-inner th:not(.dash-filter) {
   border: 0 !important;
   border-bottom: 1px solid var(--gridcolor) !important;
-  background: var(--kpi-background) !important;
+  /* Keep the header tint opaque while rows scroll underneath. */
+  background: linear-gradient(var(--kpi-background), var(--kpi-background)),
+    var(--background-color) !important;
   color: var(--header-color) !important;
   vertical-align: middle !important;
 }
@@ -598,7 +600,7 @@
   border: 0 !important;
   border-bottom: 1px solid var(--gridcolor) !important;
   padding: 2px 5px !important;
-  background: transparent !important;
+  background: var(--background-color) !important;
   box-shadow: none !important;
 }
 
@@ -2272,17 +2274,19 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   box-shadow: 1px 0 var(--gridcolor);
 }
 
-#page-content .dash-spreadsheet-inner th:is(
+#page-content .dash-spreadsheet-inner th.dash-filter:is(
   .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
   .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
 ) {
-  z-index: 12 !important;
+  /* The filter scrolls under the header and stays above horizontally scrolling cells. */
+  z-index: 3;
 }
 
 #page-content .dash-spreadsheet-inner th:not(.dash-filter):is(
   .default-table[data-mobile-pinned-column="IND"] [data-dash-column="IND"],
   .default-table[data-mobile-pinned-column="NAME"] [data-dash-column="NAME"]
 ) {
+  z-index: 12 !important;
   background: color-mix(in srgb, var(--text-color) 6%, var(--background-color)) !important;
 }
 
