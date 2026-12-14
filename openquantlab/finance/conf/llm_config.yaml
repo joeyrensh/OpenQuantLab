@@ -107,6 +107,7 @@ providers:
 
 features:
   mobile_chat:
+    max_iterations: 4
     timeout_seconds: 35
     max_output_tokens: 1600
     sdk_max_retries: 0

@@ -7,6 +7,7 @@
   const status = document.querySelector("#status");
   const question = document.querySelector("#question");
   const history = [];
+  let lastClarification = null;
   let lastStrategyView = null;
   let lastScheduledTask = null;
   let lastInstrument = null;
@@ -170,6 +171,7 @@
     for (const stream of scheduledStreams.values()) stream.close();
     scheduledStreams.clear();
     history.length = 0;
+    lastClarification = null;
     lastStrategyView = null;
     lastScheduledTask = null;
     lastInstrument = null;
@@ -1050,10 +1052,10 @@
       }
       const body = {
         text, history: history.slice(-6), theme, strategy_view: lastStrategyView,
+        last_clarification: lastClarification,
         last_scheduled_task: lastScheduledTask,
         last_instrument: lastInstrument, last_backtest_id: lastBacktestId,
       };
-      lastInstrument = null;
       const response = await streamMessage(body, (type, data) => {
         if (type === "chart") {
           rememberResult(data);
@@ -1068,6 +1070,8 @@
       });
       history.push(text);
       if (history.length > 6) history.shift();
+      lastClarification = response.clarification ? response.reply : null;
+      if (!lastClarification) lastInstrument = null;
       for (const output of response.results || []) rememberResult(output);
       const scheduledWatches = (response.scheduled_watches || []).filter(
         ({task}) => Object.hasOwn(cronLabels, task)
@@ -1086,6 +1090,9 @@
         heading.textContent = "Select an instrument to continue.";
         showInstrumentSelection(response.selection);
         finishActivity(heading.textContent);
+      } else if (response.clarification) {
+        heading.textContent = response.reply;
+        finishActivity("Waiting for your answer.");
       } else if (response.confirmation) {
         confirm(response.confirmation, outcome => {
           heading.textContent = outcome;
@@ -1098,6 +1105,9 @@
           ? response.reply || "Query complete."
           : scheduledWatches.length ? "Following scheduled execution log."
           : response.results?.length ? "Query complete." : "Connected to task.";
+        if (response.has_observations && response.reply && !response.streamed_charts) {
+          node("p", response.reply, progress);
+        }
         for (const output of response.results || []) showResult(output);
         for (const jobId of response.watches || []) watch(jobId);
         for (const {task} of scheduledWatches) watchScheduled(task);

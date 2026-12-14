@@ -72,6 +72,23 @@ PAGINATED_OUTPUTS = {
     "query_strategy_data": ComposedQueryOutput,
     "search_instruments": InstrumentSearchOutput,
 }
+DEFAULT_AGENT_ITERATIONS = 4
+MAX_AGENT_ITERATIONS = 8
+OBSERVATION_FIELDS = {
+    "get_dashboard": ("view", "as_of", "currency", "latest", "previous"),
+    "query_table": ("view", "table", "title", "as_of", "total", "offset", "next_offset", "rows"),
+    "query_strategy_data": ("view", "table", "as_of", "market_as_of", "holdings_as_of", "scope",
+                            "currency", "total", "offset", "next_offset", "rows"),
+    "search_instruments": ("market", "query", "kind", "as_of", "total", "offset", "next_offset", "rows"),
+    "list_backtest_candidates": ("market", "source", "total", "symbols"),
+    "get_settings": ("source", "parameters"),
+    "list_cron_tasks": ("jobs",),
+    "get_scheduled_strategy_status": ("task", "status", "log_updated_at", "report_date",
+                                      "progress_percent", "elapsed", "evidence"),
+    "get_backtest": ("run_id", "status", "section", "market", "date", "symbols", "cash",
+                     "total_value", "return_pct", "total", "next_offset", "rows"),
+    "get_job": ("job_id", "kind", "status"),
+}
 
 
 class InstrumentLookup(BaseModel):
@@ -84,6 +101,7 @@ class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=1500)
     history: list[str] = Field(default_factory=list, max_length=6)
+    last_clarification: str | None = Field(default=None, max_length=600)
     theme: Literal["light", "dark"] = "light"
     strategy_view: StrategyView | None = None
     last_instrument: InstrumentLookup | None = None
@@ -186,7 +204,7 @@ class InstrumentSearchIntent(BaseModel):
 
 class InstrumentReference(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: Literal["last_lookup", "last_backtest"]
+    source: Literal["last_lookup", "last_backtest", "observed_lookup"]
 
 
 class StrategyResearchIntent(BaseModel):
@@ -237,6 +255,7 @@ class SessionIntent(BaseModel):
 
 class ModelPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    outcome: Literal["respond", "observe", "clarify"]
     reply: str
     actions: list[
         StrategySettingsIntent | IndustryRankIntent | StrategyChartsIntent | StrategyTableIntent
@@ -244,6 +263,13 @@ class ModelPlan(BaseModel):
         | StrategyResearchIntent | AnalysisPresetIntent | BacktestIntent | BacktestCandidatesIntent | SessionIntent
         | ScheduleReadIntent | ScheduledStatusIntent | ScheduleChangeIntent | Action
     ]
+
+    @model_validator(mode="before")
+    @classmethod
+    def fill_legacy_outcome(cls, data):
+        if isinstance(data, dict) and "outcome" not in data:
+            return {"outcome": "respond", **data}
+        return data
 
 
 class SchedulePlan(BaseModel):
@@ -276,6 +302,10 @@ class PlannedCall:
 
 class ClarificationNeeded(ValueError):
     """The user must supply a value before the action can be prepared."""
+
+
+class InvalidPlan(ValueError):
+    """The model returned more actions than a planning round can accept."""
 
 
 class Confirmation(BaseModel):
@@ -465,8 +495,63 @@ def request_plan(settings, prompt, plan_type, *, schema=None):
     return plan_type.model_validate_json(answer)
 
 
+def agent_iteration_limit(settings):
+    limit = settings.get("max_iterations", DEFAULT_AGENT_ITERATIONS)
+    if type(limit) is not int or not 1 <= limit <= MAX_AGENT_ITERATIONS:
+        raise ValueError(f"features.mobile_chat.max_iterations must be an integer from 1 to {MAX_AGENT_ITERATIONS}")
+    return limit
+
+
+def compact_observation(value, depth=3):
+    if isinstance(value, str):
+        return value[:160]
+    if value is None or type(value) in (bool, int, float):
+        return value
+    if depth and isinstance(value, dict):
+        return {key[:72]: compact_observation(item, depth - 1) for key, item in list(value.items())[:24]}
+    if depth and isinstance(value, list):
+        return [compact_observation(item, depth - 1) for item in value[:8]]
+    return None
+
+
+def planner_observation(output):
+    """Forward a bounded projection of validated business data, never full logs or chart artifacts."""
+    tool, data = output["tool"], output["data"]
+    if tool == "get_settings":
+        parameters = data.get("parameters", {})
+        data = {**data, "parameters": {key: parameters[key] for key in data.get("writable_sections", [])
+                                       if key in parameters}}
+    snapshot = {}
+    remaining = 4400
+    truncated = False
+    for key in OBSERVATION_FIELDS[tool]:
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, list):
+            snapshot[f"{key}_returned"] = len(value)
+            sample = []
+            for item in value[:8]:
+                compact = compact_observation(item)
+                if len(json.dumps([*sample, compact], ensure_ascii=False)) > min(2200, remaining):
+                    break
+                sample.append(compact)
+            truncated |= len(sample) < len(value)
+            value = sample
+        else:
+            value = compact_observation(value)
+        size = len(key) + len(json.dumps(value, ensure_ascii=False)) + 5
+        if size <= remaining:
+            snapshot[key] = value
+            remaining -= size
+        else:
+            truncated = True
+    return {"tool": tool, "data": snapshot, "truncated": truncated}
+
+
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
-               last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None):
+               last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
+               settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None):
     context = {
         "tools": tools, "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
         "analysis_presets": analysis_presets, "chart_catalog": chart_catalog, "last_strategy_view": strategy_view,
@@ -474,6 +559,11 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "last_backtest_id": last_backtest_id,
         "last_scheduled_task": last_scheduled_task,
         "pending_action": pending_action, "history": history, "message": text,
+        "observation_tools": [tool["name"] for tool in tools if tool["name"] in OBSERVATION_FIELDS],
+        "observations": observations,
+        "remaining_iterations": remaining_iterations,
+        "last_clarification": last_clarification,
+        "observed_instrument_lookup": observed_lookup.model_dump() if observed_lookup else None,
     }
     instructions = CHAT_ROUTER_PROMPT.read_text(encoding="utf-8") + "\n"
     prompt = instructions + json.dumps(context, ensure_ascii=False)
@@ -483,10 +573,12 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     legacy_tools = [tool["name"] for tool in tools if tool["name"] not in typed_tools]
     if legacy_tools:
         schema["$defs"]["Action"]["properties"]["name"]["enum"] = legacy_tools
-    llm_settings = get_llm_settings("mobile_chat")
+    llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
     plan = request_plan(llm_settings, prompt, ModelPlan, schema=schema)
     if len(plan.actions) > 4:
-        raise ValueError("Too many actions")
+        raise InvalidPlan("Too many actions")
+    if plan.outcome == "clarify" or (plan.outcome == "observe" and remaining_iterations <= 1):
+        return plan
 
     rejected = [
         index for index, action in enumerate(plan.actions)
@@ -510,7 +602,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         actions = [action for index, action in enumerate(plan.actions) if index not in rejected]
         actions[rejected[0]:rejected[0]] = repaired.actions
         if len(actions) > 4:
-            raise ValueError("Too many actions")
+            raise InvalidPlan("Too many actions")
         plan.actions = actions
         plan.reply = repaired.reply
 
@@ -566,7 +658,7 @@ def supply_plan_evidence(plan, context, settings):
             plan.actions[item.action] = plan.actions[item.action].model_copy(update=updates)
 
 
-def repair_query_field(text, query, error):
+def repair_query_field(text, query, error, *, llm_settings=None):
     schema = {
         "type": "object",
         "properties": {"field": {"anyOf": [{"type": "string", "enum": list(error.fields)}, {"type": "null"}]}},
@@ -581,7 +673,9 @@ def repair_query_field(text, query, error):
                       "attribute": error.attribute, "source": error.source,
                       "available_fields": error.fields}, ensure_ascii=False)
     )
-    settings, _ = configure_structured_output(get_llm_settings("mobile_chat"), schema)
+    settings, _ = configure_structured_output(
+        llm_settings if llm_settings is not None else get_llm_settings("mobile_chat"), schema,
+    )
     answer = request_llm(settings, prompt).strip()
     if answer.startswith("```"):
         answer = answer.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
@@ -657,7 +751,7 @@ def _view_schedule_task(view):
 
 
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
-                       history=(), last_scheduled_task=None):
+                       history=(), last_scheduled_task=None, observed_lookup=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -737,7 +831,13 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, BacktestIntent):
             if not intent.market:
                 ask("要在哪个市场回测？", "Which market should I backtest?")
-            if not intent.symbols or not all(quoted_in_conversation(symbol, whole_symbol=True) for symbol in intent.symbols):
+            if not intent.symbols or not all(
+                quoted_in_conversation(symbol, whole_symbol=True) or (
+                    observed_lookup and observed_lookup.market == intent.market
+                    and symbol.upper() == observed_lookup.symbol
+                )
+                for symbol in intent.symbols
+            ):
                 ask("请输入要回测的股票或 ETF 名称或代码。", "Provide the stock or ETF name or ticker to backtest.")
             arguments = {"market": intent.market, "symbols": intent.symbols}
             if intent.trade_date and quoted_in_conversation(intent.date_reference):
@@ -1030,7 +1130,7 @@ def register_mobile_chat(server, session_claims):
             "needs_review": not (reviewed or args),
         }, raw
 
-    async def preview(call, action, arguments, role, owner, *, message):
+    async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None):
         if action == ANALYSIS:
             allowed = {"view", "kind", "symbol", "prompt", "preset", "run_id", "local_query", "year_return"}
             arguments = {key: value for key, value in arguments.items() if value is not None}
@@ -1080,7 +1180,9 @@ def register_mobile_chat(server, session_claims):
                     ask(f"这次回测包含多个标的（{choices}）。你要分析哪一只？",
                         f"This backtest contains several instruments ({choices}). Which should I analyze?")
                 term, market = symbols[0], result_market
-            elif term == {"source": "last_lookup"}:
+            elif term in ({"source": "last_lookup"}, {"source": "observed_lookup"}):
+                if term["source"] == "observed_lookup":
+                    last = observed_lookup
                 if last is None:
                     raise ClarificationNeeded("上一步没有查到唯一标的，请指定公司名称或代码。"
                                               if re.search(r"[\u3400-\u9fff]", message.text) else
@@ -1090,9 +1192,10 @@ def register_mobile_chat(server, session_claims):
                 term, market = last.symbol, last.market
             elif isinstance(term, str):
                 target = normalize("NFKC", term).strip()
-                mentioned = mentions(message.text, target, whole_symbol=True)
-                if not mentioned and CN_SYMBOL.fullmatch(target.upper()) and mentions(
-                    message.text, target[-6:], whole_symbol=True,
+                turns = (message.text, *message.history) if message.last_clarification else (message.text,)
+                mentioned = any(mentions(turn, target, whole_symbol=True) for turn in turns)
+                if not mentioned and CN_SYMBOL.fullmatch(target.upper()) and any(
+                    mentions(turn, target[-6:], whole_symbol=True) for turn in turns
                 ):
                     term, mentioned = target[-6:], True
                 if not mentioned:
@@ -1313,17 +1416,27 @@ def register_mobile_chat(server, session_claims):
         allowed = READ | {BACKTEST} | (ADMIN_WRITE | ADMIN_READ if role == "admin" else set())
         try:
             text = message.text.strip().strip("。！!?？")
+            chinese = bool(re.search(r"[㐀-鿿]", text))
+            llm_settings = await asyncio.to_thread(get_llm_settings, "mobile_chat")
+            try:
+                iterations = agent_iteration_limit(llm_settings)
+            except ValueError as exc:
+                LOG.error("%s", exc)
+                raise HTTPException(503, "The Strategy Assistant planning limit is misconfigured.") from None
             if emit:
                 await emit("stage", {"message": "Connecting to MCP…"})
             async with connect_mcp(role) as session:
-                catalogs = {}
+                shared_reads = {}
 
                 async def call(name, arguments=None):
-                    if name in {"list_views", "list_cron_tasks", "list_analysis_presets"} and not arguments:
-                        if name not in catalogs:
-                            catalogs[name] = await call_tool(session, name, emit=emit)
-                        return catalogs[name]
-                    return await call_tool(session, name, arguments, emit=emit)
+                    shared_read = name in {"list_views", "list_cron_tasks", "list_analysis_presets"} and not arguments
+                    active_settings = name == "get_settings" and (not arguments or arguments == {"source": "active"})
+                    if not (shared_read or active_settings or name in PAGINATED_OUTPUTS):
+                        return await call_tool(session, name, arguments, emit=emit)
+                    key = (name, json.dumps(arguments, sort_keys=True) if name in PAGINATED_OUTPUTS else None)
+                    if key not in shared_reads:
+                        shared_reads[key] = await call_tool(session, name, arguments, emit=emit)
+                    return shared_reads[key]
 
                 listed = await session.list_tools()
                 tools = [
@@ -1341,162 +1454,246 @@ def register_mobile_chat(server, session_claims):
                 paths = []
                 schedules = {}
                 if "update_settings" in offered:
-                    settings = await call("get_settings")
+                    dash_settings = await call("get_settings")
                     paths = setting_paths(
-                        settings["parameters"],
-                        [section for section in settings["writable_sections"] if section != "schedule_settings"],
+                        dash_settings["parameters"],
+                        [section for section in dash_settings["writable_sections"] if section != "schedule_settings"],
                     )
-                    schedules = settings["parameters"].get("schedule_settings", {})
+                    schedules = dash_settings["parameters"].get("schedule_settings", {})
                 recent = [
                     {"kind": job.kind, "id": job_id}
                     for job_id, job in jobs.items() if job.owner == owner and job.expires > monotonic()
                 ][-8:]
-                if emit:
-                    await emit("stage", {"message": "Planning the request…"})
-                pending_action = pending_for(owner)
-                last_backtest_id = message.last_backtest_id
-                if not backtest_in_conversation(owner, last_backtest_id):
-                    last_backtest_id = None
-                last_scheduled_task = message.last_scheduled_task or _view_schedule_task(
-                    message.last_scheduled_market
-                )
-                async with planner_slots:
-                    plan = await asyncio.to_thread(
-                        build_plan, message.text, [item[:1500] for item in message.history], tools, paths, recent,
-                        schedules, analysis_presets, catalog, message.strategy_view, message.last_instrument,
-                        pending_action.name if pending_action else None, last_backtest_id,
-                        last_scheduled_task,
-                    )
-                session_actions = [action for action in plan.actions if isinstance(action, SessionIntent)]
-                if session_actions:
-                    if len(plan.actions) != 1:
-                        raise HTTPException(422, "Request session status or confirmation help on its own.")
-                    if session_actions[0].intent == "session_status":
-                        return await session_status(role, owner)
-                    reply = "Select Confirm in the preview to submit the task." if pending_for(owner) else (
-                        "No action is awaiting confirmation. Ask to start a task first."
-                    )
-                    return {"reply": reply}
+                async def execute_reads(actions):
+                    outputs = []
+                    watches = []
+                    scheduled_watches = []
+                    streamed_charts = False
+                    for action in actions:
+                        arguments = action.arguments.copy()
+                        if action.name == SCHEDULED_LOG_WATCH:
+                            if arguments not in scheduled_watches:
+                                scheduled_watches.append(arguments)
+                            continue
+                        if action.name in {"get_backtest", "watch_backtest", "get_job", "watch_job"}:
+                            backtest = action.name in {"get_backtest", "watch_backtest"}
+                            job_id = arguments.get("run_id" if backtest else "job_id")
+                            job = tracked_job(role, owner, job_id)
+                            if backtest != (job.kind == "backtest"):
+                                raise HTTPException(422, "This tool does not support the selected task type.")
+                            if action.name.startswith("watch_"):
+                                watches.append(job_id)
+                                continue
+                        if action.name == "get_chart":
+                            if catalog and arguments.get("view") != "backtest":
+                                chosen = next((entry for entry in catalog["views"] if entry["view"] == arguments.get("view")), None)
+                                if not chosen or arguments.get("kind", "annual_return") not in chosen["charts"]:
+                                    raise HTTPException(422, "That chart is unavailable on this page. Ask for the available charts.")
+                            if arguments.get("view") == "backtest":
+                                if not arguments.get("run_id"):
+                                    raise HTTPException(422, "Submit and confirm a backtest in this chat. Charts will appear when it finishes.")
+                                if tracked_job(role, owner, arguments["run_id"]).kind != "backtest":
+                                    raise HTTPException(422, "Choose a backtest from this session.")
+                            arguments["theme"] = message.theme
+                        paginated = action.name in PAGINATED_OUTPUTS
+                        if paginated:
+                            arguments.setdefault("limit", 10)
+                        if action.result_tool == "chart_group":
+                            try:
+                                data = await call(action.name, arguments)
+                            except HTTPException:
+                                failed = {"tool": "chart_error", "data": {"view": arguments["view"], "kind": arguments["kind"]}}
+                                outputs.append(failed)
+                            else:
+                                chart = {"tool": "get_chart", "data": data}
+                                if emit:
+                                    await emit("chart", chart)
+                                    streamed_charts = True
+                                else:
+                                    outputs.append(chart)
+                            continue
+                        data = await call(action.name, arguments)
+                        if action.result_tool == "chart_catalog":
+                            views = [view for view in data["views"] if view["view"] == action.result_target]
+                            output = {"tool": "list_views", "data": {**data, "views": views}}
+                        elif action.result_tool == "table_catalog":
+                            views = data["views"]
+                            if action.result_target:
+                                views = [view for view in views if view["view"] == action.result_target]
+                            output = {"tool": "table_catalog", "data": {"views": views, "unavailable": action.unavailable}}
+                        else:
+                            if action.name == "list_cron_tasks" and action.result_target:
+                                data = {**data, "jobs": [job for job in data["jobs"] if job["name"] == action.result_target]}
+                            output = {"tool": action.name, "data": data}
+                        if paginated:
+                            output["pagination"] = arguments
+                        outputs.append(output)
+                    return {"results": outputs, "watches": watches, "scheduled_watches": scheduled_watches,
+                            "streamed_charts": streamed_charts}
+
+                def clarify(reply):
+                    fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
+                                "Specify the information, page, or action you want.")
+                    return {"reply": reply.strip()[:600] or fallback, "clarification": True}
 
                 async def repair_field(text, query, error):
                     if emit:
                         await emit("stage", {"message": "Checking the available query fields…"})
                     async with planner_slots:
-                        return await asyncio.to_thread(repair_query_field, text, query, error)
+                        return await asyncio.to_thread(repair_query_field, text, query, error, llm_settings=llm_settings)
 
-                try:
-                    actions = await resolve_plan(
-                        plan, call, catalog, role=role, text=text, repair_field=repair_field,
-                        strategy_view=message.strategy_view, history=message.history,
-                        last_scheduled_task=last_scheduled_task,
-                    )
-                except ClarificationNeeded as exc:
-                    return {"reply": str(exc)}
-                if any(action.name in ADMIN_READ | ADMIN_WRITE and action.name not in allowed for action in actions):
-                    raise HTTPException(403, "Your role does not have access to this tool.")
-                if any(action.name not in offered for action in actions):
-                    raise HTTPException(502, "The assistant selected a tool that MCP does not provide.")
-                if any(action.name in WRITE for action in actions):
-                    if len(actions) != 1:
-                        raise HTTPException(422, "Confirm one change at a time.")
-                    action = actions[0]
-                    arguments = action.arguments.copy()
-                    if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
-                        data, _ = await preview(call, action.name, arguments, role, owner, message=message)
-                        return {"results": [{"tool": "cron_preview", "data": data}]}
+                pending_action = pending_for(owner)
+                last_backtest_id = message.last_backtest_id
+                if not backtest_in_conversation(owner, last_backtest_id):
+                    last_backtest_id = None
+                last_scheduled_task = message.last_scheduled_task or _view_schedule_task(message.last_scheduled_market)
+                history = [item[:1500] for item in message.history]
+                lookup_turns = (text, *history) if message.last_clarification else (text,)
+                observations = []
+                observed_calls = []
+                observed_matches = set()
+
+                for remaining in range(iterations, 0, -1):
+                    observed_lookup = None
+                    if len(observed_matches) == 1:
+                        market, symbol = next(iter(observed_matches))
+                        observed_lookup = InstrumentLookup(market=market, symbol=symbol)
+                    if emit:
+                        round_number = iterations - remaining + 1
+                        stage = ("Planning the request…" if round_number == 1 else
+                                 f"Reviewing data · round {round_number} of {iterations}…")
+                        await emit("stage", {"message": stage})
                     try:
-                        data, arguments = await preview(call, action.name, arguments, role, owner, message=message)
-                    except ClarificationNeeded as exc:
-                        return {"reply": str(exc)}
-                    except AmbiguousBacktestSymbol as exc:
-                        return {"selection": {"term": exc.term, "request": message.text, "matches": exc.matches,
-                                              "analysis": action.name == ANALYSIS}}
-                    now = monotonic()
-                    for key in list(pending):
-                        if pending[key].expires <= now:
-                            pending.pop(key)
-                    if len(pending) >= 256 and owner not in pending:
-                        raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
-                    item = pending[owner] = Pending(uuid4().hex, action.name, arguments, now + 300, data, message.theme)
-                    return {"reply": plan.reply[:600], "confirmation": {"id": item.id, "tool": action.name, **data}}
+                        async with planner_slots:
+                            plan = await asyncio.to_thread(
+                                build_plan, message.text, history, tools, paths, recent, schedules, analysis_presets,
+                                catalog, message.strategy_view, message.last_instrument,
+                                pending_action.name if pending_action else None, last_backtest_id, last_scheduled_task,
+                                settings=llm_settings, observations=observations[-8:], remaining_iterations=remaining,
+                                last_clarification=message.last_clarification, observed_lookup=observed_lookup,
+                            )
+                    except (ValidationError, InvalidPlan):
+                        LOG.warning("Strategy Assistant generated an invalid plan.")
+                        observations.append({"error": "The plan did not match the declared schema. Return a valid plan."})
+                        continue
 
-                outputs = []
-                watches = []
-                scheduled_watches = []
-                streamed_charts = False
-                for action in actions:
-                    arguments = action.arguments.copy()
-                    if action.name == SCHEDULED_LOG_WATCH:
-                        if arguments not in scheduled_watches:
-                            scheduled_watches.append(arguments)
-                        continue
-                    if action.name in {"get_backtest", "watch_backtest", "get_job", "watch_job"}:
-                        backtest = action.name in {"get_backtest", "watch_backtest"}
-                        job_id = arguments.get("run_id" if backtest else "job_id")
-                        job = tracked_job(role, owner, job_id)
-                        if backtest != (job.kind == "backtest"):
-                            raise HTTPException(422, "This tool does not support the selected task type.")
-                        if action.name.startswith("watch_"):
-                            watches.append(job_id)
-                            continue
-                    if action.name == "get_chart":
-                        if catalog and arguments.get("view") != "backtest":
-                            chosen = next((entry for entry in catalog["views"] if entry["view"] == arguments.get("view")), None)
-                            if not chosen or arguments.get("kind", "annual_return") not in chosen["charts"]:
-                                raise HTTPException(422, "That chart is unavailable on this page. Ask for the available charts.")
-                        if arguments.get("view") == "backtest":
-                            if not arguments.get("run_id"):
-                                raise HTTPException(422, "Submit and confirm a backtest in this chat. Charts will appear when it finishes.")
-                            if tracked_job(role, owner, arguments["run_id"]).kind != "backtest":
-                                raise HTTPException(422, "Choose a backtest from this session.")
-                        arguments["theme"] = message.theme
-                    paginated = action.name in PAGINATED_OUTPUTS
-                    if paginated:
-                        arguments.setdefault("limit", 10)
-                    if action.result_tool == "chart_group":
+                    if plan.outcome == "clarify":
+                        return clarify(plan.reply)
+                    if plan.outcome == "observe" and remaining == 1:
+                        break
+
+                    session_actions = [action for action in plan.actions if isinstance(action, SessionIntent)]
+                    if session_actions:
+                        if len(plan.actions) != 1:
+                            raise HTTPException(422, "Request session status or confirmation help on its own.")
+                        if session_actions[0].intent == "session_status":
+                            return await session_status(role, owner)
+                        reply = "Select Confirm in the preview to submit the task." if pending_for(owner) else (
+                            "No action is awaiting confirmation. Ask to start a task first."
+                        )
+                        return {"reply": reply}
+                    try:
+                        actions = await resolve_plan(
+                            plan, call, catalog, role=role, text=text, repair_field=repair_field,
+                            strategy_view=message.strategy_view, history=message.history,
+                            last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
+                        )
+                    except ClarificationNeeded as exc:
+                        return clarify(str(exc))
+                    if any(action.name in ADMIN_READ | ADMIN_WRITE and action.name not in allowed for action in actions):
+                        raise HTTPException(403, "Your role does not have access to this tool.")
+                    if any(action.name not in offered for action in actions):
+                        raise HTTPException(502, "The assistant selected a tool that MCP does not provide.")
+
+                    confirmed_actions = [action for action in actions if action.name in WRITE]
+                    if confirmed_actions:
+                        if len(actions) != 1:
+                            if remaining > 1:
+                                observations.append({
+                                    "error": "A confirmation must be the only action. Keep one confirmation for the "
+                                             "requested analysis or execution. Ask which result to prepare first if "
+                                             "the user explicitly requested independent results."
+                                })
+                                continue
+                            return clarify("请确认你希望先查询数据，还是先准备需要确认的操作。"
+                                           if chinese else
+                                           "Should I show the data first or prepare the action for confirmation?")
+                        action = confirmed_actions[0]
+                        arguments = action.arguments.copy()
+                        if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
+                            data, _ = await preview(call, action.name, arguments, role, owner, message=message)
+                            return {"results": [{"tool": "cron_preview", "data": data}]}
                         try:
-                            data = await call(action.name, arguments)
-                        except HTTPException:
-                            failed = {"tool": "chart_error", "data": {"view": arguments["view"], "kind": arguments["kind"]}}
-                            outputs.append(failed)
-                        else:
-                            chart = {"tool": "get_chart", "data": data}
-                            if emit:
-                                await emit("chart", chart)
-                                streamed_charts = True
-                            else:
-                                outputs.append(chart)
+                            data, arguments = await preview(
+                                call, action.name, arguments, role, owner, message=message,
+                                observed_lookup=observed_lookup,
+                            )
+                        except ClarificationNeeded as exc:
+                            return clarify(str(exc))
+                        except AmbiguousBacktestSymbol as exc:
+                            return {"selection": {"term": exc.term, "request": message.text, "matches": exc.matches,
+                                                  "analysis": action.name == ANALYSIS}}
+                        now = monotonic()
+                        for key in list(pending):
+                            if pending[key].expires <= now:
+                                pending.pop(key)
+                        if len(pending) >= 256 and owner not in pending:
+                            raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
+                        item = pending[owner] = Pending(uuid4().hex, action.name, arguments, now + 300, data, message.theme)
+                        return {"reply": plan.reply[:600], "confirmation": {"id": item.id, "tool": action.name, **data}}
+
+                    if plan.outcome == "observe":
+                        if not actions or any(action.name not in OBSERVATION_FIELDS for action in actions):
+                            observations.append({"error": "Use only observation_tools for intermediate reads. "
+                                                          "Choose respond for a chart, catalog, or live watch."})
+                            continue
+                        made_read = False
+                        for action in actions:
+                            if action in observed_calls:
+                                continue
+                            made_read = True
+                            observed_calls.append(action)
+                            try:
+                                result = await execute_reads([action])
+                            except HTTPException as exc:
+                                if exc.status_code != 422:
+                                    raise
+                                observations.append({"tool": action.name, "error": str(exc.detail)[:220]})
+                                continue
+                            for output in result["results"]:
+                                observations.append(planner_observation(output))
+                                if output["tool"] == "search_instruments":
+                                    data = output["data"]
+                                    if (data["total"] == len(data["rows"]) == 1 and any(
+                                        mentions(turn, data["query"], whole_symbol=True) for turn in lookup_turns
+                                    )):
+                                        symbol = data["rows"][0]["SYMBOL"].upper()
+                                        if 1 <= len(symbol) <= 16:
+                                            observed_matches.add((data["market"], symbol))
+                        if not made_read:
+                            observations.append({"error": "These reads were already attempted. Use their observations, "
+                                                          "choose a different read, or ask the user what is missing."})
                         continue
-                    data = await call(action.name, arguments)
-                    if action.result_tool == "chart_catalog":
-                        views = [view for view in data["views"] if view["view"] == action.result_target]
-                        output = {"tool": "list_views", "data": {**data, "views": views}}
-                    elif action.result_tool == "table_catalog":
-                        views = data["views"]
-                        if action.result_target:
-                            views = [view for view in views if view["view"] == action.result_target]
-                        output = {"tool": "table_catalog", "data": {"views": views, "unavailable": action.unavailable}}
-                    else:
-                        if action.name == "list_cron_tasks" and action.result_target:
-                            data = {**data, "jobs": [job for job in data["jobs"] if job["name"] == action.result_target]}
-                        output = {"tool": action.name, "data": data}
-                    if paginated:
-                        output["pagination"] = arguments
-                    outputs.append(output)
-                reply = plan.reply[:600]
-                if len(outputs) == 1 and outputs[0]["tool"] == "get_scheduled_strategy_status":
-                    state = outputs[0]["data"]
-                    chinese = bool(re.search(r"[\u3400-\u9fff]", text))
-                    if chinese:
-                        labels = {"completed": "日志记录显示已完成。", "error_in_log": "日志有异常记录，未见完成标记。",
-                                  "unconfirmed": "日志尚不能确认这次执行是否完成。", "unavailable": "暂时无法读取对应的执行日志。"}
-                    else:
-                        labels = {"completed": "The log records a completed run.",
-                                  "error_in_log": "The log records an error and no completion marker.",
-                                  "unconfirmed": "The log does not confirm completion.", "unavailable": "The execution log is unavailable."}
-                    reply = labels[state["status"]]
-                return {"reply": reply, "results": outputs, "watches": watches,
-                        "scheduled_watches": scheduled_watches, "streamed_charts": streamed_charts}
+
+                    result = await execute_reads(actions)
+                    reply = plan.reply[:600]
+                    outputs = result["results"]
+                    summarized = any("data" in item for item in observations)
+                    if not summarized and len(outputs) == 1 and outputs[0]["tool"] == "get_scheduled_strategy_status":
+                        state = outputs[0]["data"]
+                        if chinese:
+                            labels = {"completed": "日志记录显示已完成。", "error_in_log": "日志有异常记录，未见完成标记。",
+                                      "unconfirmed": "日志尚不能确认这次执行是否完成。", "unavailable": "暂时无法读取对应的执行日志。"}
+                        else:
+                            labels = {"completed": "The log records a completed run.",
+                                      "error_in_log": "The log records an error and no completion marker.",
+                                      "unconfirmed": "The log does not confirm completion.",
+                                      "unavailable": "The execution log is unavailable."}
+                        reply = labels[state["status"]]
+                    return {"reply": reply, **result, "has_observations": summarized}
+
+                return {"reply": ("本次查询已达到规划轮数上限。请缩小范围或指定最需要的结果。" if chinese else
+                                  "This request reached the planning limit. Narrow the scope or specify the result you need.")}
         except HTTPException:
             raise
         except Exception as exc:

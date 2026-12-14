@@ -159,6 +159,14 @@ Dash 进程需要能读取这两个令牌文件。若使用专用凭据，可设
 聊天模型由 `finance/conf/llm_config.yaml` 的 `features.mobile_chat` 选择，启动 Dash 前
 需配置所选 provider 对应的 API 凭据。Dash 账号库与 MCP 服务令牌分别管理。
 
+Strategy Assistant 可以根据只读 MCP 调用返回的数据继续规划。直接展示表格、图表或任务状态
+通常只需一次规划。缺少关键参数时，聊天会询问需要补充的信息。启动分析、回测或调度任务以及
+保存配置都需要通过确认卡提交。
+
+在 `finance/conf/llm_config.yaml` 中设置 `features.mobile_chat.max_iterations` 可调整每条消息
+允许的规划轮数，默认为 4，可配置为 1 到 8 的整数。每条消息开始时读取该设置，首次规划也计入
+上限。设置为 1 时，每条消息只规划一次。
+
 Strategy Assistant 的操作预览和任务跟踪记录保存在 Dash 进程中。预览有效期为五分钟，
 每次只能确认一次。同一登录会话刷新后可以恢复正在跟踪的任务。Dash 重启后已有登录会话仍
 由数据库校验，预览和跟踪记录会清空，已提交的任务由 MCP 继续管理。
