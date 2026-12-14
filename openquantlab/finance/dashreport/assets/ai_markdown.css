@@ -5,9 +5,7 @@
     --kpi-background: var(--background);
     --gridcolor: var(--line);
     --blue-line-color: var(--focus);
-    --ai-summary-font-size: 1rem;
-    --ai-summary-code-font-size: 0.875rem;
-    line-height: 1.55;
+    --analysis-line-height: 1.5;
 }
 
 #chat .ai-summary-response .analysis-math {
@@ -25,8 +23,8 @@
     min-width: 0;
     color: var(--text-color);
     font-family: inherit;
-    font-size: var(--ai-summary-font-size);
-    line-height: inherit;
+    font-size: var(--analysis-text-size);
+    line-height: var(--analysis-line-height, inherit);
     /* Dash 4.x emits whitespace between Markdown blocks. Collapse it even
        when the summary panel uses pre-wrap. This also applies to Dash 3.x. */
     white-space: normal;
@@ -47,7 +45,7 @@
 :is(#page-content, #chat) .ai-summary-response h4,
 :is(#page-content, #chat) .ai-summary-response h5,
 :is(#page-content, #chat) .ai-summary-response h6 {
-    font-size: 1.5rem;
+    font-size: var(--analysis-heading-size, var(--analysis-minor-title-size));
     line-height: 1.35;
     font-weight: 650;
     margin: 0.5em 0 0.3em;
@@ -150,24 +148,14 @@
     background-color: var(--kpi-background);
     border-color: var(--gridcolor);
     color: var(--text-color);
-    font-size: var(--ai-summary-code-font-size);
+    font-size: var(--analysis-code-size);
 }
 
 :is(#page-content, #chat) .ai-summary-response a {
     color: var(--blue-line-color);
 }
 
-@media (max-width: 550px),
-       (max-device-width: 550px) and (orientation: portrait) {
-  :is(#page-content, #chat) .ai-summary-response h1,
-  :is(#page-content, #chat) .ai-summary-response h2,
-  :is(#page-content, #chat) .ai-summary-response h3,
-  :is(#page-content, #chat) .ai-summary-response h4,
-  :is(#page-content, #chat) .ai-summary-response h5,
-  :is(#page-content, #chat) .ai-summary-response h6 {
-    font-size: 1.3rem;
-  }
-
+@media (max-width: 550px) {
   :is(#page-content, #chat) .ai-summary-response th,
   :is(#page-content, #chat) .ai-summary-response td {
     padding: 0.15em 0.25em;
@@ -181,15 +169,9 @@
   }
 }
 
-/* The chat uses smaller headings and lets wider tables scroll locally. */
+/* Analysis headings are shared; chat tables scroll locally. */
 #chat .ai-summary-response :is(h1, h2) {
-    font-size: 1.22rem;
-    line-height: 1.35;
-}
-
-#chat .ai-summary-response :is(h3, h4, h5, h6) {
-    font-size: 1.05rem;
-    line-height: 1.4;
+    font-size: var(--section-title-size);
 }
 
 #chat .ai-summary-response .analysis-table-scroll {
@@ -199,9 +181,9 @@
 }
 
 #chat .ai-summary-response table {
+    font-size: var(--table-text-size);
     table-layout: auto;
     max-width: none;
-    font-size: 0.9rem;
     line-height: 1.4;
 }
 
@@ -217,14 +199,6 @@
 }
 
 @media (max-width: 550px) {
-  #chat .ai-summary-response {
-    --ai-summary-font-size: 0.9rem;
-    --ai-summary-code-font-size: 0.78rem;
-    line-height: 1.55;
-  }
-  #chat .ai-summary-response :is(h1, h2) { font-size: 1.0625rem; }
-  #chat .ai-summary-response :is(h3, h4, h5, h6) { font-size: 0.975rem; }
-  #chat .ai-summary-response table { font-size: 0.8rem; }
   #chat .ai-summary-response [data-wide] table { min-width: 36rem; }
   #chat .ai-summary-response :is(th, td) { padding: 0.25rem 0.35rem; }
 }

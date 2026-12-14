@@ -564,10 +564,7 @@ class PageLayout:
                                     html.Span(
                                         "Review daily picks through portfolio signals, industry trends, fundamentals, and key risks.",
                                         className="page-sub-desc",
-                                        style={
-                                            "display": "block",
-                                            "color": "var(--text-color)",
-                                        },
+                                        style={"display": "block"},
                                     ),
                                 ],
                                 className="summary-report-toggle",

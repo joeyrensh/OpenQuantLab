@@ -19,7 +19,6 @@
   --value-bottom-line-width: 80%;
   --value-cell-inline-padding: 2px;
   --value-left-stripe-width: 3px;
-  --font-family-number: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -38,33 +37,35 @@
 
 /* Strategy pages use the same title hierarchy as Backtest and the Assistant. */
 #page-content .strategy-page-heading {
-  --strategy-heading-color: #1b2839;
-  --strategy-heading-muted: #526074;
   margin: 0 0 16px;
   padding: 18px 0 12px;
   border-bottom: 1px solid var(--gridcolor);
 }
 
-@media (prefers-color-scheme: dark) {
-  #page-content .strategy-page-heading {
-    --strategy-heading-color: #edf1f8;
-    --strategy-heading-muted: #afbed1;
-  }
-}
-
-#page-content .strategy-page-heading h1 {
-  margin: 2px 0 6px;
-  color: var(--strategy-heading-color);
-  font-size: 32px;
+#page-content :is(.strategy-page-heading, .settings-heading, .backtest-heading) h1 {
+  font-size: var(--page-title-size);
   font-weight: 700;
   line-height: 1.16;
   letter-spacing: -.025em;
 }
 
-#page-content .strategy-page-description {
+#page-content .strategy-page-heading h1 {
+  margin: 2px 0 6px;
+  color: var(--ui-title-color);
+}
+
+#page-content :is(
+  .strategy-page-description,
+  .settings-heading p,
+  .settings-section-heading p,
+  .backtest-heading > p,
+  .backtest-help,
+  .backtest-result-context,
+  .backtest-empty > p
+) {
   margin: 0;
-  color: var(--strategy-heading-muted);
-  font-size: 14px;
+  color: var(--ui-muted-color);
+  font-size: var(--page-description-size);
   line-height: 1.45;
 }
 
@@ -72,10 +73,6 @@
   #page-content .strategy-page-heading {
     margin-bottom: 12px;
     padding-top: 14px;
-  }
-
-  #page-content .strategy-page-heading h1 {
-    font-size: 26px;
   }
 }
 
@@ -552,6 +549,11 @@
   margin-top: 0;
 }
 
+/* Reserve the same inline space for the shared row count on every table card. */
+#page-content .page-sub-desc:has(~ .table_custom) {
+  padding-inline-end: calc(7 * var(--table-count-size));
+}
+
 #page-content .default-table {
   overflow: visible;
   border: 0;
@@ -561,6 +563,8 @@
 
 #page-content .default-table > div:first-child {
   color: var(--report-table-count-color);
+  font-size: var(--table-count-size);
+  line-height: 1;
   background: var(--background-color);
 }
 
@@ -633,8 +637,12 @@
   vertical-align: middle !important;
 }
 
-#page-content .default-table .dash-spreadsheet-inner th .column-header-name,
-#page-content .default-table .dash-spreadsheet-inner th .column-header-name * {
+#page-content .default-table .dash-spreadsheet-inner :is(.column-header-name, .dash-cell-value) {
+  font-size: var(--table-text-size);
+}
+
+#page-content .default-table .dash-spreadsheet-inner .column-header-name {
+  font-weight: 600 !important;
   color: inherit !important;
 }
 
@@ -721,8 +729,8 @@
 
 /* Settings workspace. Controls remain mounted when their section is hidden. */
 #page-content .page.settings-page {
-  --settings-title: #1b2839;
-  --settings-muted: #526074;
+  --settings-title: var(--ui-title-color);
+  --settings-muted: var(--ui-muted-color);
   --settings-link: #214f8a;
   --settings-primary: #24548d;
   --settings-line: color-mix(in srgb, var(--settings-muted) 25%, var(--background-color));
@@ -738,8 +746,6 @@
 
 @media (prefers-color-scheme: dark) {
   #page-content .page.settings-page {
-    --settings-title: #edf1f8;
-    --settings-muted: #b1bfd3;
     --settings-link: #a3c7ff;
     --settings-primary: #285486;
     --settings-tint: color-mix(in srgb, #7ea7e5 11%, var(--background-color));
@@ -753,17 +759,6 @@
 #page-content .settings-heading h1 {
   margin: 0 0 6px;
   color: var(--settings-title);
-  font-size: 32px;
-  font-weight: 700;
-  line-height: 1.16;
-  letter-spacing: -0.025em;
-}
-
-#page-content .settings-page :is(.settings-heading, .settings-section-heading) p {
-  margin: 0;
-  color: var(--settings-muted);
-  font-size: 14px;
-  line-height: 1.45;
 }
 
 #page-content .settings-workspace {
@@ -831,12 +826,12 @@
   border-bottom: 1px solid var(--settings-line);
 }
 
-#page-content .settings-section-heading h2 {
+#page-content :is(.settings-section-heading, .backtest-empty, .backtest-results-heading) h2 {
   margin: 0 0 4px;
-  color: var(--settings-title);
-  font-size: 22px;
+  color: var(--ui-title-color);
+  font-size: var(--panel-title-size);
   font-weight: 650;
-  letter-spacing: -0.015em;
+  letter-spacing: -.015em;
   line-height: 1.24;
 }
 
@@ -868,8 +863,8 @@
 #page-content .settings-page .weight-config-card .card-header .l1_label {
   color: var(--settings-title) !important;
   margin: 0;
-  font-size: 15px !important;
-  font-weight: 650 !important;
+  font-size: var(--section-title-size) !important;
+  font-weight: 600 !important;
   line-height: 1.3;
   letter-spacing: -0.01em;
 }
@@ -880,8 +875,8 @@
 
 #page-content .settings-page .weight-config-card .l2_label {
   color: var(--settings-title);
-  font-size: 14px;
-  font-weight: 500 !important;
+  font-size: var(--form-label-size);
+  font-weight: 600 !important;
   line-height: 1.35;
   white-space: normal !important;
   overflow: visible;
@@ -1012,7 +1007,7 @@
   padding: 5px 9px !important;
   border-color: var(--settings-line) !important;
   border-radius: 7px !important;
-  font-size: 15px !important;
+  font-size: var(--compact-input-size) !important;
   line-height: normal !important;
 }
 
@@ -1039,7 +1034,7 @@
   border-radius: 8px;
   color: var(--settings-title);
   background: var(--background-color);
-  font: 600 13px/1.2 var(--font-family);
+  font: 600 var(--action-font-size)/1.25 var(--font-family);
   letter-spacing: 0;
   text-transform: none;
   white-space: normal;
@@ -1135,10 +1130,6 @@
     margin-bottom: 11px;
   }
 
-  #page-content .settings-heading h1 {
-    font-size: 26px;
-  }
-
   #page-content .settings-workspace {
     display: block;
   }
@@ -1168,10 +1159,6 @@
     padding-bottom: 10px;
   }
 
-  #page-content .settings-section-heading h2 {
-    font-size: 19px;
-  }
-
   #page-content .settings-page .weight-config-card .card-header {
     padding-inline: 12px;
   }
@@ -1182,7 +1169,6 @@
 
   #page-content .settings-page :is(input.custom-grp-input, .custom-grp-input > .dash-input-element) {
     height: 44px !important;
-    font-size: 16px !important;
   }
 
   #page-content .settings-action-bar {
@@ -1592,8 +1578,8 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 }
 
 #page-content .page.backtest-page {
-  --bt-title: #1b2839;
-  --bt-muted: #526074;
+  --bt-title: var(--ui-title-color);
+  --bt-muted: var(--ui-muted-color);
   --bt-accent: #214f8a;
   --bt-primary: #175e4d;
   --bt-line: color-mix(in srgb, var(--bt-muted) 24%, var(--background-color));
@@ -1612,8 +1598,6 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 
 @media (prefers-color-scheme: dark) {
   #page-content .page.backtest-page {
-    --bt-title: #edf1f8;
-    --bt-muted: #afbed1;
     --bt-accent: #a3c7ff;
     --bt-primary: #215b4b;
     --bt-tint: color-mix(in srgb, #7ea7e5 10%, var(--background-color));
@@ -1626,17 +1610,6 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 #page-content .backtest-heading h1 {
   margin: 0 0 6px;
   color: var(--bt-title);
-  font-size: 32px;
-  font-weight: 700;
-  line-height: 1.16;
-  letter-spacing: -.025em;
-}
-
-#page-content .backtest-page :is(.backtest-heading > p, .backtest-help, .backtest-empty > p) {
-  margin: 0;
-  color: var(--bt-muted);
-  font-size: 14px;
-  line-height: 1.45;
 }
 
 .backtest-setup-grid {
@@ -1659,8 +1632,8 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 #page-content .backtest-panel-heading {
   margin: 0 0 12px;
   color: var(--bt-title);
-  font-size: 17px;
-  font-weight: 650;
+  font-size: var(--section-title-size);
+  font-weight: 600;
   letter-spacing: -.015em;
   line-height: 1.25;
 }
@@ -1682,9 +1655,9 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 #page-content .backtest-page :is(.backtest-input-grid legend, .backtest-date-control > label, .backtest-symbol-field > label) {
   margin: 0 0 5px;
   color: var(--bt-title);
-  font-size: 13px;
+  font-size: var(--form-label-size);
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.35;
 }
 
 #page-content .backtest-page #backtest-market {
@@ -1755,7 +1728,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   padding: 8px 11px !important;
   border-radius: 8px !important;
   color: var(--bt-title) !important;
-  font-size: 13px !important;
+  font-size: var(--form-label-size) !important;
   line-height: 1.3 !important;
 }
 
@@ -1782,7 +1755,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   border-radius: 8px;
   background: var(--bt-primary);
   color: #fff;
-  font: 650 14px/1.25 var(--font-family);
+  font: 600 var(--action-font-size)/1.25 var(--font-family);
   letter-spacing: normal;
   text-transform: none;
 }
@@ -1860,7 +1833,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   border: 1px solid var(--bt-line);
   border-radius: 7px;
   color: var(--bt-title);
-  font: 600 13px/1.2 var(--font-family);
+  font: 600 var(--action-font-size)/1.25 var(--font-family);
   letter-spacing: normal;
   text-transform: none;
   white-space: nowrap;
@@ -1904,16 +1877,6 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 .backtest-empty, .backtest-results { margin-top: 20px; }
 .backtest-results { scroll-margin-top: 78px; }
 #page-content .backtest-empty { box-shadow: none; }
-#page-content .backtest-empty h2,
-#page-content .backtest-results-heading h2 {
-  margin: 0 0 5px;
-  color: var(--bt-title);
-  font-size: 22px;
-  font-weight: 650;
-  line-height: 1.22;
-  letter-spacing: -.015em;
-}
-
 .backtest-empty-running,
 .backtest-setup-grid:has(.bt-run.running) ~ .backtest-empty .backtest-empty-ready { display: none; }
 .backtest-setup-grid:has(.bt-run.running) ~ .backtest-empty .backtest-empty-running { display: block; }
@@ -1926,6 +1889,8 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   gap: 8px 12px;
   margin-bottom: 12px;
 }
+
+.backtest-result-context { font-variant-numeric: tabular-nums; }
 
 .backtest-results-heading nav { display: flex; flex-wrap: wrap; gap: 5px; }
 
@@ -1982,16 +1947,8 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   cursor: pointer;
 }
 
-#page-content .backtest-table-card {
-  font-size: 1.3rem;
-  line-height: 1;
-}
-
-#page-content .backtest-table-card .page-sub-desc { padding-inline-end: 8em; }
-
 @media (max-width: 760px) {
   #page-content .page.backtest-page { padding-block: 16px 26px; }
-  #page-content .backtest-heading h1 { font-size: 26px; }
   .backtest-setup-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   #page-content .backtest-panel { padding: 12px; }
   #page-content .backtest-list-nav button { min-height: 44px; min-width: 44px; }
@@ -2005,7 +1962,6 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   body:has(:is(.backtest-page, .strategy-page-heading)) .header-menu-wrapper .all-tabs .navbar > .tab { padding-inline: 2px; }
   #page-content .backtest-page .bt-run { width: 100%; }
   .backtest-run-controls { flex-direction: column; align-items: stretch; gap: 8px; }
-  #page-content .backtest-table-card { font-size: 1.05rem; }
   #page-content .backtest-page .backtest-instruments { max-height: none; }
   #page-content .backtest-instruments table { table-layout: fixed; }
   #page-content .backtest-page .backtest-instruments table :is(th, td) { padding-inline: 4px !important; }
@@ -2056,9 +2012,9 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 
 .report-nav-header .report-nav-brand {
   color: var(--report-nav-text);
-  font-size: 14px;
+  font-size: var(--brand-font-size);
   font-weight: 700;
-  line-height: 1.2;
+  line-height: 20px;
   text-decoration: none;
   white-space: nowrap;
 }
@@ -2088,9 +2044,9 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   padding-inline: 12px;
   border-radius: 8px;
   color: var(--report-nav-accent);
-  font-size: 13px;
-  font-weight: 650;
-  line-height: 1.2;
+  font-size: var(--nav-switch-font-size);
+  font-weight: var(--nav-switch-weight);
+  line-height: 20px;
   text-decoration: none;
   white-space: nowrap;
 }
@@ -2161,7 +2117,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   padding: 0 11px;
   border-radius: 7px;
   color: var(--report-nav-muted);
-  font-size: 13px;
+  font-size: var(--nav-font-size);
   font-weight: 550;
 }
 
@@ -2171,7 +2127,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 }
 
 .report-nav-header .navbar > a.tab.active {
-  font-size: 17px;
+  font-size: var(--nav-active-font-size);
 }
 
 .report-nav-header .all-tabs .tab.active .menu-name {
@@ -2205,15 +2161,10 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 
   .report-nav-actions { gap: 2px; }
 
-  .report-nav-header :is(.report-nav-brand, .report-nav-assistant) {
-    font-size: 14px;
-    line-height: 20px;
-  }
-
   .report-nav-header .report-nav-assistant {
     padding-inline: 6px;
     color: var(--report-nav-muted);
-    font-weight: 550;
+    min-height: 32px;
   }
 
   .report-nav-header .report-nav-assistant:is(:hover, :focus-visible) {
@@ -2232,11 +2183,6 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   .report-nav-header .navbar > a.tab {
     height: 34px;
     padding-inline: 13px;
-    font-size: 12px;
-  }
-
-  .report-nav-header .navbar > a.tab.active {
-    font-size: 15px;
   }
 
   #main-page:has(> .report-nav-header) { --report-nav-mobile-offset: 72px; }
@@ -2277,38 +2223,42 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   display: none;
 }
 
+/* Use the title line as the anchor when a summary also contains a description. */
 #page-content :is(
-  .report-chart-toggle,
-  .summary-report-toggle,
-  .backtest-chart-card > summary,
+  .report-chart-toggle > .subtitle,
+  .summary-report-toggle > .subtitle,
+  .backtest-chart-card > summary > .subtitle,
   .settings-json > summary,
   .ai-summary-prompt-editor > summary
 )::before {
   position: absolute;
-  top: .5em;
-  left: 2px;
-  width: 7px;
-  height: 7px;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
-  transform: rotate(-45deg);
+  top: 50%;
+  inset-inline-start: 2px;
+  width: 10px;
+  height: 10px;
+  background: currentColor;
+  clip-path: polygon(20% 10%, 30% 0, 80% 50%, 30% 100%, 20% 90%, 60% 50%);
+  transform: translateY(-50%);
   content: "";
 }
 
-/* Center the marker on summaries with vertical padding or a nested heading. */
-#page-content :is(.settings-json, .backtest-chart-card) > summary::before {
-  top: 50%;
-  translate: 0 -50%;
+#page-content :is(
+  .report-chart-toggle > .subtitle,
+  .summary-report-toggle > .subtitle,
+  .backtest-chart-card > summary > .subtitle
+)::before {
+  top: .5lh;
+  inset-inline-start: -17px;
 }
 
 #page-content :is(
-  .report-chart-toggle[aria-expanded="true"],
-  .summary-report-details[open] > .summary-report-toggle,
-  .backtest-chart-card[open] > summary,
+  .report-chart-toggle[aria-expanded="true"] > .subtitle,
+  .summary-report-details[open] > .summary-report-toggle > .subtitle,
+  .backtest-chart-card[open] > summary > .subtitle,
   .settings-json[open] > summary,
   .ai-summary-prompt-editor[open] > summary
 )::before {
-  transform: translateY(-2px) rotate(45deg);
+  transform: translateY(-50%) rotate(90deg);
 }
 
 /* Pin the identifying column when it reaches the left edge, in its existing order. */

@@ -1328,7 +1328,10 @@ class BacktestPage:
                         html.Header(
                             [
                                 html.Div(
-                                    [html.H2("Results"), html.P(id="backtest-result-context", className="backtest-help")],
+                                    [
+                                        html.H2("Results"),
+                                        html.P(id="backtest-result-context", className="backtest-result-context"),
+                                    ],
                                 ),
                                 html.Nav(
                                     [

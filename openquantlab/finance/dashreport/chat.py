@@ -43,7 +43,8 @@ CHAT_ROUTER_PROMPT = FINANCE_ROOT / "conf/prompts/mobile_chat.md"
 CHAT_EVIDENCE_PROMPT = CHAT_ROUTER_PROMPT.with_name("mobile_chat_evidence.md")
 ASSETS = Path(__file__).with_name("mobile_chat")
 CHAT_ASSETS = {name: ASSETS / name for name in ("chat.css", "chat.js")}
-CHAT_ASSETS["ai_markdown.css"] = ASSETS.parent / "assets" / "ai_markdown.css"
+for shared_style in ("base.css", "ai_markdown.css"):
+    CHAT_ASSETS[shared_style] = ASSETS.parent / "assets" / shared_style
 MATHJAX_ASSETS = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/"
 READ = {
     "get_dashboard", "query_table", "get_chart", "get_settings", "list_views",

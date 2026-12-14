@@ -36,9 +36,8 @@
   --Dash-Fill-Interactive-Strong: var(--blue-line-color);
 
   /* 字体 */
-  --font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-family-number: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
-  --font-weight-number: 400;  
+  --font-weight-number: 400;
+  --plot-font-size: clamp(1.05rem, 2.5cqw, 1.5rem);
 }
 
 /* --- 深色主题 --- */
@@ -190,7 +189,7 @@ h1, h5, h6 {
 }
 
 h5 { font-size: 2rem; }
-h6 { font-size: 1.8rem; }
+h6 { font-size: var(--section-title-size); }
 
 .main-title {
   position: relative;
@@ -894,7 +893,7 @@ legend {
 }
 
 .chart-container .js-plotly-plot .plotly text{
-  font-size: clamp(1.05rem, 2.5cqw, 1.5rem) !important;
+  font-size: var(--plot-font-size) !important;
   font-weight: 300 !important;
   font-family: var(--font-family) !important;
 }
@@ -907,13 +906,13 @@ legend {
 #page-content .annual-return-metrics .annual-return-chip,
 #page-content .annual-return-metrics .annual-return-year-label,
 #page-content .annual-return-metrics .annual-return-metric-value {
-  font-size: clamp(1.05rem, 2.5cqw, 1.5rem) !important;
+  font-size: var(--plot-font-size) !important;
 }
 
 #page-content .chart-container .earnings-trend-select-overlay,
 /* Dash 3.x 专用选择器 · 旧版 React Select 的选项节点。 */
 #page-content .chart-container .earnings-trend-select-overlay .Select-option {
-  font-size: clamp(1.05rem, 2.5cqw, 1.5rem) !important;
+  font-size: var(--plot-font-size) !important;
   font-weight: 300 !important;
 }
 
@@ -922,7 +921,7 @@ legend {
 } */
 
 #backtest-kline-charts .plotly .hoverlayer text {
-  font-size: calc(clamp(1.05rem, 2.5cqw, 1.5rem) - 0.1rem) !important;
+  font-size: calc(var(--plot-font-size) - 0.1rem) !important;
 }
 
 #us-annual-return-light,
@@ -1858,7 +1857,12 @@ input[type="radio"]:checked::before {
 }
 
 /* --- 页面描述、配置与预览层 --- */
-.page-sub-desc { color: #6c757d; margin-bottom: 5px; font-size: 1.2rem;}
+.page-sub-desc {
+  color: var(--ui-muted-color);
+  margin-bottom: 5px;
+  font-size: var(--section-description-size);
+  line-height: 1.35;
+}
 .card-header-title { color: #212529; }
 .preview-header { color: #212529; }
 
@@ -1881,16 +1885,17 @@ input[type="radio"]:checked::before {
 
 /* --- AI分析按钮及大模型文本框面板 --- */
 .ai-analysis-panel {
-    --ai-summary-font-size: 1.3rem;
+    --analysis-text-size: 1.3rem;
+    --analysis-heading-size: 1.5rem;
+    --analysis-code-size: 1.15rem;
     --ai-summary-progress-font-size: 1.2rem;
-    --ai-summary-code-font-size: 1.15rem;
     position: relative;
     border: 1px solid var(--dash-table-border-color);
     padding: 6px 2px;
     min-height: 80px;
     background: transparent;
     color: var(--text-color);
-    font-size: var(--ai-summary-font-size);
+    font-size: var(--analysis-text-size);
     margin-bottom: 0px;
 }
 
@@ -1908,7 +1913,7 @@ input[type="radio"]:checked::before {
     background: transparent;
     color: var(--text-color) !important;
     font-family: var(--font-family);
-    font-size: var(--ai-summary-font-size);
+    font-size: var(--analysis-text-size);
     line-height: 1.25;
     margin-bottom: 0;
     outline: none;
@@ -1995,13 +2000,18 @@ input[type="radio"]:checked::before {
     background-color: var(--kpi-background);
     border-color: var(--gridcolor);
     color: var(--text-color);
-    font-size: var(--ai-summary-code-font-size);
+    font-size: var(--analysis-code-size);
 }
 
 
 #page-content .ai-summary-placeholder {
     font-weight: 300;
     line-height: 1;
+}
+
+/* Leave room for the top-right action when the display shows plain guidance. */
+#page-content .ai-summary-placeholder:not(:has(> *)) {
+    padding-inline-end: 11em;
 }
 
 #page-content .ai-summary-prompt-editor {
@@ -2035,7 +2045,7 @@ input[type="radio"]:checked::before {
     color: var(--text-color);
     cursor: pointer;
     font-family: var(--font-family);
-    font-size: var(--ai-summary-font-size);
+    font-size: var(--analysis-text-size);
     font-weight: 300;
     letter-spacing: normal !important;
     line-height: 1;
@@ -2067,7 +2077,7 @@ input[type="radio"]:checked::before {
     height: 38px !important;
     margin: 0 !important;
     padding: 0 14px !important;
-    font-size: var(--ai-summary-font-size);
+    font-size: var(--analysis-text-size);
     line-height: 38px;
     font-family: var(--font-family) !important;
     font-weight: 400;
@@ -2275,8 +2285,7 @@ input[type="radio"]:checked::before {
 }
 
 /* --- 中等屏幕设备 (1200px 断点范围) --- */
-@media (max-width: 1200px) and (min-width: 550px),
-       (max-device-width: 1200px) and (min-device-width: 550px) {
+@media (550px < width <= 1200px) {
   .page {
     width: 100% !important;
   }
@@ -2326,7 +2335,6 @@ input[type="radio"]:checked::before {
     margin-left: 25px;
     font-size: 1.4rem;
   }
-  h6 { font-size: 1.5rem; }
   
   .header-right-action  {
     top: 25px;
@@ -2352,8 +2360,7 @@ input[type="radio"]:checked::before {
 }
 
 /* --- 小屏幕移动设备群 (550px及以下断点范围) --- */
-@media (max-width: 550px),
-       (max-device-width: 550px) and (orientation: portrait) {
+@media (max-width: 550px) {
   body {
     font-size: 1.05rem;
   }
@@ -2572,7 +2579,6 @@ input[type="radio"]:checked::before {
   }
   
   h5 { font-size: 1.5rem; }
-  h6 { font-size: 1.5rem; }
   
   .main-title {
     width: 70%;
@@ -2639,9 +2645,10 @@ input[type="radio"]:checked::before {
   }
   
   .ai-analysis-panel {
-    --ai-summary-font-size: 1.05rem;
+    --analysis-text-size: 1.05rem;
+    --analysis-heading-size: 1.3rem;
+    --analysis-code-size: 0.95rem;
     --ai-summary-progress-font-size: 0.95rem;
-    --ai-summary-code-font-size: 0.95rem;
   }
 
   #page-content .ai-summary-editor {
@@ -2658,8 +2665,6 @@ input[type="radio"]:checked::before {
   }  
 
   .l2_label {font-size: 0.95rem;}
-
-  .page-sub-desc {font-size: 0.95rem;}
 }
 
 

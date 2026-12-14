@@ -1,20 +1,60 @@
-/* original style sheet */
-
-body {
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  /* background-color: #fafafa; */
-  font-size: 1.1rem;
-  /* line-height: 1.3; */
-  line-height: 1.0;
+/* Base typography shared by Dash and Strategy Assistant. */
+:root {
+  --font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, system-ui, sans-serif;
+  --font-family-number: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  --ui-title-color: #1b2839;
+  --ui-muted-color: #526074;
+  --page-title-size: 32px;
+  --compact-title-size: 26px;
+  --section-title-size: 18px;
+  --panel-title-size: 22px;
+  --auth-title-size: 20px;
+  --page-description-size: 14px;
+  --section-description-size: 12px;
+  --table-text-size: 12px;
+  --table-count-size: 13px;
+  --form-label-size: 13px;
+  --form-input-size: 16px;
+  --compact-input-size: 14px;
+  --action-font-size: 13px;
+  --brand-font-size: 14px;
+  --nav-switch-font-size: 13px;
+  --nav-switch-weight: 650;
+  --nav-font-size: 13px;
+  --nav-active-font-size: 17px;
+  --analysis-text-size: 15px;
+  --analysis-minor-title-size: 16px;
+  --analysis-code-size: 12px;
 }
 
-* {
-  box-sizing: border-box;
-  -moz-box-sizing: border-box;
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ui-title-color: #edf1f8;
+    --ui-muted-color: #afbed1;
+  }
 }
+
+@media (max-width: 550px) {
+  :root {
+    --page-title-size: 26px;
+    --compact-title-size: 22px;
+    --section-title-size: 15px;
+    --panel-title-size: 19px;
+    --section-description-size: 11px;
+    --table-text-size: 11px;
+    --table-count-size: 11px;
+    --compact-input-size: var(--form-input-size);
+    --nav-switch-font-size: 14px;
+    --nav-switch-weight: 550;
+    --nav-font-size: 12px;
+    --nav-active-font-size: 15px;
+    --analysis-text-size: 14px;
+    --analysis-minor-title-size: 14px;
+    --analysis-code-size: 11px;
+  }
+}
+
+/* Legacy report and print styles. */
 
 .page {
   position: relative;
@@ -65,10 +105,6 @@ body {
   }
 }
 
-p {
-  margin-bottom: 1rem;
-}
-
 .iframe {
   border: none;
 }
@@ -108,29 +144,26 @@ p.padded {
   color: #8496b8;
 }
 
-table {
-  width: 100%;
-}
-
-td {
+:where(html:not([data-strategy-assistant])) td {
   padding: 2px 0px;
 }
 
-tr:nth-child(even) {
+:where(html:not([data-strategy-assistant])) tr:nth-child(even) {
   background-color: #d7dbe1;
   -webkit-print-color-adjust: exact;
 }
 
-table.reversed tr:nth-child(odd) {
+:where(html:not([data-strategy-assistant])) table.reversed tr:nth-child(odd) {
   /* background-color: #d7dbe1; */
   -webkit-print-color-adjust: exact;
 }
 
-table.reversed tr:nth-child(even) {
+:where(html:not([data-strategy-assistant])) table.reversed tr:nth-child(even) {
   /* background-color: white; */
 }
 
-table {
+:where(html:not([data-strategy-assistant])) table {
+  width: 100%;
   font-size: 0.95rem;
   border-spacing: 0;
   border-collapse: collapse;
@@ -138,7 +171,7 @@ table {
   padding: 0;
 }
 
-table.tiny-header tr:first-child {
+:where(html:not([data-strategy-assistant])) table.tiny-header tr:first-child {
   font-size: 8px;
 }
 
@@ -148,30 +181,20 @@ table.tiny-header tr:first-child {
 padding-left: 20px;
 } */
 
-td,
-th {
+:where(html:not([data-strategy-assistant])) td,
+:where(html:not([data-strategy-assistant])) th {
   border: 0;
-}
-
-h1,
-h5,
-h6 {
-  margin: 0;
-}
-
-h6 {
-  font-size: 1.425rem;
 }
 
 h6.tiny-header {
   font-size: 10px;
 }
 
-li {
+:where(html:not([data-strategy-assistant])) li {
   padding-left: 10px;
 }
 
-a {
+:where(html:not([data-strategy-assistant])) a {
   color: black;
   cursor: pointer;
 }
