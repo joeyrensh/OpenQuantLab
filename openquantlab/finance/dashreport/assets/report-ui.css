@@ -35,14 +35,24 @@
 
 
 
-/* Strategy pages use the same title hierarchy as Backtest and the Assistant. */
+/* Keep the title at the same offset below the shared navigation on each report page. */
+#page-content {
+  --report-heading-top: 20px;
+}
+
+#page-content .page:is(.strategy-report-page, .backtest-page, .settings-page) {
+  margin-block-start: 0;
+  padding-block-start: var(--report-heading-top);
+}
+
 #page-content .strategy-page-heading {
   margin: 0 0 16px;
-  padding: 18px 0 12px;
+  padding-block-end: 12px;
   border-bottom: 1px solid var(--gridcolor);
 }
 
 #page-content :is(.strategy-page-heading, .settings-heading, .backtest-heading) h1 {
+  margin: 0 0 6px;
   font-size: var(--page-title-size);
   font-weight: 700;
   line-height: 1.16;
@@ -50,7 +60,6 @@
 }
 
 #page-content .strategy-page-heading h1 {
-  margin: 2px 0 6px;
   color: var(--ui-title-color);
 }
 
@@ -70,9 +79,12 @@
 }
 
 @media (max-width: 760px) {
+  #page-content {
+    --report-heading-top: 12px;
+  }
+
   #page-content .strategy-page-heading {
     margin-bottom: 12px;
-    padding-top: 14px;
   }
 }
 
@@ -741,7 +753,7 @@
   position: relative;
   top: auto;
   margin: 0 auto;
-  padding-block: 26px 36px;
+  padding-block-end: 36px;
   font-size: 1.4rem;
   line-height: 1.45;
 }
@@ -759,7 +771,7 @@
 }
 
 #page-content .settings-heading h1 {
-  margin: 0 0 6px;
+  align-self: start;
   color: var(--settings-title);
 }
 
@@ -1394,7 +1406,7 @@
 
 @media (max-width: 759px) {
   #page-content .page.settings-page {
-    padding-block: 13px calc(80px + env(safe-area-inset-bottom, 0px));
+    padding-block-end: calc(80px + env(safe-area-inset-bottom, 0px));
   }
 
   #page-content .settings-heading {
@@ -1861,7 +1873,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   position: relative;
   top: auto;
   margin: 0 auto;
-  padding-block: 26px 38px;
+  padding-block-end: 38px;
   color: var(--bt-title);
   font-size: 1.4rem;
   line-height: 1.45;
@@ -1879,7 +1891,6 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 
 .backtest-heading { margin-bottom: 22px; }
 #page-content .backtest-heading h1 {
-  margin: 0 0 6px;
   color: var(--bt-title);
 }
 
@@ -2219,7 +2230,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 }
 
 @media (max-width: 760px) {
-  #page-content .page.backtest-page { padding-block: 16px 26px; }
+  #page-content .page.backtest-page { padding-block-end: 26px; }
   .backtest-setup-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   #page-content .backtest-panel { padding: 12px; }
   #page-content .backtest-list-nav button { min-height: 44px; min-width: 44px; }

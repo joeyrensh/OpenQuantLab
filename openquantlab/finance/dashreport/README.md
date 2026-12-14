@@ -11,12 +11,13 @@ FastAPI 和 Uvicorn 运行，浏览器回调使用 WebSocket。
 python3.13 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r finance/requirements.txt
-export OPENQUANT_DASH_AUTH_DB="$HOME/.local/share/openquantlab-dash/auth.sqlite3"
 python -m finance.dashreport.accounts init-admin
 ```
 
-终端会提示输入两次 `superadmin` 的初始密码。已有本地账号库时，激活原环境并指向同一个
-数据库，然后启动完整 Dash 应用：
+终端会提示输入两次 `superadmin` 的初始密码。本地普通用户默认使用
+`$HOME/.local/share/openquantlab-dash/auth.sqlite3`。Linux 普通用户若已设置
+`XDG_DATA_HOME`，默认路径为 `$XDG_DATA_HOME/openquantlab-dash/auth.sqlite3`。
+已有本地账号库时，激活原环境，然后启动完整 Dash 应用：
 
 ```sh
 python -m uvicorn finance.dashreport.app:server --host 127.0.0.1 --port 8050
@@ -41,19 +42,21 @@ python -m uvicorn finance.dashreport.app:server --host 127.0.0.1 --port 8050
 cd /root/openquantlab
 conda activate dash_env
 python -m pip install -r finance/requirements.txt
-umask 077
-install -d -m 700 /var/lib/openquantlab-dash
-export OPENQUANT_DASH_AUTH_DB=/var/lib/openquantlab-dash/auth.sqlite3
 ```
 
-账号管理命令和 Dash 进程使用同一个 `OPENQUANT_DASH_AUTH_DB`。把路径加入现有服务的持久
-环境配置，确保重启和升级后仍使用原账号库。账号库保存在 Git 仓库之外，目录权限为
-`0700`，数据库文件权限为 `0600`。
+Linux 上以 root 运行时，Dash 和账号管理命令默认使用
+`/var/lib/openquantlab-dash/auth.sqlite3`，无需设置环境变量。初始化或迁移命令会创建
+目录和数据库。账号库保存在 Git 仓库之外，目录权限为 `0700`，数据库文件权限为 `0600`。
 
-`openquantlab-dash` 是固定的 Dash 状态目录名，与仓库的检出目录名无关。Linux 上以 root
-运行时默认使用上述路径，初始化或迁移命令会创建目录和数据库。部署时也可将
-`OPENQUANT_DASH_AUTH_DB` 指向自定义绝对路径，例如
-`/var/lib/openquantlab/dash/auth.sqlite3`。已有部署应继续使用现有账号库路径。
+使用自定义账号库时，在 Dash 服务的持久环境配置和执行账号管理命令的终端中设置同一个
+`OPENQUANT_DASH_AUTH_DB` 绝对路径。例如：
+
+```sh
+export OPENQUANT_DASH_AUTH_DB=/var/lib/openquantlab/dash/auth.sqlite3
+```
+
+账号库由 Dash 运行用户持有，初始化、迁移和重设密码时也使用该用户。已有部署应继续使用
+现有账号库路径。
 
 ### 初始化管理员
 
@@ -127,12 +130,12 @@ DASH_PYTHON="$(command -v python)" sh finance/mcp_service/install.sh PUBLIC_IPV4
 到期时间、启停或删除账号。到期时间按北京时间填写，留空表示长期有效。停用、改密、到期
 或删除后，相应的现有会话会失效。
 
-重设 `superadmin` 密码时，在服务器终端激活 Dash 使用的环境，并指向同一个数据库：
+重设 `superadmin` 密码时，在服务器终端激活 Dash 使用的环境。若服务使用自定义账号库
+路径，沿用前文的环境变量设置：
 
 ```sh
 cd /root/openquantlab
 conda activate dash_env
-export OPENQUANT_DASH_AUTH_DB=/var/lib/openquantlab-dash/auth.sqlite3
 python -m finance.dashreport.accounts reset-admin-password
 ```
 
