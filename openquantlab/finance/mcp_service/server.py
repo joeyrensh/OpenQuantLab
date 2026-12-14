@@ -408,13 +408,9 @@ def cron_is_running() -> bool:
 
 
 def backtest_is_running() -> bool:
-    from finance.dashreport import backtest_tasks
+    from finance.dashreport.backtest_tasks import any_backtest_running
 
-    if not backtest_tasks._DB.exists():
-        return False
-    with backtest_tasks.closing(backtest_tasks._connect()) as db:
-        active = db.execute("SELECT id FROM tasks WHERE status='running'").fetchone()
-    return active is not None and backtest_tasks.get_backtest_task(active["id"])["status"] == "running"
+    return any_backtest_running()
 
 
 @admin_server.tool(annotations=WRITE)
@@ -475,7 +471,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         check_run(run_id)
         result = ops.backtest_result(run_id)
         context = {"kind": "backtest", "market": result["market"],
-                   "date": result["date"], "symbols": result["s"]}
+                   "date": result["date"], "symbols": result["s"], "run_id": run_id}
         market = result["market"]
     else:
         ops.validate_view(view)

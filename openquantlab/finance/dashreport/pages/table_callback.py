@@ -44,9 +44,14 @@ def _analysis_running(task):
     return task and task["status"] in ("starting", "loading")
 
 
+def _selected_analysis_cell(task, selection):
+    # None means the panel just mounted. False means an explicit non-Name click.
+    return task["selection"] if selection is None and task else selection
+
+
 def _analysis_for_selection(task, selection):
-    if not task or not selection:
-        return task
+    if not task:
+        return None
     original = task["selection"]
     fields = ("page", "table", "symbol", "query_context")
     return task if all(original.get(field) == selection.get(field) for field in fields) else None
@@ -350,16 +355,16 @@ class TableCallback:
                 except (ValueError, IndexError):
                     return no_update
 
-                if not selected_cells or not virtual_data:
-                    return None
+                if not selected_cells:
+                    return no_update
 
                 cell = selected_cells[0]
                 if cell.get("column_id") != "NAME":
-                    return None
+                    return False
 
                 row_idx = cell.get("row")
-                if row_idx is None or row_idx >= len(virtual_data):
-                    return None
+                if not virtual_data or row_idx is None or not 0 <= row_idx < len(virtual_data):
+                    return no_update
 
                 row = virtual_data[row_idx]
                 cell_info = {
@@ -374,6 +379,7 @@ class TableCallback:
                     run_data = run_data if isinstance(run_data, dict) else {}
                     cell_info["query_context"] = {
                         "kind": "backtest",
+                        "run_id": run_data.get("run_id"),
                         "market": run_data.get("market") or triggered_id["page"],
                         # Prefer the exact universe from the completed run. The input field
                         # may have changed since the table was generated.
@@ -461,10 +467,12 @@ class TableCallback:
             Input(analysis_id("store_selected_cell_info", MATCH), "data"),
         )
         def render_analysis(task, selection):
-            if session_role() != "admin" or not (task or selection):
+            cell = _selected_analysis_cell(task, selection)
+            if session_role() != "admin":
                 return {"display": "none"}, ANALYSIS_PLACEHOLDER, "hide"
+            if not cell:
+                return {"display": "none"}, no_update, "hide"
 
-            cell = selection or task["selection"]
             is_trade_table = cell.get("table") == "trade"
             is_secondary_page = cell.get("page") in ("cn_dynamic", "us_dynamic")
             style = {
@@ -473,9 +481,16 @@ class TableCallback:
                 "marginBottom": "-20px" if is_secondary_page else "20px" if is_trade_table else "0px",
                 "top": "-20px" if (is_secondary_page or is_trade_table) else "0px",
             }
-            active_task = _analysis_for_selection(task, selection)
-            content = _render_ai_summary(active_task) if active_task else ANALYSIS_PLACEHOLDER
-            return style, content, "show" if _analysis_running(active_task) else "hide"
+            content = ANALYSIS_PLACEHOLDER
+            if task:
+                content = _render_ai_summary(task)
+                original_symbol = task["selection"].get("symbol")
+                if original_symbol and not _analysis_for_selection(task, cell):
+                    content.insert(0, html.Div(
+                        f"Previous analysis · {original_symbol}",
+                        className="ai-summary-stock-header",
+                    ))
+            return style, content, "show" if _analysis_running(task) else "hide"
 
         @callback(
             Output(analysis_id("global_btn_ai_summary", MATCH), "style"),
@@ -485,9 +500,10 @@ class TableCallback:
         )
         def show_analysis_button(task, selection, current_text):
             hide = {"display": "none"}
-            if session_role() != "admin" or not (task or selection) or _analysis_running(task):
+            cell = _selected_analysis_cell(task, selection)
+            if session_role() != "admin" or not cell or _analysis_running(task):
                 return hide
-            active_task = _analysis_for_selection(task, selection)
+            active_task = _analysis_for_selection(task, cell)
             if active_task and active_task["status"] == "success" and not (current_text or "").strip():
                 return hide
             return {"display": "inline-block", "cursor": "pointer"}
@@ -505,7 +521,7 @@ class TableCallback:
         async def start_ai(auto_clicks, cell_info, current_text, task):
             if session_role() != "admin" or _analysis_running(task) or not auto_clicks:
                 return
-            cell_info = cell_info or (task and task["selection"])
+            cell_info = _selected_analysis_cell(task, cell_info)
             if not cell_info:
                 return
 

@@ -488,9 +488,9 @@ def _load_backtest_universe(market, symbols, trade_date):
     return universe
 
 
-def _load_backtest_logs(market, symbols, cutoff_date=None, include_details=False):
+def _load_backtest_logs(market, symbols, cutoff_date=None, include_details=False, *, log_dir=None):
     """Load the completed run's open positions, trade events, and optional detail rows."""
-    stock_dir = FINANCE_ROOT / f"{market}stockinfo"
+    stock_dir = log_dir if log_dir is not None else FINANCE_ROOT / f"{market}stockinfo"
     symbol_set = set(symbols) if symbols is not None else None
 
     position_path = stock_dir / f"{market}_backtest_position_logs.csv"
@@ -791,10 +791,10 @@ def _date_key(value):
     return digits[:8] if len(digits) >= 8 else ""
 
 
-def _load_strategy_history(market, strategy_prefix, symbols=None, cutoff_date=None):
+def _load_strategy_history(market, strategy_prefix, symbols=None, cutoff_date=None, *, log_dir=None):
     """Load historical position PNL and matching buy/sell events for one strategy."""
     return load_strategy_history(
-        market, strategy_prefix, symbols=symbols, cutoff_date=cutoff_date
+        market, strategy_prefix, symbols=symbols, cutoff_date=cutoff_date, log_dir=log_dir
     )
 
 
@@ -819,7 +819,7 @@ def _strategy_prefixes(plan, market, page, is_backtest=False):
 
 
 def _industry_membership_difference_context(
-    market, selected_symbol, trade_date, plan, strategy_prefixes
+    market, selected_symbol, trade_date, plan, strategy_prefixes, *, backtest_logs=None
 ):
     """Subtract strategy BUY-event symbols from the selected symbol's mapped industry."""
     selected_symbol = str(selected_symbol or "").strip().upper()
@@ -893,11 +893,13 @@ def _industry_membership_difference_context(
         "Event definition: a symbol counts as opened only when its selected strategy trade log has at least one `type=buy` event inside the window. Current holdings and OPEN DATE are not used to infer past buy events.",
     ]
     for strategy_prefix in strategy_prefixes:
+        log_dir = backtest_logs if strategy_prefix == f"{market}_backtest" else None
         trades, _ = _load_strategy_history(
             market,
             strategy_prefix,
             symbols=sorted(members),
             cutoff_date=trade_date,
+            log_dir=log_dir,
         )
         if not trades.attrs.get("source_available", False):
             lines.append(
@@ -921,7 +923,7 @@ def _industry_membership_difference_context(
         opened = sorted(members & buy_symbols)
         lines.extend(
             [
-                f"Strategy source: {market}stockinfo/{strategy_prefix}_trade_logs.csv; "
+                f"Strategy source: {strategy_prefix}_trade_logs.csv; "
                 f"matching BUY rows={len(buy_rows)}, distinct industry members bought={len(opened)}.",
                 "Industry members with a BUY event in the window: "
                 + (", ".join(opened) if opened else "none"),
@@ -1182,6 +1184,8 @@ def _position_pnl_history_context(
     query="",
     history=None,
     universe_symbols=None,
+    *,
+    log_dir=None,
 ):
     """Separate open-snapshot PNL from closed-trade PNL and requested-window PNL movement."""
     current_positions = current_positions.copy()
@@ -1200,7 +1204,7 @@ def _position_pnl_history_context(
         symbols = universe_symbols or current_positions["SYMBOL"].dropna().tolist()
     if history is None:
         trades, details = _load_strategy_history(
-            market, strategy_prefix, symbols=symbols, cutoff_date=trade_date
+            market, strategy_prefix, symbols=symbols, cutoff_date=trade_date, log_dir=log_dir
         )
     else:
         trades, details = history
@@ -1466,6 +1470,8 @@ def _planned_strategy_context(
     is_backtest=False,
     backtest_symbols=None,
     base_snapshot_loaded=False,
+    *,
+    backtest_logs=None,
 ):
     """Load requested strategy snapshots/ledgers based on the validated plan."""
     requested = set(plan.get("data_sources", []))
@@ -1491,6 +1497,7 @@ def _planned_strategy_context(
     )
     for prefix in prefixes:
         is_backtest_source = prefix == f"{market}_backtest"
+        log_dir = backtest_logs if is_backtest_source else None
         needs_current_snapshot = wants_snapshot or (
             plan.get("operation") == "position_pnl"
             and "holdings_snapshot" in requested
@@ -1500,6 +1507,7 @@ def _planned_strategy_context(
                 market,
                 backtest_symbols if is_backtest and backtest_symbols else None,
                 cutoff_date=trade_date,
+                log_dir=log_dir,
             )
         elif not needs_current_snapshot:
             current_positions = pd.DataFrame()
@@ -1582,6 +1590,7 @@ def _planned_strategy_context(
                         if plan.get("symbol_scope") == "active_universe"
                         else None
                     ),
+                    log_dir=log_dir,
                 )
             )
             continue
@@ -1593,12 +1602,10 @@ def _planned_strategy_context(
         else:
             symbols = None
         trades, details = _load_strategy_history(
-            market, prefix, symbols=symbols, cutoff_date=trade_date
+            market, prefix, symbols=symbols, cutoff_date=trade_date, log_dir=log_dir
         )
-        source_label = (
-            f"{market}stockinfo/{prefix}_trade_logs.csv + "
-            f"{market}stockinfo/{prefix}_position_detail.csv"
-        )
+        source = "the selected backtest run" if log_dir is not None else f"{market}stockinfo"
+        source_label = f"{source}: {prefix}_trade_logs.csv + {prefix}_position_detail.csv"
         if not trades.attrs.get("source_available", False) and details.empty:
             contexts.append(f"Requested strategy history source is unavailable: {source_label}.")
             continue
@@ -2099,7 +2106,7 @@ def _holdings_context(
 
 
 def _backtest_context(
-    market, universe, trade_date, plan, top_n, selected_symbol, query, requested_date
+    market, universe, trade_date, plan, top_n, selected_symbol, query, requested_date, *, log_dir=None
 ):
     """Calculate price performance only within the selected backtest symbol list."""
     if universe.empty:
@@ -2111,6 +2118,7 @@ def _backtest_context(
         symbols,
         cutoff_date=trade_date,
         include_details=bool(selected_symbol),
+        log_dir=log_dir,
     )
     open_dates = (
         dict(zip(positions["SYMBOL"], positions["OPEN DATE"]))
@@ -2127,7 +2135,7 @@ def _backtest_context(
     lines = [
         f"Source: the Backtest page's selected symbol list ({len(symbols)} symbols; market={market.upper()}).",
         f"Requested backtest date: {requested_label}; local daily snapshot cutoff used: {trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}. Requested return window: {label}.",
-        f"Matching market files: {market}_backtest_position_logs.csv, {market}_backtest_position_detail.csv, and {market}_backtest_trade_logs.csv. They provide open-position PNL/OPEN DATE, daily position metrics, and buy/sell events.",
+        "The backtest log files provide open-position PNL/OPEN DATE, daily position metrics, and buy/sell events.",
         "The selected input list, current open positions, and historical trade events are separate datasets. Do not infer that every input symbol is currently held.",
     ]
     position_query = bool(
@@ -2722,8 +2730,7 @@ def run_custom_query(
         f"Resolve main/dynamic snapshots to data/{market}_stockdetail.csv or "
         f"data/{market}_dynamic_stockdetail.csv; their historical ledgers are "
         f"{market}stockinfo/{{prefix}}_position_detail.csv and {{prefix}}_trade_logs.csv. "
-        f"Backtest records use {market}_backtest_position_logs.csv, "
-        f"{market}_backtest_position_detail.csv, and {market}_backtest_trade_logs.csv. "
+        "When a backtest run is selected, use its own position and trade logs. "
         f"Industry membership has one current source only: {market}stockinfo/industry.csv; "
         "do not use historical industry snapshots. "
         f"Canonical rolling year = {trading_days_per_year()} trading sessions."
@@ -2788,6 +2795,13 @@ def run_custom_query(
     base_snapshot_loaded = False
     trade_date = "unavailable"
     try:
+        backtest_logs = None
+        if is_backtest and (run_id := query_context.get("run_id")) is not None:
+            from finance.dashreport.backtest_tasks import backtest_log_dir
+
+            backtest_logs = backtest_log_dir(run_id)
+            if not backtest_logs.is_dir():
+                raise ValueError("This run has no saved task-specific logs. Rerun the backtest to retrieve its logs.")
         trade_date = _latest_trade_date(
             market, query_context.get("date") if is_backtest else None
         )
@@ -2827,6 +2841,7 @@ def run_custom_query(
                     trade_date,
                     plan,
                     strategy_prefixes,
+                    backtest_logs=backtest_logs,
                 )
             else:
                 data_context = (
@@ -2861,10 +2876,11 @@ def run_custom_query(
                         selected_symbol,
                         query,
                         query_context.get("date"),
+                        log_dir=backtest_logs,
                     )
                 else:
                     positions, _, _ = _load_backtest_logs(
-                        market, backtest_symbols, cutoff_date=trade_date
+                        market, backtest_symbols, cutoff_date=trade_date, log_dir=backtest_logs
                     )
                     data_context = _industry_context_for_query(
                         market,
@@ -2950,6 +2966,7 @@ def run_custom_query(
                 is_backtest=is_backtest,
                 backtest_symbols=backtest_symbols,
                 base_snapshot_loaded=base_snapshot_loaded,
+                backtest_logs=backtest_logs,
             )
             if requested_context:
                 data_context = f"{data_context}\n\n{requested_context}".strip()

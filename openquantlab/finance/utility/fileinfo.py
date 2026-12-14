@@ -3,6 +3,7 @@
 import csv
 from datetime import date
 import os
+from pathlib import Path
 import re
 import unicodedata
 from finance import FINANCE_ROOT
@@ -37,7 +38,7 @@ class FileInfo:
     A股：cn
     """
 
-    def __init__(self, trade_date=None, market=None):
+    def __init__(self, trade_date=None, market=None, *, log_dir=None):
         # 市场编码
         decode_market = {
             "us_special": "us",
@@ -60,6 +61,7 @@ class FileInfo:
         )
         # stock目录
         self._file_path_dir = FINANCE_ROOT / f"{decode_market}stockinfo"
+        output_dir = self._file_path_dir if log_dir is None else Path(log_dir)
         # talib策略文件
         self._file_path_sta = (
             FINANCE_ROOT / f"{decode_market}strategy" / f"strategy_{trade_date}.csv"
@@ -69,17 +71,11 @@ class FileInfo:
             FINANCE_ROOT / f"{decode_market}stockinfo" / "industry.csv"
         )
         # 仓位日志文件
-        self._file_path_position = (
-            FINANCE_ROOT / f"{decode_market}stockinfo" / f"{market}_position_logs.csv"
-        )
+        self._file_path_position = output_dir / f"{market}_position_logs.csv"
         # 仓位明细文件
-        self._file_path_position_detail = (
-            FINANCE_ROOT / f"{decode_market}stockinfo" / f"{market}_position_detail.csv"
-        )
+        self._file_path_position_detail = output_dir / f"{market}_position_detail.csv"
         # 交易日志文件
-        self._file_path_trade = (
-            FINANCE_ROOT / f"{decode_market}stockinfo" / f"{market}_trade_logs.csv"
-        )
+        self._file_path_trade = output_dir / f"{market}_trade_logs.csv"
         # 固定追踪股票列表
         self._file_path_fixed_list = (
             FINANCE_ROOT / f"{decode_market}stockinfo" / "fixed_list.csv"
@@ -89,9 +85,7 @@ class FileInfo:
             FINANCE_ROOT / f"{decode_market}stockinfo" / "dynamic_list.csv"
         )
         # 每日现金和total asset记录
-        self._file_path_cash_asset = (
-            FINANCE_ROOT / f"{decode_market}stockinfo" / f"{market}_cash_asset.csv"
-        )
+        self._file_path_cash_asset = output_dir / f"{market}_cash_asset.csv"
         # 复权因子文件
         self._file_path_actions_history = (
             FINANCE_ROOT

@@ -63,6 +63,7 @@ class GlobalStrategy(bt.Strategy):
         return GlobalStrategy.STRATEGY_LEVELS.get(strategy_name, 3)
 
     params = (
+        ("log_dir", None),
         # MACD 参数 (Fast / Slow / Signal)
         ("macd_fast_period", 10),
         ("macd_slow_period", 20),
@@ -113,7 +114,7 @@ class GlobalStrategy(bt.Strategy):
     def start(self):
         trade_date = self.trade_date
         market = self.market
-        file = FileInfo(trade_date, market)
+        file = FileInfo(trade_date, market, log_dir=self.p.log_dir)
         """ 仓位文件地址 """
         self.file_path_position = file.get_file_path_position
         self.file_path_position_detail = file.get_file_path_position_detail

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""回测分析页面，支持后台单任务与页面刷新后的状态恢复。"""
+"""回测分析页面，支持按标签页恢复后台任务。"""
 
 import asyncio
 from contextlib import aclosing
@@ -114,13 +114,15 @@ def sort_symbols_by_sector_pe(symbol_list, market, date_str):
 
 
 # ---------- 耗时任务函数 ----------
-def run_bt_task(stock_list, date_str, market, *, on_progress=None):
+def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None):
     """Build the backtest result in the short-lived worker."""
     stock_list = sort_symbols_by_sector_pe(stock_list, market, date_str)
     if on_progress:
         on_progress(f"Backtest universe · {len(set(stock_list))} symbols · cutoff {date_str}")
-    pnl, c, tv = run_bt(stock_list, date_str, market, on_progress=on_progress)
-    tr, pos_detail_df = load_logs(stock_list, date_str, market)
+    pnl, c, tv = run_bt(
+        stock_list, date_str, market, on_progress=on_progress, log_dir=log_dir,
+    )
+    tr, pos_detail_df = load_logs(stock_list, date_str, market, log_dir=log_dir)
     if on_progress:
         observations = 0 if pnl is None else len(pnl)
         on_progress(
@@ -178,18 +180,15 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None):
 
 
 # ---------- 原有业务函数（保持不变）----------
-def run_bt(stocks, dt, m, *, on_progress=None):
+def run_bt(stocks, dt, m, *, on_progress=None, log_dir=None):
     return BacktraderExec(
-        f"{m}_backtest", dt, test=True, stocklist=stocks
+        f"{m}_backtest", dt, test=True, stocklist=stocks, log_dir=log_dir,
     ).run_strategy(on_progress=on_progress)
 
 
-def load_logs(stocks, dt, m):
-    f = FINANCE_ROOT / (
-        "cnstockinfo/cn_backtest_trade_logs.csv"
-        if m == "cn"
-        else "usstockinfo/us_backtest_trade_logs.csv"
-    )
+def load_logs(stocks, dt, m, *, log_dir=None):
+    log_paths = FileInfo(dt, f"{m}_backtest", log_dir=log_dir)
+    f = log_paths.get_file_path_trade
     logs = []
     if f.exists():
         df_logs = pd.read_csv(
@@ -256,11 +255,7 @@ def load_logs(stocks, dt, m):
         df_logs["pnl_ratio"] = np.where(df_logs["type"] == "Buy", calc_ratio, "-")
         logs = df_logs.to_dict("records")
     # 持仓明细
-    pos_path = FINANCE_ROOT / (
-        "cnstockinfo/cn_backtest_position_detail.csv"
-        if m == "cn"
-        else "usstockinfo/us_backtest_position_detail.csv"
-    )
+    pos_path = log_paths.get_file_path_position_detail
     if pos_path.exists():
         df_pos = pd.read_csv(
             pos_path, header=None, names=[f"col{i}" for i in range(1, 15)]
@@ -351,6 +346,50 @@ class BacktestPage:
         self.register_callbacks()
 
     def register_callbacks(self):
+        self.app.clientside_callback(
+            """
+            async function(_) {
+                const ownerKey = "backtest-tab-owner";
+                const newId = () => {
+                    const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+                    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+                };
+                const claim = id => new Promise((resolve, reject) => {
+                    // Hold the claim for the life of this document so copied tabs get a new ID.
+                    navigator.locks.request("openquantlab-backtest:" + id, {ifAvailable: true}, lock => {
+                        resolve(Boolean(lock));
+                        if (lock) return new Promise(() => {});
+                    }).catch(reject);
+                });
+
+                const savedId = sessionStorage.getItem(ownerKey);
+                let copied = false;
+                try {
+                    copied = Boolean(savedId && window.opener?.sessionStorage.getItem(ownerKey) === savedId);
+                } catch {
+                    // A cross-origin opener cannot share this tab's storage.
+                }
+                let id = !copied && savedId ? savedId : newId();
+                if (navigator.locks) {
+                    try {
+                        if (!(await claim(id))) {
+                            copied = true;
+                            id = newId();
+                            await claim(id);
+                        }
+                    } catch {
+                        // Some browser modes disable locks. The opener check still applies.
+                    }
+                }
+                sessionStorage.setItem(ownerKey, id);
+                return [id, copied ? true : window.dash_clientside.no_update];
+            }
+            """,
+            Output("backtest-tab-id", "data"),
+            Output("backtest-tab-task-id", "clear_data"),
+            Input("url", "id"),
+        )
+
         # ---------- 1. 初始化日期 ----------
         @callback(
             Output("backtest-date", "date"),
@@ -472,8 +511,7 @@ class BacktestPage:
             button_text = f"{start + 1}-{end} / {total}"
             return ",".join(current_stocks), next_page, button_text
 
-        # The local Store restores the selected run on page entry and starts
-        # one WebSocket stream when a new run ID is assigned.
+        # Resume the tab's run when the panel remounts or its task ID changes.
         @callback(
             Output("backtest-run", "disabled"),
             Output("backtest-run", "children"),
@@ -481,11 +519,12 @@ class BacktestPage:
             Output("backtest-progress", "style"),
             Output("backtest-status", "children"),
             Output("backtest-data", "data"),
-            Input("backtest-task-id", "modified_timestamp"),
-            State("backtest-task-id", "data"),
+            Input("backtest-tab-task-id", "modified_timestamp"),
+            Input("backtest-tab-id", "data"),
+            State("backtest-tab-task-id", "data"),
         )
-        async def watch_backtest(_modified, task_id):
-            if session_role() is None or not task_id:
+        async def watch_backtest(_modified, tab_id, task_id):
+            if not tab_id or session_role() is None or not task_id:
                 return
 
             button_class = "bt-run"
@@ -504,6 +543,7 @@ class BacktestPage:
 
                     result = task.get("result")
                     if status == "done" and result:
+                        result = {**result, "run_id": task_id}
                         message = html.Span("Backtest complete", className="backtest-status-success")
                     elif status == "failed":
                         message = html.Span(
@@ -515,17 +555,24 @@ class BacktestPage:
                     yield False, "Run Backtest", button_class, {"display": "none"}, message, result
 
         @callback(
-            Output("backtest-task-id", "data"),
+            Output("backtest-tab-task-id", "data"),
             Output("backtest-status", "children", allow_duplicate=True),
             Input("backtest-run", "n_clicks"),
             State("backtest-market", "value"),
             State("backtest-date", "date"),
             State("backtest-stocks", "value"),
+            State("backtest-tab-task-id", "data"),
+            State("backtest-tab-id", "data"),
+            State("backtest-run", "disabled"),
             prevent_initial_call=True,
         )
-        async def submit_backtest(n_clicks, market, date, stocks):
-            if session_role() is None or not n_clicks or not stocks:
+        async def submit_backtest(
+            n_clicks, market, date, stocks, previous_task_id, tab_id, is_running,
+        ):
+            if session_role() is None or not n_clicks or not stocks or is_running:
                 return no_update, no_update
+            if not tab_id:
+                return no_update, "This tab is still loading. Try again once it is ready."
             stock_list = [s.strip() for s in stocks.split(",") if s.strip()]
             if not stock_list:
                 return no_update, "Please enter valid stock codes"
@@ -534,9 +581,12 @@ class BacktestPage:
                 if date_str is None:
                     return no_update, f"No local price history is available for the {market.upper()} market."
                 symbols = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, stock_list)
-                task_id = await asyncio.to_thread(start_backtest_task, symbols, date_str, market)
+                task_id = await asyncio.to_thread(
+                    start_backtest_task, symbols, date_str, market,
+                    previous_task_id=previous_task_id, tab_id=tab_id,
+                )
                 if task_id is None:
-                    return no_update, "System is currently running backtest, please wait"
+                    return no_update, "Backtest capacity is busy. Wait for an active run to finish."
                 return task_id, "Backtest task submitted, running in background..."
             except Exception as exc:
                 print(f"Failed to submit task: {exc}")
@@ -1060,7 +1110,6 @@ class BacktestPage:
                             **{"aria-label": "Backtest in progress"},
                             style={"display": "none"},
                         ),
-                        dcc.Store(id="backtest-task-id", storage_type="local", data=None),
                     ],
                     className="backtest-panel backtest-setup",
                 ),

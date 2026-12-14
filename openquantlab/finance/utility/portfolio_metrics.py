@@ -35,9 +35,9 @@ def date_key(value):
     return digits[:8] if len(digits) >= 8 else ""
 
 
-def load_strategy_history(market, strategy_prefix, symbols=None, cutoff_date=None):
+def load_strategy_history(market, strategy_prefix, symbols=None, cutoff_date=None, *, log_dir=None):
     """Read one strategy's position detail and trade logs using the shared CSV schema."""
-    stock_dir = FINANCE_ROOT / f"{market}stockinfo"
+    stock_dir = log_dir if log_dir is not None else FINANCE_ROOT / f"{market}stockinfo"
     symbol_set = (
         {str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()}
         if symbols is not None

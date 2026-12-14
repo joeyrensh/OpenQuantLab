@@ -1,10 +1,11 @@
-"""Run the dashboard's single backtest in an on-demand Python process."""
+"""Run isolated backtests in on-demand Python processes."""
 
 import hashlib
 import json
 import os
 import pickle
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -23,6 +24,8 @@ from finance import FINANCE_ROOT
 
 
 _RESULT_TTL = 24 * 60 * 60
+_MAX_ACTIVE_TASKS = 2
+_TASK_ID = re.compile(r"[0-9a-f]{32}")
 _NAMESPACE = hashlib.sha256(str(FINANCE_ROOT.resolve()).encode()).hexdigest()[:16]
 _UID = os.getuid() if hasattr(os, "getuid") else "local"
 _TASK_DIR = Path(gettempdir()) / f"openquantlab-backtest-v1-{_UID}-{_NAMESPACE}"
@@ -67,36 +70,74 @@ def _record_lost_worker(db, task_id):
     )
 
 
-def start_backtest_task(stocks, date, market, *, configuration=None):
-    """Return the new task ID, or None if another backtest is still running."""
-    arguments = [stocks, date, market]
-    request = {"arguments": arguments, "configuration": configuration} if configuration else arguments
+def _ensure_tasks_table(db):
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            process_started REAL NOT NULL,
+            request TEXT,
+            error TEXT,
+            finished_at REAL
+        )
+        """
+    )
+
+
+def _active_tasks(db):
+    active = []
+    for task in db.execute("SELECT * FROM tasks WHERE status='running'").fetchall():
+        if _process_is_running(task):
+            active.append(task)
+        else:
+            _record_lost_worker(db, task["id"])
+    return active
+
+
+def any_backtest_running():
+    """Check every reservation, including when a different worker has exited."""
+    if not _DB.is_file():
+        return False
+    _prepare_storage()
+    with closing(_connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        _ensure_tasks_table(db)
+        return bool(_active_tasks(db))
+
+
+def backtest_log_dir(task_id):
+    """Resolve a run's artifact directory from its ID, never a client-supplied path."""
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
+        raise ValueError("A valid backtest task ID is required.")
+    return _TASK_DIR / task_id
+
+
+def _request_tab_id(task):
+    request = json.loads(task["request"] or "null")
+    return request.get("tab_id") if isinstance(request, dict) else None
+
+
+def start_backtest_task(
+    stocks, date, market, *, configuration=None, previous_task_id=None, tab_id=None
+):
+    """Reserve a run unless its tab is busy or the worker pool is full."""
+    request = {"arguments": [stocks, date, market], "configuration": configuration, "tab_id": tab_id}
     payload = json.dumps(request, allow_nan=False)
     _prepare_storage()
     process = None
     try:
         with closing(_connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS tasks (
-                    id TEXT PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    pid INTEGER NOT NULL,
-                    process_started REAL NOT NULL,
-                    request TEXT,
-                    error TEXT,
-                    finished_at REAL
-                )
-                """
-            )
-            running = db.execute(
-                "SELECT * FROM tasks WHERE status='running'"
-            ).fetchone()
-            if running is not None:
-                if _process_is_running(running):
-                    return None
-                _record_lost_worker(db, running["id"])
+            _ensure_tasks_table(db)
+            active = _active_tasks(db)
+            if len(active) >= _MAX_ACTIVE_TASKS or any(
+                task["id"] == previous_task_id
+                or (tab_id is not None and _request_tab_id(task) == tab_id)
+                for task in active
+            ):
+                return None
 
             for expired in db.execute(
                 "SELECT id FROM tasks WHERE finished_at < ?", (time() - _RESULT_TTL,)
@@ -107,6 +148,9 @@ def start_backtest_task(stocks, date, market, *, configuration=None):
                     (_TASK_DIR / f"{expired_id}.tmp").unlink(missing_ok=True)
                     (_TASK_DIR / f"{expired_id}.progress.json").unlink(missing_ok=True)
                     (_TASK_DIR / f"{expired_id}.progress.tmp").unlink(missing_ok=True)
+                    log_dir = backtest_log_dir(expired_id)
+                    if log_dir.exists():
+                        shutil.rmtree(log_dir)
                 except OSError:
                     continue
                 db.execute("DELETE FROM tasks WHERE id=?", (expired_id,))
@@ -136,7 +180,7 @@ def start_backtest_task(stocks, date, market, *, configuration=None):
 
 def get_backtest_task(task_id):
     """Return an owned task's status and load a completed result on demand."""
-    if not isinstance(task_id, str) or not re.fullmatch(r"[0-9a-f]{32}", task_id):
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
         return {}
     if not _DB.is_file():
         return {}
@@ -155,7 +199,8 @@ def get_backtest_task(task_id):
     if task["status"] == "done":
         try:
             with (_TASK_DIR / f"{task_id}.pkl").open("rb") as result:
-                return {"status": "done", "result": pickle.load(result)}
+                value = pickle.load(result)
+                return {"status": "done", "result": {**value, "run_id": task_id}}
         except (OSError, EOFError, pickle.UnpicklingError, ImportError):
             return {"status": "failed", "error": "The saved backtest result could not be read."}
     state = {"status": task["status"], "error": task["error"]}
@@ -172,7 +217,7 @@ def get_backtest_task(task_id):
 async def stream_backtest(task_id):
     from finance.utility.task_stream import stream_state
 
-    if not isinstance(task_id, str) or not re.fullmatch(r"[0-9a-f]{32}", task_id) or not _DB.is_file():
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id) or not _DB.is_file():
         yield {}
         return
     filenames = {_DB.name, f"{_DB.name}-wal", f"{task_id}.progress.json"}
@@ -216,8 +261,10 @@ def _run_worker(task_id):
     try:
         request = json.loads(task["request"])
         # Earlier requests store just the original positional arguments.
-        configuration = request["configuration"] if isinstance(request, dict) else None
-        arguments = request["arguments"] if configuration else request
+        configuration = request.get("configuration") if isinstance(request, dict) else None
+        arguments = request["arguments"] if isinstance(request, dict) else request
+        log_dir = backtest_log_dir(task_id)
+        log_dir.mkdir(mode=0o700, exist_ok=True)
         scope = nullcontext()
         if configuration:
             from finance.utility.toolkit import use_config_snapshot
@@ -227,7 +274,7 @@ def _run_worker(task_id):
         with scope:
             from finance.dashreport.pages.backtest_page import run_bt_task
 
-            outcome = run_bt_task(*arguments, on_progress=report_progress)
+            outcome = run_bt_task(*arguments, on_progress=report_progress, log_dir=log_dir)
         if configuration:
             outcome.update(
                 parameter_overrides=configuration["parameter_overrides"],
@@ -255,6 +302,6 @@ def _run_worker(task_id):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or not re.fullmatch(r"[0-9a-f]{32}", sys.argv[1]):
+    if len(sys.argv) != 2 or not _TASK_ID.fullmatch(sys.argv[1]):
         raise SystemExit("A valid backtest task ID is required.")
     _run_worker(sys.argv[1])

@@ -67,6 +67,8 @@ app.layout = html.Div(
         dcc.Store(id="current-theme", data="light"),
         dcc.Store(id="client-width", data=1440),
         dcc.Store(id="selected-symbols-store", storage_type="session"),
+        dcc.Store(id="backtest-tab-task-id", storage_type="session"),
+        dcc.Store(id="backtest-tab-id"),
         html.Main(
             id="login-page",
             className="dash-login",

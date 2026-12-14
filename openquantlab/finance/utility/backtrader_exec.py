@@ -4,6 +4,7 @@
 import progressbar
 from finance.utility.toolkit import ToolKit
 from datetime import datetime
+from pathlib import Path
 from time import monotonic
 import pandas as pd
 import sys
@@ -28,7 +29,6 @@ from finance.backtraderref.cnfixedamount import FixedAmount as cnFixedAmount
 from matplotlib import rcParams
 import matplotlib.colors as mcolors
 import numpy as np
-import os
 import pickle
 from finance import FINANCE_ROOT
 
@@ -58,11 +58,17 @@ class _SimulationProgress(bt.Analyzer):
 
 
 class BacktraderExec:
-    def __init__(self, market, trade_date, test=False, stocklist=[]):
+    def __init__(self, market, trade_date, test=False, stocklist=[], *, log_dir=None):
         self.market = market
         self.trade_date = trade_date
         self.test = test
         self.stocklist = stocklist
+        self.log_dir = None if log_dir is None else Path(log_dir)
+
+    @property
+    def _pnl_cache_path(self):
+        directory = self.log_dir if self.log_dir is not None else FINANCE_ROOT / "cache"
+        return directory / f"pnl_{self.market}_{self.trade_date}.pkl"
 
     def _get_bt_params(self) -> dict:
         """从 JSON 实时读取最新配置并平铺为 Backtrader params 字典"""
@@ -153,6 +159,8 @@ class BacktraderExec:
         cerebro = bt.Cerebro(stdstats=False, maxcpus=0)
 
         try:
+            if self.log_dir is not None:
+                self.log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             dynamic_params = self._get_bt_params()
             startup_cash_multiplier = dynamic_params.pop(
                 "_startup_cash_multiplier"
@@ -161,6 +169,7 @@ class BacktraderExec:
                 GlobalStrategy,
                 trade_date=self.trade_date,
                 market=self.market,
+                log_dir=self.log_dir,
                 **dynamic_params,
             )
             cerebro.addanalyzer(
@@ -257,11 +266,8 @@ class BacktraderExec:
             total_value = round(cerebro.broker.getvalue(), 2)
 
             # 写入 Pickle 缓存
-            cache_dir = FINANCE_ROOT / "cache"
-            os.makedirs(cache_dir, exist_ok=True)
-            cache_path = os.path.join(
-                cache_dir, f"pnl_{self.market}_{self.trade_date}.pkl"
-            )
+            cache_path = self._pnl_cache_path
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with open(cache_path, "wb") as f:
                     pickle.dump((pnl, cash, total_value), f)
@@ -641,9 +647,12 @@ class BacktraderExec:
             ax_chart.yaxis.set_major_formatter(fmt)
             ax_drawdown.yaxis.set_major_formatter(fmt)
             plt.subplots_adjust(left=0.075, right=0.94, top=1, bottom=0.07, wspace=0.1)
-            out_path = (
-                FINANCE_ROOT / f"dashreport/assets/images/{self.market}_tr_{theme}.svg"
+            image_dir = (
+                self.log_dir
+                if self.log_dir is not None
+                else FINANCE_ROOT / "dashreport/assets/images"
             )
+            out_path = image_dir / f"{self.market}_tr_{theme}.svg"
             # 在 plot_chart 函数的最后 savefig 之后：
             plt.savefig(
                 out_path,
@@ -674,10 +683,8 @@ class BacktraderExec:
 
     def exec_btstrategy(self, force_run=False):
         """执行器：优先读取缓存（当 force_run=False 且缓存存在），否则运行策略并生成缓存，最后调用绘图函数。返回 (cash, total_value)"""
-        cache_path = os.path.join(
-            FINANCE_ROOT / "cache", f"pnl_{self.market}_{self.trade_date}.pkl"
-        )
-        if (not force_run) and os.path.exists(cache_path):
+        cache_path = self._pnl_cache_path
+        if not force_run and cache_path.exists():
             try:
                 with open(cache_path, "rb") as f:
                     pnl, cash, total_value = pickle.load(f)
