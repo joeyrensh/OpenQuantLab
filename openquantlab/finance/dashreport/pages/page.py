@@ -17,5 +17,5 @@ class Page:
             app, prefix, show_charts=show_charts, show_tables=show_tables
         )
 
-    def get_layout(self):
-        return self.layout_obj.get_layout()
+    def get_layout(self, analysis_scope):
+        return self.layout_obj.get_layout(analysis_scope)

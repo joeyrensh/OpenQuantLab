@@ -19,7 +19,7 @@ from finance.utility.backtrader_exec import BacktraderExec
 from finance.utility.tickerinfo import TickerInfo
 from finance import FINANCE_ROOT
 from finance.utility.fileinfo import FileInfo
-from finance.dashreport.pages.common_prompt_presets import common_prompt_buttons
+from finance.dashreport.pages.analysis_panel import BACKTEST_ANALYSIS_SCOPE, build_analysis_panel
 from collections import defaultdict
 
 # ---------- 统一排序工具函数 ----------
@@ -1213,93 +1213,6 @@ class BacktestPage:
 
     def get_layout(self):
 
-        # 3. 构建 AI 分析文本框容器
-        ai_summary_section = html.Div(
-            id="ai_summary_wrapper",
-            style={
-                "position": "relative",
-                "display": "none",
-                "marginBottom": "20px",  # 与下方内容保持间距
-            },
-            children=[
-                # ─── 1. 独立动画层：绝对定位拉满，用 Flex 让转圈绝对居中 ───
-                html.Div(
-                    style={
-                        "position": "absolute",
-                        "top": 0,
-                        "left": 0,
-                        "right": 0,
-                        "bottom": 0,
-                        "display": "flex",
-                        "justifyContent": "center",
-                        "alignItems": "center",
-                        "zIndex": 20,
-                        "pointerEvents": "none",
-                    },
-                    children=[
-                        dcc.Loading(
-                            id="loading_ai_summary_wrapper",
-                            type="circle",
-                            color="var(--blue-line-color)",
-                            delay_hide=2000,
-                            parent_style={"display": "contents"},
-                            style={"position": "static", "transform": "none"},
-                            children=html.Div(id="ai_summary_loading_trigger"),
-                        ),
-                    ],
-                ),
-                dcc.Store(id="store_selected_cell_info", data=None),
-                dcc.Store(id="ai_is_loading", data=False),
-                dcc.Store(id="ai_summary_done", data=False),
-                # ─── 3. 富文本回复与独立的自定义 prompt 输入 ───
-                html.Div(
-                    id="ai_summary_container",
-                    className="ai-analysis-panel",
-                    style={
-                        "height": "auto",  # 随内容垂直自动扩展高度
-                        "whiteSpace": "pre-wrap",
-                        "width": "100%",
-                        "lineHeight": "1.6",
-                    },
-                    children=[
-                        html.Div(
-                            "Select a stock name to view its AI summary.",
-                            id="ai_summary_display",
-                            className="ai-summary-display ai-summary-placeholder",
-                        ),
-                        html.Div(
-                            html.Button(
-                                "AI Analysis",
-                                id="global_btn_ai_summary",
-                                className="ai-analysis-btn",
-                                style={
-                                    "display": "none",
-                                    "cursor": "pointer",
-                                },
-                            ),
-                            className="ai-summary-action-row",
-                        ),
-                        html.Details(
-                            [
-                                html.Summary("Custom prompt (optional)"),
-                                dcc.Textarea(
-                                    id="ai_summary_box",
-                                    value="",
-                                    placeholder="Type a custom prompt to override the default analysis.",
-                                    rows=1,
-                                    className="ai-summary-editor",
-                                ),
-                                html.Div(
-                                    common_prompt_buttons(),
-                                    className="ai-summary-prompt-presets",
-                                ),
-                            ],
-                            className="ai-summary-prompt-editor",
-                        ),
-                    ],
-                ),
-            ],
-        )
         return html.Div(
             [
                 dcc.Store(id="backtest-data", data=None),
@@ -1348,7 +1261,7 @@ class BacktestPage:
                         self.build_annual_return_card(),
                         self.build_kline_card(),
                         self.build_trade_log_card(),
-                        ai_summary_section,
+                        build_analysis_panel(BACKTEST_ANALYSIS_SCOPE, None),
                     ],
                     id="backtest-results",
                     className="backtest-results",

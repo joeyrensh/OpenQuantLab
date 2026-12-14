@@ -1,30 +1,37 @@
 /* Base typography shared by Dash and Strategy Assistant. */
 :root {
+  --font-size-unit: .1rem;
   --font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, system-ui, sans-serif;
   --font-family-number: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
   --ui-title-color: #1b2839;
   --ui-muted-color: #526074;
-  --page-title-size: 32px;
-  --compact-title-size: 26px;
-  --section-title-size: 18px;
-  --panel-title-size: 22px;
-  --auth-title-size: 20px;
-  --page-description-size: 14px;
-  --section-description-size: 12px;
-  --table-text-size: 12px;
-  --table-count-size: 13px;
-  --form-label-size: 13px;
-  --form-input-size: 16px;
-  --compact-input-size: 14px;
-  --action-font-size: 13px;
-  --brand-font-size: 14px;
-  --nav-switch-font-size: 13px;
+  --page-title-size: calc(32 * var(--font-size-unit));
+  --compact-title-size: calc(26 * var(--font-size-unit));
+  --section-title-size: calc(18 * var(--font-size-unit));
+  --panel-title-size: calc(22 * var(--font-size-unit));
+  --auth-title-size: calc(20 * var(--font-size-unit));
+  --page-description-size: calc(14 * var(--font-size-unit));
+  --section-description-size: calc(12 * var(--font-size-unit));
+  --table-text-size: calc(12 * var(--font-size-unit));
+  --dash-table-text-size: 1.3rem;
+  --table-count-size: calc(13 * var(--font-size-unit));
+  --form-label-size: calc(13 * var(--font-size-unit));
+  --form-input-size: calc(16 * var(--font-size-unit));
+  --compact-input-size: calc(14 * var(--font-size-unit));
+  --action-font-size: calc(13 * var(--font-size-unit));
+  --brand-font-size: calc(14 * var(--font-size-unit));
+  --nav-switch-font-size: calc(13 * var(--font-size-unit));
   --nav-switch-weight: 650;
-  --nav-font-size: 13px;
-  --nav-active-font-size: 17px;
-  --analysis-text-size: 15px;
-  --analysis-minor-title-size: 16px;
-  --analysis-code-size: 12px;
+  --nav-font-size: calc(13 * var(--font-size-unit));
+  --nav-active-font-size: calc(17 * var(--font-size-unit));
+  --analysis-text-size: calc(15 * var(--font-size-unit));
+  --analysis-minor-title-size: calc(16 * var(--font-size-unit));
+  --analysis-code-size: calc(12 * var(--font-size-unit));
+}
+
+/* Assistant uses the browser root size. Dash uses Skeleton’s 62.5% root. */
+:root[data-strategy-assistant] {
+  --font-size-unit: .0625rem;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -36,21 +43,22 @@
 
 @media (max-width: 550px) {
   :root {
-    --page-title-size: 26px;
-    --compact-title-size: 22px;
-    --section-title-size: 15px;
-    --panel-title-size: 19px;
-    --section-description-size: 11px;
-    --table-text-size: 11px;
-    --table-count-size: 11px;
+    --page-title-size: calc(26 * var(--font-size-unit));
+    --compact-title-size: calc(22 * var(--font-size-unit));
+    --section-title-size: calc(15 * var(--font-size-unit));
+    --panel-title-size: calc(19 * var(--font-size-unit));
+    --section-description-size: calc(11 * var(--font-size-unit));
+    --table-text-size: calc(11 * var(--font-size-unit));
+    --dash-table-text-size: 1.05rem;
+    --table-count-size: calc(11 * var(--font-size-unit));
     --compact-input-size: var(--form-input-size);
-    --nav-switch-font-size: 14px;
+    --nav-switch-font-size: calc(14 * var(--font-size-unit));
     --nav-switch-weight: 550;
-    --nav-font-size: 12px;
-    --nav-active-font-size: 15px;
-    --analysis-text-size: 14px;
-    --analysis-minor-title-size: 14px;
-    --analysis-code-size: 11px;
+    --nav-font-size: calc(12 * var(--font-size-unit));
+    --nav-active-font-size: calc(15 * var(--font-size-unit));
+    --analysis-text-size: calc(14 * var(--font-size-unit));
+    --analysis-minor-title-size: calc(14 * var(--font-size-unit));
+    --analysis-code-size: calc(11 * var(--font-size-unit));
   }
 }
 
@@ -172,7 +180,7 @@ p.padded {
 }
 
 :where(html:not([data-strategy-assistant])) table.tiny-header tr:first-child {
-  font-size: 8px;
+  font-size: 0.8rem;
 }
 
 /* .columns{ margin-left: 0 !important; } */
@@ -187,7 +195,7 @@ padding-left: 20px;
 }
 
 h6.tiny-header {
-  font-size: 10px;
+  font-size: 1rem;
 }
 
 :where(html:not([data-strategy-assistant])) li {
@@ -217,7 +225,7 @@ h6.tiny-header {
 .no-page {
   text-align: center;
   margin-top: 100px;
-  font-size: 22px;
+  font-size: 2.2rem;
   font-weight: bold;
 }
 

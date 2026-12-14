@@ -417,7 +417,6 @@ tr:nth-child(even) { background-color: #f0f0f0; }
 tr:nth-child(odd) { background-color: #fafafa; }
 table.reversed tr:nth-child(odd) { background-color: #f0f0f0; }
 table.reversed tr:nth-child(even) { background-color: #f0f0f0; }
-table.tiny-header tr:first-child { font-size: 8px; }
 
 /* --- Dash 表格特定覆盖配置 --- */
 .dash-spreadsheet-container {
@@ -502,7 +501,7 @@ table.tiny-header tr:first-child { font-size: 8px; }
 .dash-table-container .dash-spreadsheet-container .dash-spreadsheet-inner th.dash-filter input.dash-filter--case--sensitive {
   border-radius: 0px !important;
   border-width: 0px !important;
-  font-size: 0px !important;
+  font-size: 0 !important;
 }
 
 .dash-table-container .dash-spreadsheet-container .dash-spreadsheet-inner th.dash-filter input.dash-filter--case {

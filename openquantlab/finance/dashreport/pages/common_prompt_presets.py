@@ -22,12 +22,12 @@ def load_common_prompt_presets():
     ]
 
 
-def common_prompt_buttons():
+def common_prompt_buttons(scope):
     """Render clickable capsule buttons for the shared prompt preset list."""
     return [
         html.Button(
             preset["label"],
-            id={"type": "ai-summary-prompt-preset", "index": preset["value"]},
+            id={"type": "ai-summary-prompt-preset", "index": preset["value"], "scope": scope},
             n_clicks=0,
             type="button",
             className="ai-summary-prompt-chip",

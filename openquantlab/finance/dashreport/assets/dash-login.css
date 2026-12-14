@@ -41,7 +41,7 @@
 .dash-login-brand {
   margin: 0;
   color: var(--login-muted);
-  font-size: 13px;
+  font-size: 1.3rem;
   font-weight: 650;
 }
 
@@ -75,7 +75,7 @@
 .dash-login-intro {
   margin: 6px 0 18px;
   color: var(--login-muted);
-  font-size: 14px;
+  font-size: 1.4rem;
 }
 
 .dash-login-field {
@@ -138,7 +138,7 @@
 .dash-login #output-state {
   margin-top: 10px;
   color: var(--login-error);
-  font-size: 14px;
+  font-size: 1.4rem;
 }
 
 .dash-login #output-state:empty { display: none; }
@@ -148,7 +148,7 @@
   margin-top: auto;
   padding: 12px 0 max(16px, env(safe-area-inset-bottom));
   text-align: center;
-  font-size: 12px;
+  font-size: 1.2rem;
 }
 
 #login-page .dash-login-footer a {

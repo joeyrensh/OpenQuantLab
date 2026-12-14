@@ -8,6 +8,7 @@ from finance.dashreport.pages import settings
 from finance.dashreport.pages.page import Page as page_creater
 from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.pages.table_callback import TableCallback
+from finance.dashreport.pages.analysis_panel import analysis_task_stores
 from finance.dashreport.pages.kpi_callback import KpiCallback
 from finance.dashreport.pages.backtest_page import BacktestPage
 from finance.dashreport.asgi import make_server, register_login, session_role
@@ -59,6 +60,7 @@ app.index_string = """
 app.layout = html.Div(
     children=[
         dcc.Location(id="url", refresh=False),
+        *analysis_task_stores(),
         dcc.Store(id="auth-checked", data=False),  # 标记是否已检查登录
         # 用于触发客户端事件
         html.Button(id="client-event", style={"display": "none"}),
@@ -230,45 +232,6 @@ app.clientside_callback(
     ],
 )
 
-# 重定位AI summary text box
-app.clientside_callback(
-    """
-    function(wrapper_style) {
-        if (wrapper_style && wrapper_style.display === "block") {
-            requestAnimationFrame(function() {
-                requestAnimationFrame(function() {
-                    var element = document.getElementById("ai_summary_wrapper");
-                    if (!element) return;
-
-                    var rect = element.getBoundingClientRect();
-                    var windowHeight = window.innerHeight || document.documentElement.clientHeight;
-
-                    var isFullyVisible = (rect.top >= 0) && (rect.bottom <= windowHeight + 10);
-
-                    if (isFullyVisible) {
-                        return;
-                    }
-
-                    var scrollTop = window.pageYOffset || document.documentElement.scrollTop;
-                    var elementAbsoluteBottom = rect.bottom + scrollTop;
-                    
-                    var targetScrollTop = elementAbsoluteBottom - windowHeight + 20;
-
-                    window.scrollTo({
-                        top: targetScrollTop,
-                        behavior: "smooth"
-                    });
-                });
-            });
-        }
-        return window.dash_clientside.no_update;
-    }
-    """,
-    Output("ai_summary_wrapper", "id"),
-    Input("ai_summary_wrapper", "style"),
-    prevent_initial_call=True,
-)
-
 # IOS端 Hover自动清除机制
 # app.clientside_callback(
 #     """
@@ -364,7 +327,7 @@ def update_page_content(pathname, authenticated):
                 "industry_profit",
             ],
             show_tables=["category", "detail", "cn_etf", "detail_short"],
-        ).get_layout()
+        ).get_layout("overview")
     elif pathname == "/dash-financial-report/a-share":
         return page_creater(
             app,
@@ -380,7 +343,7 @@ def update_page_content(pathname, authenticated):
                 "industry_profit",
             ],
             show_tables=["category", "detail", "cn_etf", "detail_short"],
-        ).get_layout()
+        ).get_layout("a-share")
     elif pathname == "/dash-financial-report/us-stock":
         return page_creater(
             app,
@@ -396,7 +359,7 @@ def update_page_content(pathname, authenticated):
                 "industry_profit",
             ],
             show_tables=["category", "detail", "detail_short"],
-        ).get_layout()
+        ).get_layout("us-stock")
     elif pathname == "/dash-financial-report/backtest":
         return backtestpage.get_layout()
     elif pathname == "/dash-financial-report/a-picks":
@@ -414,7 +377,7 @@ def update_page_content(pathname, authenticated):
             ],
             # show_tables=["category", "detail"],
             show_tables=["detail"],
-        ).get_layout()
+        ).get_layout("a-picks")
     elif pathname == "/dash-financial-report/us-picks":
         return page_creater(
             app,
@@ -430,7 +393,7 @@ def update_page_content(pathname, authenticated):
             ],
             # show_tables=["category", "detail"],
             show_tables=["detail"],
-        ).get_layout()
+        ).get_layout("us-picks")
     elif pathname == "/dash-financial-report/settings":
         return settings.create_layout(app)
     elif pathname == "/dash-financial-report/full-view":
@@ -449,7 +412,7 @@ def update_page_content(pathname, authenticated):
                     "industry_profit",
                 ],
                 show_tables=["category", "detail", "cn_etf", "detail_short"],
-            ).get_layout(),
+            ).get_layout("full-view:cn"),
             page_creater(
                 app,
                 "us",
@@ -464,7 +427,7 @@ def update_page_content(pathname, authenticated):
                     "industry_profit",
                 ],
                 show_tables=["category", "detail", "detail_short"],
-            ).get_layout(),
+            ).get_layout("full-view:us"),
             settings.create_layout(app),
         ]
     else:
@@ -483,7 +446,7 @@ def update_page_content(pathname, authenticated):
                     "industry_profit",
                 ],
                 show_tables=["category", "detail", "cn_etf", "detail_short"],
-            ).get_layout(),
+            ).get_layout("a-share"),
         )
 
 

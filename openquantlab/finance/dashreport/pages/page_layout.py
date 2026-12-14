@@ -6,7 +6,7 @@ import pandas as pd
 from finance import FINANCE_ROOT
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.data_loader import ReportDataLoader
-from finance.dashreport.pages.common_prompt_presets import common_prompt_buttons
+from finance.dashreport.pages.analysis_panel import build_analysis_panel
 
 
 STRATEGY_PAGE_HEADINGS = {
@@ -607,7 +607,7 @@ class PageLayout:
             ],
         )
 
-    def get_layout(self):
+    def get_layout(self, analysis_scope):
         kpi_section = self.build_kpi_section()
 
         # 1. 固定独占一行的图表
@@ -644,102 +644,11 @@ class PageLayout:
             card = self.build_table_card(t, is_last=(i == len(self.show_tables) - 1))
             table_cards_dict[t] = card
 
-        # 3. 构建 AI 分析文本框容器
-        ai_summary_section = html.Div(
-            id="ai_summary_wrapper",
-            style={
-                "position": "relative",
-                "display": "none",
-            },
-            children=[
-                # ─── 1. 独立动画层：绝对定位拉满，用 Flex 让转圈绝对居中 ───
-                html.Div(
-                    style={
-                        "position": "absolute",
-                        "top": 0,
-                        "left": 0,
-                        "right": 0,
-                        "bottom": 0,
-                        "display": "flex",
-                        "justifyContent": "center",
-                        "alignItems": "center",
-                        "zIndex": 20,
-                        "pointerEvents": "none",
-                    },
-                    children=[
-                        dcc.Loading(
-                            id="loading_ai_summary_wrapper",
-                            type="circle",
-                            color="var(--blue-line-color)",
-                            delay_hide=2000,
-                            parent_style={"display": "contents"},
-                            style={"position": "static", "transform": "none"},
-                            children=html.Div(id="ai_summary_loading_trigger"),
-                        ),
-                    ],
-                ),
-                dcc.Store(id="store_selected_cell_info", data=None),
-                dcc.Store(id="ai_is_loading", data=False),
-                dcc.Store(id="ai_summary_done", data=False),
-                # ─── 2. 富文本回复与独立的自定义 prompt 输入 ───
-                html.Div(
-                    id="ai_summary_container",
-                    className="ai-analysis-panel",
-                    style={
-                        "height": "auto",  # 随内容垂直自动扩展高度
-                        "whiteSpace": "pre-wrap",
-                        "width": "100%",
-                        "lineHeight": "1.6",
-                    },
-                    children=[
-                        html.Div(
-                            "Select a stock name to view its AI summary.",
-                            id="ai_summary_display",
-                            className="ai-summary-display ai-summary-placeholder",
-                        ),
-                        html.Div(
-                            html.Button(
-                                "AI Analysis",
-                                id="global_btn_ai_summary",
-                                type="button",
-                                className="ai-analysis-btn",
-                                style={"display": "none", "cursor": "pointer"},
-                            ),
-                            className="ai-summary-action-row",
-                        ),
-                        html.Details(
-                            [
-                                html.Summary("Custom prompt (optional)"),
-                                dcc.Textarea(
-                                    id="ai_summary_box",
-                                    value="",
-                                    placeholder="Type a custom prompt to override the default analysis.",
-                                    rows=1,
-                                    className="ai-summary-editor",
-                                ),
-                                html.Div(
-                                    common_prompt_buttons(),
-                                    className="ai-summary-prompt-presets",
-                                ),
-                            ],
-                            className="ai-summary-prompt-editor",
-                        ),
-                    ],
-                ),
-            ],
-        )
-
         # 4. 核心：动态组装 sub_page 内部的组件流
         # 基础卡片流（KPI + 收益率）
         sub_page_children = [kpi_section, annual_return_card] + dynamic_half_rows
 
         # 遍历原始 show_tables 列表，保证 category, detail 等完全按照你原定的顺序插入
-        last_table_type = self.show_tables[-1] if self.show_tables else None
-        if last_table_type == "detail" and self.prefix not in (
-            "cn_dynamic",
-            "us_dynamic",
-        ):
-            ai_summary_section.style.update({"marginBottom": "20px"})
         for t in self.show_tables:
             if t in table_cards_dict:
                 # 放入当前表格卡片
@@ -747,7 +656,7 @@ class PageLayout:
 
                 # 【核心逻辑】只要当前渲染的是 detail 表格，紧接着就把 AI 文本框插在它后面
                 if t == "detail":
-                    sub_page_children.append(ai_summary_section)
+                    sub_page_children.append(build_analysis_panel(analysis_scope, self.prefix))
 
         report_panel = self.build_dynamic_report_panel()
         if report_panel is not None:

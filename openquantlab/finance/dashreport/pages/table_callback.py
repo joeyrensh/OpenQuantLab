@@ -26,6 +26,7 @@ from finance.dashreport.asgi import session_role
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
+from finance.dashreport.pages.analysis_panel import ANALYSIS_PLACEHOLDER, analysis_id
 from finance.dashreport.pages.common_prompt_presets import common_prompt_for_value
 from finance.utility.llm_client import (
     get_llm_settings,
@@ -37,6 +38,18 @@ from finance.utility.custom_query import run_custom_query
 
 AI_SNAPSHOT_INTERVAL = 0.25
 AI_TIMEOUT_SECONDS = 242
+
+
+def _analysis_running(task):
+    return task and task["status"] in ("starting", "loading")
+
+
+def _analysis_for_selection(task, selection):
+    if not task or not selection:
+        return task
+    original = task["selection"]
+    fields = ("page", "table", "symbol", "query_context")
+    return task if all(original.get(field) == selection.get(field) for field in fields) else None
 
 
 def _markdown_component(text):
@@ -126,17 +139,36 @@ class TableCallback:
         if self._callback_registered:
             return
 
+        # Dash applies intermediate WebSocket outputs without scheduling dependent
+        # callbacks. Read the current snapshot locally while this panel is mounted.
+        app.clientside_callback(
+            """
+            function(tick, task, visible) {
+                return task && task !== visible ? task : window.dash_clientside.no_update;
+            }
+            """,
+            Output(analysis_id("analysis-visible", MATCH), "data"),
+            Input(analysis_id("analysis-refresh", MATCH), "n_intervals"),
+            State(analysis_id("analysis-task", MATCH), "data"),
+            State(analysis_id("analysis-visible", MATCH), "data"),
+        )
+
         @callback(
-            Output("ai_summary_box", "value", allow_duplicate=True),
-            Input({"type": "ai-summary-prompt-preset", "index": ALL}, "n_clicks"),
+            Output(analysis_id("ai_summary_box", MATCH), "value"),
+            Input({"type": "ai-summary-prompt-preset", "index": ALL, "scope": MATCH}, "n_clicks"),
+            Input(analysis_id("analysis-visible", MATCH), "data"),
+            State(analysis_id("ai_summary_box", MATCH), "value"),
             prevent_initial_call=True,
         )
-        def apply_common_prompt_preset(_clicks):
-            triggered_id = ctx.triggered_id
-            if not isinstance(triggered_id, dict):
+        def update_analysis_prompt(clicks, task, current_text):
+            triggered = ctx.triggered_id
+            if triggered is None:
                 return no_update
-            prompt = common_prompt_for_value(triggered_id.get("index"))
-            return prompt if prompt else no_update
+            if triggered["type"] == "analysis-visible":
+                return "" if task and current_text and current_text.strip() == task["prompt"] else no_update
+            if not any(clicks or []):
+                return no_update
+            return common_prompt_for_value(triggered["index"]) or no_update
 
         @callback(
             Output(
@@ -277,7 +309,7 @@ class TableCallback:
             )
 
             @callback(
-                Output("store_selected_cell_info", "data", allow_duplicate=True),
+                Output(analysis_id("store_selected_cell_info", MATCH), "data", allow_duplicate=True),
                 Input(
                     {"type": "auto-table", "page": ALL, "table": table_type},
                     "selected_cells",
@@ -287,7 +319,8 @@ class TableCallback:
                     {"type": "auto-table", "page": ALL, "table": table_type},
                     "derived_viewport_data",
                 ),
-                State("ai_is_loading", "data"),
+                State(analysis_id("analysis-market", MATCH), "data"),
+                State(analysis_id("analysis-task", MATCH), "data"),
                 *backtest_states,
                 prevent_initial_call=True,
                 compress_payload=True,
@@ -297,14 +330,19 @@ class TableCallback:
                 all_selected_list,
                 all_table_id_list,
                 all_virtual_data,
-                is_loading,
+                market,
+                task,
                 *backtest_state,
             ):
-                if is_loading or not ctx.triggered_id:
+                triggered_id = ctx.triggered_id
+                if (
+                    not isinstance(triggered_id, dict)
+                    or (market is not None and triggered_id["page"] != market)
+                    or _analysis_running(task)
+                ):
                     return no_update
 
                 # 物理下标单点切片，绝不全量循环
-                triggered_id = ctx.triggered_id
                 try:
                     idx = all_table_id_list.index(triggered_id)
                     selected_cells = all_selected_list[idx]
@@ -348,172 +386,127 @@ class TableCallback:
 
         app.clientside_callback(
             """
-            function(value) {
-                function scheduleResize() {
-                    window.requestAnimationFrame(function() {
-                        window.requestAnimationFrame(window._resizeAiSummaryEditor);
-                    });
-                }
-
-                if (!window._resizeAiSummaryEditor) {
-                    window._resizeAiSummaryEditor = function() {
-                        const editor = document.getElementById("ai_summary_box");
-                        if (!editor) return;
-
-                        editor.style.height = "auto";
-                        editor.style.height = Math.max(editor.scrollHeight, 28) + "px";
-                    };
-                }
-
-                const editor = document.getElementById("ai_summary_box");
+            function(value, id) {
+                const editor = document.getElementById(JSON.stringify({scope: id.scope, type: id.type}));
                 if (!editor) return window.dash_clientside.no_update;
 
-                if (window.ResizeObserver) {
-                    if (!window._aiSummaryResizeObserver) {
-                        window._aiSummaryResizeObserver = new ResizeObserver(function(entries) {
-                            const width = entries[0].contentRect.width;
-                            const lastWidth = window._aiSummaryEditorWidth;
-                            window._aiSummaryEditorWidth = width;
-
-                            // Ignore height-only changes caused by this resize operation.
-                            if (lastWidth === undefined || Math.abs(width - lastWidth) > 0.5) {
-                                scheduleResize();
-                            }
-                        });
-                    }
-
-                    if (window._aiSummaryObservedEditor !== editor) {
-                        window._aiSummaryResizeObserver.disconnect();
-                        window._aiSummaryResizeObserver.observe(editor);
-                        window._aiSummaryObservedEditor = editor;
-                        window._aiSummaryEditorWidth = editor.getBoundingClientRect().width;
-                    }
+                const resize = node => {
+                    if (!node.offsetWidth) return;
+                    node.style.height = "auto";
+                    node.style.height = Math.max(node.scrollHeight, 28) + "px";
+                };
+                if (window.ResizeObserver && !window._analysisEditorObserver) {
+                    const widths = new WeakMap();
+                    window._analysisEditorObserver = new ResizeObserver(entries => {
+                        for (const {target, contentRect} of entries) {
+                            if (widths.get(target) === contentRect.width) continue;
+                            widths.set(target, contentRect.width);
+                            requestAnimationFrame(() => resize(target));
+                        }
+                    });
+                    window._analysisEditors = new Set();
                 }
-
-                if (!window._aiSummaryResizeBound) {
-                    window._aiSummaryResizeBound = true;
-                    window.addEventListener("resize", scheduleResize);
-                    if (window.visualViewport) {
-                        window.visualViewport.addEventListener("resize", scheduleResize);
+                if (window._analysisEditorObserver) {
+                    const observer = window._analysisEditorObserver;
+                    const editors = window._analysisEditors;
+                    for (const node of editors) {
+                        if (node.isConnected) continue;
+                        observer.unobserve(node);
+                        editors.delete(node);
                     }
+                    observer.observe(editor);
+                    editors.add(editor);
                 }
-
-                scheduleResize();
+                requestAnimationFrame(() => resize(editor));
                 return window.dash_clientside.no_update;
             }
             """,
-            Output("ai_summary_box", "style"),
-            Input("ai_summary_box", "value"),
+            Output(analysis_id("ai_summary_box", MATCH), "style"),
+            Input(analysis_id("ai_summary_box", MATCH), "value"),
+            State(analysis_id("ai_summary_box", MATCH), "id"),
+        )
+
+        app.clientside_callback(
+            """
+            function(style, selection, id) {
+                const node = document.getElementById(JSON.stringify({scope: id.scope, type: id.type}));
+                if (!node) return window.dash_clientside.no_update;
+                window._analysisScrollState ??= new WeakMap();
+                const key = style?.display === "block" ? (selection?.symbol ?? "") : null;
+                if (window._analysisScrollState.get(node) !== key) {
+                    window._analysisScrollState.set(node, key);
+                    if (key !== null) {
+                        requestAnimationFrame(() => {
+                            if (node.isConnected) {
+                                node.scrollIntoView({block: "nearest", behavior: "smooth"});
+                            }
+                        });
+                    }
+                }
+                return window.dash_clientside.no_update;
+            }
+            """,
+            Output(analysis_id("ai_summary_wrapper", MATCH), "id"),
+            Input(analysis_id("ai_summary_wrapper", MATCH), "style"),
+            Input(analysis_id("store_selected_cell_info", MATCH), "data"),
+            State(analysis_id("ai_summary_wrapper", MATCH), "id"),
             prevent_initial_call=True,
         )
 
         @callback(
-            Output("ai_summary_wrapper", "style"),
-            Output("global_btn_ai_summary", "style"),  # 控制 AI 按钮显隐
-            Output("ai_summary_done", "data"),
-            Input("store_selected_cell_info", "data"),
-            Input("ai_is_loading", "data"),
-            State("ai_summary_done", "data"),
-            prevent_initial_call=True,
+            Output(analysis_id("ai_summary_wrapper", MATCH), "style"),
+            Output(analysis_id("ai_summary_display", MATCH), "children"),
+            Output(analysis_id("loading_ai_summary_wrapper", MATCH), "display"),
+            Input(analysis_id("analysis-visible", MATCH), "data"),
+            Input(analysis_id("store_selected_cell_info", MATCH), "data"),
         )
-        def toggle_ai_summary_section(cell_info, is_loading, ai_summary_done):
-            page = (
-                cell_info.get("page", "").lower() if isinstance(cell_info, dict) else ""
-            )
-            table = (
-                cell_info.get("table", "").lower()
-                if isinstance(cell_info, dict)
-                else ""
-            )
+        def render_analysis(task, selection):
+            if session_role() != "admin" or not (task or selection):
+                return {"display": "none"}, ANALYSIS_PLACEHOLDER, "hide"
 
-            is_main_page = page in ["cn", "us"]
-            is_trade_table = table == "trade"
-            is_secondary_page = page in ["cn_dynamic", "us_dynamic"]
-
-            margin_bottom = (
-                "-20px"
-                if is_secondary_page
-                else "0px"
-                if is_main_page and not is_trade_table
-                else "20px"
-            )
-            margin_top = "-20px" if (is_secondary_page or is_trade_table) else "0px"
-            hide_wrapper = {
-                "display": "none",
-                "marginBottom": margin_bottom,
-                "top": margin_top,
-            }
-            show_wrapper = {
+            cell = selection or task["selection"]
+            is_trade_table = cell.get("table") == "trade"
+            is_secondary_page = cell.get("page") in ("cn_dynamic", "us_dynamic")
+            style = {
                 "position": "relative",
                 "display": "block",
-                "marginBottom": margin_bottom,
-                "top": margin_top,
+                "marginBottom": "-20px" if is_secondary_page else "20px" if is_trade_table else "0px",
+                "top": "-20px" if (is_secondary_page or is_trade_table) else "0px",
             }
-
-            hide_btn = {"display": "none"}
-            show_btn = {"display": "inline-block", "cursor": "pointer"}
-
-            if ctx.triggered and ctx.triggered_id == "store_selected_cell_info":
-                ai_summary_done = False
-
-            # 权限和加载状态
-            if session_role() != "admin":
-                return hide_wrapper, hide_btn, ai_summary_done
-            if is_loading:
-                return show_wrapper, hide_btn, ai_summary_done
-
-            # 若摘要已完成（done=True），则隐藏按钮；否则正常显示
-            if ai_summary_done:
-                return show_wrapper, hide_btn, ai_summary_done
-
-            if cell_info is None:
-                return hide_wrapper, hide_btn, ai_summary_done
-
-            return show_wrapper, show_btn, ai_summary_done
+            active_task = _analysis_for_selection(task, selection)
+            content = _render_ai_summary(active_task) if active_task else ANALYSIS_PLACEHOLDER
+            return style, content, "show" if _analysis_running(active_task) else "hide"
 
         @callback(
-            Output("global_btn_ai_summary", "style", allow_duplicate=True),
-            Input("ai_summary_box", "value"),
-            Input("ai_summary_done", "data"),
-            Input("ai_is_loading", "data"),
-            State("store_selected_cell_info", "data"),
-            prevent_initial_call=True,
+            Output(analysis_id("global_btn_ai_summary", MATCH), "style"),
+            Input(analysis_id("analysis-visible", MATCH), "data"),
+            Input(analysis_id("store_selected_cell_info", MATCH), "data"),
+            Input(analysis_id("ai_summary_box", MATCH), "value"),
         )
-        def show_ai_button_for_edited_prompt(
-            current_text, ai_summary_done, is_loading, cell_info
-        ):
-            hide_btn = {"display": "none"}
-            show_btn = {"display": "inline-block", "cursor": "pointer"}
-
-            if session_role() != "admin" or not cell_info or is_loading:
-                return hide_btn
-
-            # The textarea now holds only a user-entered prompt, never the AI response.
-            return (
-                show_btn
-                if not ai_summary_done or (current_text or "").strip()
-                else hide_btn
-            )
+        def show_analysis_button(task, selection, current_text):
+            hide = {"display": "none"}
+            if session_role() != "admin" or not (task or selection) or _analysis_running(task):
+                return hide
+            active_task = _analysis_for_selection(task, selection)
+            if active_task and active_task["status"] == "success" and not (current_text or "").strip():
+                return hide
+            return {"display": "inline-block", "cursor": "pointer"}
 
         @callback(
-            Output("ai_summary_display", "children", allow_duplicate=True),
-            Output("ai_summary_box", "value", allow_duplicate=True),
-            Output("ai_summary_loading_trigger", "children", allow_duplicate=True),
-            Output("ai_is_loading", "data", allow_duplicate=True),
-            Output("ai_summary_done", "data", allow_duplicate=True),
-            Input("global_btn_ai_summary", "n_clicks"),
-            State("store_selected_cell_info", "data"),
-            State("ai_summary_box", "value"),
-            State("ai_is_loading", "data"),
+            Output(analysis_id("analysis-task", MATCH), "data"),
+            Input(analysis_id("global_btn_ai_summary", MATCH), "n_clicks"),
+            State(analysis_id("store_selected_cell_info", MATCH), "data"),
+            State(analysis_id("ai_summary_box", MATCH), "value"),
+            State(analysis_id("analysis-task", MATCH), "data"),
             prevent_initial_call=True,
             compress_payload=True,
             compress_threshold=5_000,
         )
-        async def start_ai(auto_clicks, cell_info, current_text, is_loading):
-            if session_role() != "admin" or is_loading or not auto_clicks:
+        async def start_ai(auto_clicks, cell_info, current_text, task):
+            if session_role() != "admin" or _analysis_running(task) or not auto_clicks:
                 return
+            cell_info = cell_info or (task and task["selection"])
             if not cell_info:
-                yield html.Div("No valid cell selected"), "", None, False, False
                 return
 
             edited_text = (current_text or "").strip()
@@ -604,7 +597,8 @@ class TableCallback:
 
                 send({"status": "success", "body": answer, "stock_analysis": not is_custom_query})
 
-            yield None, "", None, True, False
+            task_context = {"selection": cell_info, "prompt": edited_text}
+            yield {**task_context, "status": "starting"}
             threading.Thread(target=llm_worker, name="dash-ai-stream", daemon=True).start()
             try:
                 async with asyncio.timeout(AI_TIMEOUT_SECONDS):
@@ -618,13 +612,15 @@ class TableCallback:
                                 file=sys.stderr,
                                 flush=True,
                             )
+                        yield {**task_context, **snapshot}
                         if snapshot["status"] == "success":
-                            yield _render_ai_summary(snapshot), no_update, None, False, True
                             return
-                        yield _render_ai_summary(snapshot), no_update, no_update, no_update, no_update
             except TimeoutError:
-                timeout = {"body": "⚠️ Analysis timed out; please check and try again."}
-                yield _render_ai_summary(timeout), no_update, None, False, False
+                yield {
+                    **task_context,
+                    "status": "timeout",
+                    "body": "⚠️ Analysis timed out; please check and try again.",
+                }
             finally:
                 stopped.set()
 

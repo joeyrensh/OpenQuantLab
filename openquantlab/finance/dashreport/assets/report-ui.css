@@ -638,7 +638,7 @@
 }
 
 #page-content .default-table .dash-spreadsheet-inner :is(.column-header-name, .dash-cell-value) {
-  font-size: var(--table-text-size);
+  font-size: var(--dash-table-text-size);
 }
 
 #page-content .default-table .dash-spreadsheet-inner .column-header-name {
@@ -740,7 +740,7 @@
   top: auto;
   margin: 0 auto;
   padding-block: 26px 36px;
-  font-size: 14px;
+  font-size: 1.4rem;
   line-height: 1.45;
 }
 
@@ -922,7 +922,7 @@
   border-radius: 5px;
   color: var(--settings-link);
   background: var(--settings-tint);
-  font: 600 13px/1.35 var(--font-family-number);
+  font: 600 1.3rem/1.35 var(--font-family-number);
   text-align: right;
   white-space: nowrap;
 }
@@ -955,7 +955,7 @@
 
 #page-content .settings-page .weight-slider-primary :is(.dash-slider-mark, .rc-slider-mark-text) {
   color: var(--settings-muted);
-  font-size: 11px !important;
+  font-size: 1.1rem !important;
   font-weight: 500;
 }
 
@@ -1077,7 +1077,7 @@
   border-radius: 7px;
   background: var(--settings-tint);
   color: var(--settings-title);
-  font-size: 13px;
+  font-size: 1.3rem;
   overflow-wrap: anywhere;
 }
 
@@ -1109,7 +1109,7 @@
   margin: 0 0 12px;
   padding: 10px;
   border: 1px solid var(--settings-line);
-  font: 12px/1.5 var(--font-family-number);
+  font: 1.2rem/1.5 var(--font-family-number);
   font-family: var(--font-family-number) !important;
   resize: vertical;
   scrollbar-width: auto !important;
@@ -1592,7 +1592,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   margin: 0 auto;
   padding-block: 26px 38px;
   color: var(--bt-title);
-  font-size: 14px;
+  font-size: 1.4rem;
   line-height: 1.45;
 }
 
@@ -1681,7 +1681,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   border: 1px solid transparent;
   border-radius: 5px;
   color: var(--bt-muted);
-  font-size: 13px;
+  font-size: 1.3rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -1737,7 +1737,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   background: var(--background-color);
 }
 
-#page-content .backtest-symbol-field .backtest-help { margin-top: 5px; font-size: 13px; }
+#page-content .backtest-symbol-field .backtest-help { margin-top: 5px; font-size: 1.3rem; }
 
 .backtest-run-controls {
   display: flex;
@@ -1769,7 +1769,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   gap: 7px;
   min-width: 0;
   color: var(--bt-muted);
-  font-size: 13px;
+  font-size: 1.3rem;
 }
 
 .backtest-status-dot {
@@ -1840,7 +1840,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
 }
 
 #page-content .backtest-list-nav button:first-child,
-#page-content .backtest-list-nav button:last-child { font-size: 22px; }
+#page-content .backtest-list-nav button:last-child { font-size: 2.2rem; }
 #page-content .backtest-list-nav button:hover { border-color: var(--bt-accent); color: var(--bt-accent); }
 
 #page-content .backtest-page .backtest-instruments {
@@ -1861,7 +1861,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   padding: 6px 8px !important;
   border-right: 0 !important;
   border-bottom: 1px solid var(--bt-line) !important;
-  font-size: 12px !important;
+  font-size: 1.2rem !important;
   white-space: nowrap !important;
 }
 
@@ -1872,7 +1872,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   font-weight: 650 !important;
 }
 
-#page-content .backtest-selection .backtest-help { margin-top: 8px; font-size: 13px; }
+#page-content .backtest-selection .backtest-help { margin-top: 8px; font-size: 1.3rem; }
 
 .backtest-empty, .backtest-results { margin-top: 20px; }
 .backtest-results { scroll-margin-top: 78px; }
@@ -1902,7 +1902,7 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   border: 1px solid var(--bt-line);
   border-radius: 7px;
   color: var(--bt-accent);
-  font-size: 13px;
+  font-size: 1.3rem;
   font-weight: 600;
   text-decoration: none;
 }
@@ -1926,10 +1926,10 @@ body:has(:is(.backtest-page, .strategy-page-heading)) #main-page > .page:has(.he
   background: var(--bt-tint);
 }
 
-.backtest-metric span { color: var(--bt-muted); font-size: 13px; }
+.backtest-metric span { color: var(--bt-muted); font-size: 1.3rem; }
 .backtest-metric strong {
   color: var(--bt-title);
-  font-size: clamp(15px, 2vw, 23px);
+  font-size: clamp(1.5rem, 2vw, 2.3rem);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
