@@ -1,6 +1,10 @@
 from dash import html
 from dash import dcc
 import re
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
+from functools import lru_cache
+from xml.etree import ElementTree
 from dash import dash_table
 from datetime import datetime, timedelta
 from dash.dash_table.Format import Format, Scheme, Trim
@@ -128,6 +132,44 @@ def check_value_type(value):
     # 如果不是上述两种情况，则直接返回原字符串
     else:
         return value, "text"
+
+
+@lru_cache(maxsize=256)
+def _wide_industry_trend(source):
+    """Widen the stored 300×120 sparkline without scaling its lines or markers."""
+    prefix = "data:image/svg+xml;base64,"
+    if not source.startswith(prefix):
+        return None
+    try:
+        svg = ElementTree.fromstring(b64decode(source[len(prefix):], validate=True))
+    except (Base64Error, ElementTree.ParseError):
+        return None
+    if svg.tag != "{http://www.w3.org/2000/svg}svg" or svg.get("viewBox") != "0 0 300 120":
+        return None
+
+    def expand_x(value):
+        return f"{float(value) * 1.5:.3f}"
+
+    # The exported paths and point lists use comma-separated x,y coordinates.
+    svg.set("width", "450")
+    svg.set("viewBox", "0 0 450 120")
+    try:
+        for element in svg.iter():
+            for attr in ("d", "points"):
+                if attr in element.attrib:
+                    element.set(attr, re.sub(
+                        r"-?[0-9]+(?:\.[0-9]+)?(?=,)",
+                        lambda match: expand_x(match.group()),
+                        element.attrib[attr],
+                    ))
+            for attr in ("x", "x1", "x2", "cx"):
+                if attr in element.attrib:
+                    element.set(attr, expand_x(element.attrib[attr]))
+            if element.tag.endswith("}rect") and "width" in element.attrib:
+                element.set("width", expand_x(element.attrib["width"]))
+    except ValueError:
+        return None
+    return prefix + b64encode(ElementTree.tostring(svg, encoding="utf-8")).decode("ascii")
 
 
 def _numeric_label_width_em(values, value_format="ratio", precision=2):
@@ -756,7 +798,13 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
 
             if value_type == "img":
                 img_style = "max-width: 150px; max-height: 40px;"
-                row[key] = f'<img src="{new_value}" style="{img_style}" />'
+                image = f'<img src="{new_value}" style="{img_style}" />'
+                if key == "PROFIT TREND" and (wide := _wide_industry_trend(new_value)):
+                    image = (
+                        f'<picture><source media="(width > 550px)" srcset="{wide}" />'
+                        f'{image}</picture>'
+                    )
+                row[key] = image
             elif value_type == "richtext":
                 row[key] = f"{new_value}"
             else:
