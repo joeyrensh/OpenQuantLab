@@ -1,116 +1,244 @@
-"""Shared ASGI setup and signed Dash login for the production and local apps."""
+"""Shared ASGI setup and Dash accounts for the production and local apps."""
 
-import configparser
 import os
+from collections import OrderedDict, deque
 from contextvars import ContextVar
+from threading import Lock
+from time import monotonic, time
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 from dotenv import dotenv_values
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from itsdangerous import BadSignature, URLSafeTimedSerializer
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import HTTPConnection
-from werkzeug.security import check_password_hash
 
 from finance import FINANCE_ROOT
+from finance.dashreport.accounts import AccountStore, SESSION_SECONDS
 
-_SESSION_SECONDS = 24 * 60 * 60
 _COOKIE = "openquantlab_session"
-_SECRET = os.getenv("OPENQUANT_DASH_SECRET_KEY") or os.urandom(32)
-_SIGNER = URLSafeTimedSerializer(_SECRET, salt="openquantlab-dash-session")
 _session = ContextVar("openquantlab_dash_session", default=None)
 _LOGIN_PATH = "/dash-financial-report/_session"
+_USERS_PATH = "/dash-financial-report/_users"
+_NO_STORE = {"Cache-Control": "no-store"}
 
 
-def _read_session(cookie):
-    if cookie:
-        try:
-            return _SIGNER.loads(cookie, max_age=_SESSION_SECONDS)
-        except BadSignature:
-            pass
-    return {}
+def session_claims():
+    context = _session.get()
+    return context[0].session(context[1]) if context else {}
 
 
 def session_role():
-    return _read_session(_session.get()).get("role")
+    return session_claims().get("role")
+
+
+def same_origin(connection):
+    try:
+        origin = urlsplit(connection.headers.get("origin", ""))
+    except ValueError:
+        return False
+    scheme = "https" if connection.scope["scheme"] in {"https", "wss"} else "http"
+    return origin.scheme == scheme and origin.netloc == connection.headers.get("host")
+
+
+class LoginAttempts:
+    def __init__(self):
+        self.lock = Lock()
+        self.clients = OrderedDict()
+
+    def allow(self, client):
+        now = monotonic()
+        with self.lock:
+            times = self.clients.setdefault(client, deque())
+            self.clients.move_to_end(client)
+            if len(self.clients) > 4096:
+                self.clients.popitem(last=False)
+            while times and times[0] <= now - 60:
+                times.popleft()
+            if len(times) >= 10:
+                return False
+            times.append(now)
+            return True
 
 
 class DashSessionMiddleware:
-    """Carry the signed cookie into callbacks entered through HTTP or WebSocket."""
+    """Validate the current account at each Dash WebSocket callback boundary."""
 
-    def __init__(self, app):
+    def __init__(self, app, accounts):
         self.app = app
+        self.accounts = accounts
 
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
         connection = HTTPConnection(scope)
-        if scope["type"] == "websocket":
-            origin = connection.headers.get("origin")
-            # Browsers send Origin for a WebSocket upgrade, including requests
-            # that might otherwise carry an authenticated Dash cookie.
-            if origin and urlsplit(origin).netloc != connection.headers.get("host"):
-                await send({"type": "websocket.close", "code": 1008})
-                return
-        token = _session.set(connection.cookies.get(_COOKIE))
+        sid = connection.cookies.get(_COOKIE)
+        token = _session.set((self.accounts, sid))
         try:
-            await self.app(scope, receive, send)
+            if scope["type"] == "websocket":
+                await self.websocket(connection, receive, send)
+            elif scope["method"] == "POST" and scope["path"] == "/_dash-update-component" and not (
+                await run_in_threadpool(session_claims)
+            ):
+                await JSONResponse({"detail": "Sign in to continue."}, status_code=401)(scope, receive, send)
+            else:
+                await self.app(scope, receive, send)
         finally:
             _session.reset(token)
 
+    async def websocket(self, connection, receive, send):
+        close = {"type": "websocket.close", "code": 1008}
+        if (connection.headers.get("origin") and not same_origin(connection)) or not (
+            await run_in_threadpool(session_claims)
+        ):
+            await send(close)
+            return
+
+        closed = False
+
+        async def checked_send(message):
+            nonlocal closed
+            if message["type"] == "websocket.send" and not await run_in_threadpool(session_claims):
+                message = close
+            if not closed:
+                closed = message["type"] == "websocket.close"
+                await send(message)
+
+        async def checked_receive():
+            message = await receive()
+            if message["type"] == "websocket.receive" and not await run_in_threadpool(session_claims):
+                await checked_send(close)
+                return {"type": "websocket.disconnect", "code": 1008}
+            return message
+
+        await self.app(connection.scope, checked_receive, checked_send)
+
 
 class Credentials(BaseModel):
-    username: str
-    password: str
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(max_length=128)
+    password: str = Field(max_length=1024)
+
+
+class CreateUser(Credentials):
+    expires_at: AwareDatetime | None = None
+
+
+class UpdateUser(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(max_length=128)
+    password: str | None = Field(default=None, max_length=1024)
+    expires_at: AwareDatetime | None
+    enabled: bool
 
 
 def make_server():
+    accounts = AccountStore()
+    attempts = LoginAttempts()
     server = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     server.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
-    server.add_middleware(DashSessionMiddleware)
-    config = configparser.ConfigParser()
-    config.read(FINANCE_ROOT / "dashreport" / "login.ini")
+    server.add_middleware(DashSessionMiddleware, accounts=accounts)
+
+    @server.exception_handler(RequestValidationError)
+    async def invalid_request(request, error):
+        path = request.url.path
+        if path in (_LOGIN_PATH, _USERS_PATH) or path.startswith(_USERS_PATH + "/"):
+            return JSONResponse({"detail": "Check the account fields and expiry time."}, status_code=422,
+                                headers=_NO_STORE)
+        return await request_validation_exception_handler(request, error)
+
+    def require_admin():
+        role = session_role()
+        if not role:
+            raise HTTPException(401, "Sign in to continue.")
+        if role != "admin":
+            raise HTTPException(403, "Only super admins can manage users.")
 
     @server.get(_LOGIN_PATH)
     def session_status():
         return JSONResponse(
             {"logged_in": session_role() is not None},
-            headers={"Cache-Control": "no-store"},
+            headers=_NO_STORE,
         )
 
     @server.post(_LOGIN_PATH)
     def login(credentials: Credentials, request: Request):
-        # Password submission and Set-Cookie use HTTP. Reloading the page after
-        # login opens a WebSocket authenticated by the newly signed cookie.
-        role = next(
-            (
-                role for section, role in (("superadmin", "admin"), ("credentials", "user"))
-                if (digest := config.get(section, credentials.username, fallback=None))
-                and check_password_hash(digest, credentials.password)
-            ),
-            None,
-        )
+        if request.headers.get("origin") and not same_origin(request):
+            raise HTTPException(403, "Invalid request origin.")
+        if not attempts.allow(request.client.host if request.client else ""):
+            raise HTTPException(429, "Too many sign-in attempts. Try again in a minute.",
+                                headers={"Retry-After": "60", **_NO_STORE})
+        session = accounts.authenticate(credentials.username, credentials.password)
         response = JSONResponse(
-            {"logged_in": role is not None},
-            status_code=200 if role else 401,
-            headers={"Cache-Control": "no-store"},
+            {"logged_in": session is not None},
+            status_code=200 if session else 401,
+            headers=_NO_STORE,
         )
-        if role is None:
-            response.delete_cookie(_COOKIE)
-        else:
+        if session:
+            accounts.revoke_session(request.cookies.get(_COOKIE))
             response.set_cookie(
                 _COOKIE,
-                _SIGNER.dumps({"role": role, "sid": uuid4().hex}),
-                max_age=_SESSION_SECONDS,
+                session["sid"],
+                max_age=max(0, min(SESSION_SECONDS, int(session["session_expires_at"] - time()))),
                 httponly=True,
                 secure=request.url.scheme == "https",
                 samesite="lax",
             )
         return response
+
+    @server.delete(_LOGIN_PATH)
+    def logout(request: Request):
+        if not same_origin(request):
+            raise HTTPException(403, "Invalid request origin.")
+        accounts.revoke_session(request.cookies.get(_COOKIE))
+        response = JSONResponse({"logged_in": False}, headers=_NO_STORE)
+        response.delete_cookie(_COOKIE, secure=request.url.scheme == "https", httponly=True, samesite="lax")
+        return response
+
+    @server.get(_USERS_PATH)
+    def list_users():
+        require_admin()
+        return JSONResponse({"users": accounts.list_users()}, headers=_NO_STORE)
+
+    @server.post(_USERS_PATH, status_code=201)
+    def create_user(value: CreateUser, request: Request):
+        require_admin()
+        if not same_origin(request):
+            raise HTTPException(403, "Invalid request origin.")
+        try:
+            user = accounts.create_user(**value.model_dump())
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        return JSONResponse({"user": user}, status_code=201, headers=_NO_STORE)
+
+    @server.put(_USERS_PATH + "/{user_id}")
+    def update_user(user_id: str, value: UpdateUser, request: Request):
+        require_admin()
+        if not same_origin(request):
+            raise HTTPException(403, "Invalid request origin.")
+        try:
+            user = accounts.update_user(user_id, **value.model_dump())
+        except LookupError:
+            raise HTTPException(404, "User not found.") from None
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        return JSONResponse({"user": user}, headers=_NO_STORE)
+
+    @server.delete(_USERS_PATH + "/{user_id}")
+    def delete_user(user_id: str, request: Request):
+        require_admin()
+        if not same_origin(request):
+            raise HTTPException(403, "Invalid request origin.")
+        try:
+            accounts.delete_user(user_id)
+        except LookupError:
+            raise HTTPException(404, "User not found.") from None
+        return JSONResponse({"deleted": True}, headers=_NO_STORE)
 
     chat_enabled = os.getenv("OPENQUANT_MOBILE_CHAT_ENABLED")
     if chat_enabled is None:
@@ -120,7 +248,7 @@ def make_server():
     if chat_enabled == "1":
         from finance.dashreport.chat import register_mobile_chat
 
-        register_mobile_chat(server, lambda: _read_session(_session.get()))
+        register_mobile_chat(server, session_claims)
     return server
 
 
@@ -144,7 +272,9 @@ def register_login(app):
                 const authenticated = response.ok && (await response.json()).logged_in;
                 const error = clicks && !authenticated
                     ? {namespace: 'dash_html_components', type: 'Div',
-                       props: {children: 'Invalid username or password', style: {color: 'red'}}}
+                       props: {children: response.status === 429
+                           ? 'Too many sign-in attempts. Try again in a minute.'
+                           : 'Invalid username or password', style: {color: 'red'}}}
                     : '';
                 return [error, {display: authenticated ? 'none' : 'flex'},
                         {display: authenticated ? 'block' : 'none'}, authenticated];
@@ -160,4 +290,24 @@ def register_login(app):
         Input("login-button", "n_clicks"),
         State("username", "value"),
         State("password", "value"),
+    )
+    app.clientside_callback(
+        """
+        async function(clicks) {
+            if (!clicks) return window.dash_clientside.no_update;
+            try {
+                const response = await fetch('/dash-financial-report/_session', {method: 'DELETE'});
+                if (response.ok) {
+                    window.location.reload();
+                    return window.dash_clientside.no_update;
+                }
+            } catch {
+                // Keep the page open so the user can retry.
+            }
+            return 'Unable to sign out. Try again.';
+        }
+        """,
+        Output("settings-logout-status", "children"),
+        Input("settings-logout", "n_clicks"),
+        prevent_initial_call=True,
     )

@@ -15,6 +15,7 @@ from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header
 from finance.utility.toolkit import ToolKit
 from finance.dashreport.pages.cron_manager import CronManager
+from finance.dashreport.pages.users import USERS_PATH, settings_link
 
 # -------------------------- 路径定义与工具函数 --------------------------
 JSON_FILE_PATH = os.path.join(FINANCE_ROOT, "utility", "scoring_weights.json")
@@ -1453,9 +1454,18 @@ def create_layout(app: Dash):
                 [
                     html.H1("Settings"),
                     html.P("Configure scoring, strategy rules, and scheduled jobs."),
+                    html.Div(
+                        [
+                            settings_link("Users", USERS_PATH) if session_role() == "admin" else None,
+                            html.Button("Sign out", id="settings-logout", type="button",
+                                        className="settings-heading-link"),
+                        ],
+                        className="settings-heading-actions",
+                    ),
                 ],
                 className="settings-heading",
             ),
+            html.Div(id="settings-logout-status", role="status"),
             html.Div(
                 [
                     html.Aside(

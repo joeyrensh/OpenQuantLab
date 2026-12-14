@@ -7,6 +7,7 @@ akshare==1.18.96
 annotated-types==0.8.0
 anyio==4.14.1
 appdirs==1.4.4
+argon2-cffi==25.1.0
 archspec==0.2.3
 asttokens==3.0.0
 attrs==25.4.0

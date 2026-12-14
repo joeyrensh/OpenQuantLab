@@ -811,7 +811,7 @@
   color: var(--settings-link);
 }
 
-#page-content .settings-page :is(button, input, textarea, summary, [role="slider"]):focus-visible,
+#page-content .settings-page :is(button, a, input, textarea, summary, [role="slider"]):focus-visible,
 #page-content .settings-section-nav label:has(input:focus-visible) {
   outline: 2px solid var(--settings-link);
   outline-offset: 2px;
@@ -1026,7 +1026,7 @@
   gap: 6px;
 }
 
-#page-content .settings-action-buttons .btn {
+#page-content :is(.settings-action-buttons, .users-actions) .btn {
   box-sizing: border-box;
   min-width: 0;
   min-height: 44px;
@@ -1042,7 +1042,7 @@
   white-space: normal;
 }
 
-#page-content .settings-action-buttons .settings-save-primary {
+#page-content :is(.settings-action-buttons, .users-actions) .settings-save-primary {
   --settings-save-bg: #17644e;
   border-color: var(--settings-save-bg);
   background: var(--settings-save-bg);
@@ -1050,7 +1050,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  #page-content .settings-action-buttons .settings-save-primary {
+  #page-content :is(.settings-action-buttons, .users-actions) .settings-save-primary {
     --settings-save-bg: #86d6b7;
     --settings-save-text: #10241c;
   }
@@ -1061,12 +1061,12 @@
   color: var(--settings-muted);
 }
 
-#page-content .settings-action-buttons .btn:hover {
+#page-content :is(.settings-action-buttons, .users-actions) .btn:hover {
   border-color: var(--settings-link);
   color: var(--settings-link);
 }
 
-#page-content .settings-action-buttons .settings-save-primary:hover {
+#page-content :is(.settings-action-buttons, .users-actions) .settings-save-primary:hover {
   border-color: var(--settings-save-bg);
   background: color-mix(in srgb, var(--settings-save-bg) 90%, var(--settings-title));
   color: var(--settings-save-text, #fff);
@@ -1081,6 +1081,275 @@
   color: var(--settings-title);
   font-size: 1.3rem;
   overflow-wrap: anywhere;
+}
+
+/* Account access within Settings */
+#page-content .settings-heading:has(> :is(.settings-heading-link, .settings-heading-actions)) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+}
+
+#page-content .settings-heading:has(> :is(.settings-heading-link, .settings-heading-actions)) > p {
+  grid-row: 2;
+  grid-column: 1 / -1;
+}
+
+#page-content .settings-heading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+#page-content .settings-heading-link {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 8px;
+  border-radius: 7px;
+  color: var(--settings-link);
+  font: 600 var(--action-font-size)/1.25 var(--font-family);
+  text-decoration: none;
+}
+
+#page-content .settings-heading .settings-heading-link:is(button) {
+  border: 0;
+  color: var(--settings-link);
+}
+
+#page-content .settings-heading-link:hover {
+  background: var(--settings-tint);
+}
+
+#page-content .users-page [hidden] {
+  display: none !important;
+}
+
+#page-content .users-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
+}
+
+@media (width > 550px) {
+  #page-content .users-workspace:has(.users-editor:not([hidden])) {
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  }
+}
+
+#page-content .users-card {
+  min-width: 0;
+  border: 1px solid var(--settings-line);
+  border-radius: 12px;
+  background: var(--background-color);
+  box-shadow: var(--report-card-shadow);
+}
+
+#page-content .users-editor,
+#page-content .users-page .settings-save-message {
+  scroll-margin-top: calc(var(--report-nav-mobile-offset, 66px) + 12px);
+}
+
+#page-content .users-card-header,
+#page-content .users-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#page-content .users-card-header {
+  min-height: 58px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--settings-line);
+  border-radius: 11px 11px 0 0;
+  background: var(--settings-tint);
+}
+
+#page-content .users-card-header h2 {
+  margin: 0;
+  color: var(--settings-title);
+  font-size: var(--panel-title-size);
+  font-weight: 650;
+  line-height: 1.24;
+}
+
+#page-content .users-card-body {
+  padding: 6px 14px;
+}
+
+#page-content .users-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#page-content .users-list > li {
+  padding: 8px 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+#page-content .users-list > li::before {
+  content: none;
+}
+
+#page-content .users-list > li + li {
+  border-top: 1px solid var(--settings-line);
+}
+
+#page-content .users-list p,
+#page-content #users-list-status,
+#page-content .users-field > p {
+  margin: 0;
+  color: var(--settings-muted);
+  font-size: var(--page-description-size);
+}
+
+#page-content #users-list-status:not(:empty) {
+  padding-block: 10px;
+}
+
+#page-content .users-form {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding-block: 14px;
+}
+
+#page-content .users-field > label {
+  margin-bottom: 4px;
+  color: var(--settings-title);
+}
+
+#page-content .users-field input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: 44px;
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+  background: var(--background-color);
+  color: var(--text-color);
+  font: inherit;
+}
+
+#page-content .users-field input[type="datetime-local"] {
+  color-scheme: light dark;
+}
+
+#page-content .users-field > p {
+  margin-top: 4px;
+}
+
+#page-content .users-checkbox:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-direction: row-reverse;
+  justify-content: start;
+  gap: 8px;
+}
+
+#page-content .users-checkbox :is(label, input),
+#page-content #users-form-error {
+  margin: 0;
+}
+
+#page-content #users-form-error:empty {
+  display: none;
+}
+
+#page-content .users-page {
+  --users-danger: #a22635;
+  --users-danger-contrast: #fff;
+}
+
+@media (prefers-color-scheme: dark) {
+  #page-content .users-page {
+    --users-danger: #ffa1ae;
+    --users-danger-contrast: #242028;
+  }
+}
+
+#page-content .users-page :is(.users-form, .users-list, .users-dialog) .users-actions {
+  display: flex;
+  gap: 6px;
+}
+
+#page-content .users-form .users-actions {
+  flex-wrap: wrap;
+}
+
+#page-content .users-list .users-actions {
+  flex-shrink: 0;
+}
+
+#page-content .users-actions .btn.users-delete {
+  color: var(--users-danger);
+}
+
+#page-content .users-actions .btn.users-delete:hover {
+  border-color: var(--users-danger);
+}
+
+#page-content .users-dialog {
+  box-sizing: border-box;
+  width: min(400px, calc(100% - 24px));
+  padding: 16px;
+  border: 1px solid var(--settings-line);
+  border-radius: 12px;
+  background: var(--background-color);
+  box-shadow: var(--report-card-shadow);
+  color: var(--settings-title);
+  overflow-wrap: anywhere;
+}
+
+#page-content .users-dialog::backdrop {
+  background: rgb(15 23 42 / 55%);
+}
+
+#page-content .users-dialog h2 {
+  margin: 0 0 8px;
+  font-size: var(--panel-title-size);
+  font-weight: 650;
+}
+
+#page-content .users-dialog p {
+  margin: 0 0 12px;
+}
+
+#page-content #users-delete-error:empty {
+  display: none;
+}
+
+#page-content .users-dialog .users-actions {
+  justify-content: end;
+}
+
+#page-content .users-actions .btn.users-delete-confirm {
+  border-color: var(--users-danger);
+  background: var(--users-danger);
+  color: var(--users-danger-contrast);
+}
+
+#page-content .users-actions .btn.users-delete-confirm:hover {
+  background: color-mix(in srgb, var(--users-danger) 90%, var(--settings-title));
+}
+
+#page-content .users-actions .btn:disabled {
+  opacity: .65;
+  cursor: wait;
+}
+
+@media (max-width: 550px) {
+  #page-content .users-card-header,
+  #page-content .users-card-body {
+    padding-inline: 10px;
+  }
 }
 
 #page-content .settings-save-message > span {

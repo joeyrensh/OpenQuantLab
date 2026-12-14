@@ -47,7 +47,7 @@ Open `/dash-financial-report/chat` on your Dash HTTPS URL and sign in with your 
 
 Try “Show the US dynamic strategy's return chart” or “Backtest SE in the US market and show the return and candlestick charts.”
 
-Enable the chat with `OPENQUANT_MOBILE_CHAT_ENABLED=1` in the server's project `.env`. Run Dash and MCP on the same server, configure the role-specific MCP token files, and use `features.mobile_chat` in `conf/llm_config.yaml` to select the chat model. [Chat server configuration](openquantlab/finance/dashreport/README.md#手机聊天)
+Enable the chat with `OPENQUANT_MOBILE_CHAT_ENABLED=1` in the server's project `.env`. Run Dash and MCP on the same server, configure the role-specific MCP token files, and use `features.mobile_chat` in `conf/llm_config.yaml` to select the chat model. [Chat server configuration](dashreport/README.md#手机聊天)
 
 ## Quick start
 
@@ -61,18 +61,25 @@ source .venv/bin/activate
 python -m pip install -r finance/requirements.txt
 ```
 
-1. Configure a Dash login in `finance/dashreport/login.ini`. The `[credentials]` section is for ordinary users and `[superadmin]` is for operators. Use Werkzeug password hashes for your own accounts.
-2. Populate the local datasets for the markets you want to use. The update entry points are [`cnstock_main.py`](openquantlab/finance/cnstock_main.py) and [`usstock_main.py`](openquantlab/finance/usstock_main.py). Batch workflows may also require Java for Spark and market-data configuration.
-3. Run `python -m finance.dashreport.backtest_app` and open [the local A-share dashboard](http://127.0.0.1:8050/dash-financial-report/a-share).
+1. Initialize a private Dash account database and set the superadmin password at the terminal prompt. Keep this database path in the environment when starting Dash.
+
+   ```bash
+   export OPENQUANT_DASH_AUTH_DB="$HOME/.local/share/openquantlab-dash/auth.sqlite3"
+   python -m finance.dashreport.accounts init-admin
+   ```
+
+2. Populate the local datasets for the markets you want to use. The update entry points are [`cnstock_main.py`](cnstock_main.py) and [`usstock_main.py`](usstock_main.py). Batch workflows may also require Java for Spark and market-data configuration.
+3. Run `python -m uvicorn finance.dashreport.app:server --host 127.0.0.1 --port 8050` and open [the local A-share dashboard](http://127.0.0.1:8050/dash-financial-report/a-share).
+
+The [Dash deployment guide](dashreport/README.md#生产部署) includes service startup, account migration, and superadmin password recovery.
 
 ### Serving Dash
 
 The dashboard runs on FastAPI and Uvicorn. The production command
 `python -m finance.dashreport.dash_wsgi` still binds port 80. Dash sends server
-callbacks over WebSocket. The login form uses HTTP to set the signed session
-cookie. Existing Flask login cookies expire at the cutover, so users sign in again.
-Set `OPENQUANT_DASH_SECRET_KEY` to a stable private value if sessions should
-survive ASGI service restarts.
+callbacks over WebSocket. Dash uses an opaque session cookie and validates it
+against the account database. Reuse the same database path across restarts.
+Users sign in again after migration. Superadmins manage accounts in **Settings → Users**.
 
 The browser receives AI and backtest progress over WebSocket. Reopening the
 backtest page restores the result selected in that browser. Behind a proxy,

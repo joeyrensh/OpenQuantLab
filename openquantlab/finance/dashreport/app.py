@@ -4,7 +4,7 @@ from dash import dcc
 from dash import html
 from dash.dependencies import Input, Output, State, MATCH
 from dash import clientside_callback
-from finance.dashreport.pages import settings
+from finance.dashreport.pages import settings, users
 from finance.dashreport.pages.page import Page as page_creater
 from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.pages.table_callback import TableCallback
@@ -196,6 +196,7 @@ backtestpage = BacktestPage(app)
 
 # ===== 注册配置页面回调 =====
 settings.register_callbacks(app)
+users.register_callbacks(app)
 # ======================================================
 
 app.clientside_callback(
@@ -312,7 +313,8 @@ register_login(app)
     Input("auth-checked", "data"),
 )
 def update_page_content(pathname, authenticated):
-    if not authenticated or session_role() is None:
+    role = session_role()
+    if not authenticated or role is None:
         return None
     if pathname == "/dash-financial-report/overview":
         return page_creater(
@@ -396,7 +398,9 @@ def update_page_content(pathname, authenticated):
             # show_tables=["category", "detail"],
             show_tables=["detail"],
         ).get_layout("us-picks")
-    elif pathname == "/dash-financial-report/settings":
+    elif pathname in (users.USERS_PATH, f"{users.USERS_PATH}/"):
+        return users.create_layout() if role == "admin" else users.access_denied()
+    elif pathname == users.SETTINGS_PATH:
         return settings.create_layout(app)
     elif pathname == "/dash-financial-report/full-view":
         return [
@@ -496,6 +500,8 @@ def toggle_collapse(n_clicks, current_style):
     Input("url", "pathname"),
 )
 def update_active_tab(pathname):
+    if pathname in (users.USERS_PATH, f"{users.USERS_PATH}/"):
+        pathname = users.SETTINGS_PATH
     routes = [
         "/dash-financial-report/a-share",
         "/dash-financial-report/us-stock",

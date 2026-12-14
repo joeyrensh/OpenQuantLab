@@ -412,7 +412,7 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
     return result.structured_content
 
 
-def stream_events(produce, terminal):
+def stream_events(produce, terminal, session_claims):
     async def stream():
         queue = asyncio.Queue(maxsize=32)
 
@@ -425,6 +425,10 @@ def stream_events(produce, terminal):
                 try:
                     event, data = await asyncio.wait_for(queue.get(), 15)
                 except TimeoutError:
+                    event = None
+                if not await asyncio.to_thread(session_claims):
+                    break
+                if event is None:
                     yield ": keepalive\n\n"
                     continue
                 yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -1303,7 +1307,7 @@ def register_mobile_chat(server, session_claims):
             else:
                 await emit("result", response)
 
-        return stream_events(produce, {"result", "error"})
+        return stream_events(produce, {"result", "error"}, session_claims)
 
     async def execute_message(role, owner, message, emit=None):
         allowed = READ | {BACKTEST} | (ADMIN_WRITE | ADMIN_READ if role == "admin" else set())
@@ -1646,7 +1650,7 @@ def register_mobile_chat(server, session_claims):
                 LOG.warning("Scheduled log watch failed: %s", type(exc).__name__)
                 await emit("unavailable", {})
 
-        return stream_events(watch, {"complete", "unavailable"})
+        return stream_events(watch, {"complete", "unavailable"}, session_claims)
 
     @server.get(PREFIX + "/jobs/{job_id}/events")
     async def events(request: Request, job_id: str):
@@ -1686,4 +1690,4 @@ def register_mobile_chat(server, session_claims):
                 LOG.warning("Mobile chat watch failed: %s", type(exc).__name__)
                 await emit("unavailable", {})
 
-        return stream_events(watch, {"complete", "unavailable"})
+        return stream_events(watch, {"complete", "unavailable"}, session_claims)
