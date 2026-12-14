@@ -154,6 +154,14 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
 .confirmation td { overflow-wrap: anywhere; }
 .actions { display: flex; gap: .55rem; margin-top: .65rem; }
 .actions button:last-child { background: var(--surface); color: var(--text); border: 1px solid var(--line); }
+.account-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: .65rem;
+}
+.account-fields label { display: grid; gap: .25rem; font-size: var(--form-label-size); font-weight: 600; }
+.message .account-feedback { margin: .5rem 0 0; color: var(--muted); font-size: .875rem; }
+.account-feedback:empty { display: none; }
 .cron-hint, .cron-feedback, .cron-fields small { color: var(--muted); font-size: .875rem; }
 .cron-form .actions { flex-wrap: wrap; }
 .cron-form .actions button:first-child { background: var(--surface); color: var(--text); border: 1px solid var(--line); }

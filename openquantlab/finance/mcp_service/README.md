@@ -46,6 +46,12 @@ Codex 配置示例：
 - MCP 角色独立于 Dash 浏览器登录。服务端根据令牌身份返回不同工具目录，并在执行管理操作时校验角色。
 - 如需给不同人或客户端单独发放凭据，可通过 provision.py add NAME user 或 provision.py add NAME superadmin 创建。provision.py revoke NAME 可撤销；服务会在下次请求时生效。完整命令的 Python 为 /root/openquantlab/finance/mcp_service/.venv/bin/python，脚本路径为 /root/openquantlab/finance/mcp_service/provision.py。
 
+superadmin 可用 `create_dash_user` 新增普通 Dash 登录账号，或用 `reset_dash_user_password`
+修改普通账号密码。新增时可附带包含时区偏移的 ISO 8601 到期时间。改密会撤销该账号的旧登录会话，
+并保留账号的到期和启用状态。在 Strategy Assistant 中输入操作意图，密码填写在确认卡的密码输入框。
+这些工具与 `provision.py` 管理的 MCP 令牌独立。若 Dash 自定义了 `OPENQUANT_DASH_AUTH_DB`，
+请在 MCP 的 systemd 环境配置中设置相同的绝对路径。
+
 ## 调用示例
 
 - 列出美股主策略的图表，画行业利润树图。

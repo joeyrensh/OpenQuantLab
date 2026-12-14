@@ -27,6 +27,10 @@
   const cronLabels = {cn_stock: "A-share strategy", us_stock: "US strategy",
     cn_proxy: "Mainland China proxy data", overseas_proxy: "Overseas proxy data",
     cn_actions: "A-share corporate actions", us_actions: "US corporate actions"};
+  const accountActions = {
+    create_dash_user: ["Add dashboard user", "Create user", "User created."],
+    reset_dash_user_password: ["Reset user password", "Reset password", "Password reset."],
+  };
 
   window.addEventListener("message", event => {
     const frame = event.source && chartFrames.get(event.source);
@@ -176,6 +180,7 @@
     lastScheduledTask = null;
     lastInstrument = null;
     lastBacktestId = null;
+    for (const field of messages.querySelectorAll('.account-form input[type="password"]')) field.value = "";
     login.hidden = false;
     document.querySelector("#chat").hidden = true;
     document.querySelector("#role").textContent = "";
@@ -387,7 +392,8 @@
     if (tool === "session_status") {
       const parent = card("Current session", false, container);
       const labels = {submit_backtest: "Backtest", submit_analysis: "AI analysis",
-        run_cron_task: "Scheduled task", update_settings: "Settings change"};
+        run_cron_task: "Scheduled task", update_settings: "Settings change",
+        create_dash_user: "User creation", reset_dash_user_password: "Password reset"};
       if (data.pending) node("p", `${labels[data.pending]} is awaiting confirmation.`, parent);
       if (!data.jobs.length) {
         node("p", "No tasks have been submitted in this session.", parent);
@@ -873,7 +879,102 @@
     };
   }
 
+  function accountConfirmation(preview, onSettled) {
+    if (typeof preview.id !== "string") {
+      throw new Error("The account preview is incomplete. Ask for the operation again.");
+    }
+    const creating = preview.tool === "create_dash_user";
+    const [title, action, complete] = accountActions[preview.tool];
+    const parent = card(title);
+    parent.classList.add("confirmation");
+    const form = node("form", undefined, parent);
+    form.className = "account-form";
+    const fields = node("div", undefined, form);
+    fields.className = "account-fields";
+    function input(label, attrs) {
+      const group = node("label", label, fields);
+      return Object.assign(node("input", undefined, group), attrs);
+    }
+    const username = input("Username", {
+      type: "text", required: true, maxLength: 128, autocomplete: "off", spellcheck: false,
+      value: typeof preview.username === "string" ? preview.username : "",
+    });
+    username.autocapitalize = "none";
+    const passwordOptions = {type: "password", required: true, maxLength: 1024, autocomplete: "new-password"};
+    const password = input("New password", passwordOptions);
+    const repeated = input("Repeat new password", passwordOptions);
+    const expiry = creating ? input("Expires at (UTC+8, optional)", {type: "datetime-local"}) : null;
+    const actions = node("div", undefined, form);
+    actions.className = "actions";
+    const submit = node("button", action, actions);
+    const cancel = node("button", "Cancel", actions);
+    submit.type = "submit";
+    cancel.type = "button";
+    const feedback = node("p", undefined, form);
+    feedback.className = "account-feedback";
+    feedback.setAttribute("role", "status");
+
+    function clearPasswords() {
+      password.value = "";
+      repeated.value = "";
+    }
+
+    cancel.addEventListener("click", async () => {
+      submit.disabled = cancel.disabled = true;
+      clearPasswords();
+      try {
+        await api(prefix + "/cancel", {id: preview.id});
+        parent.replaceChildren(node("p", "Canceled."));
+        onSettled("Confirmation canceled.");
+      } catch {
+        parent.replaceChildren(node("p", "Could not cancel this preview."));
+        onSettled("Could not cancel this preview.");
+      }
+    });
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (submit.disabled || !form.reportValidity()) return;
+      if (!username.value.trim()) {
+        feedback.textContent = "Enter a username.";
+        username.focus();
+        return;
+      }
+      if (password.value !== repeated.value) {
+        feedback.textContent = "The passwords do not match.";
+        repeated.focus();
+        return;
+      }
+      submit.disabled = cancel.disabled = true;
+      feedback.textContent = "Submitting…";
+      const body = {id: preview.id, username: username.value.trim(), password: password.value};
+      if (creating) body.expires_at = expiry.value ? expiry.value + "+08:00" : null;
+      clearPasswords();
+      try {
+        const request = api(prefix + "/accounts/confirm", body);
+        delete body.password;
+        await request;
+        parent.replaceChildren(node("p", complete));
+        onSettled(complete);
+      } catch (error) {
+        const messages = {
+          400: "Check the account details and enter the password again.",
+          401: "Sign in again to manage users.",
+          403: "Only the super administrator can manage users.",
+          404: "The username was not found. Check it and enter the password again.",
+          409: "The username or preview is unavailable. Check the username or request a new preview.",
+          422: "Check the username, password, and expiry and try again.",
+        };
+        feedback.textContent = messages[error.status] || "Could not save the account. Verify the result before retrying.";
+        submit.disabled = cancel.disabled = false;
+      }
+    });
+  }
+
   function confirm(preview, onSettled) {
+    if (Object.hasOwn(accountActions, preview.tool)) {
+      accountConfirmation(preview, onSettled);
+      return;
+    }
     const isSetting = preview.tool === "update_settings";
     const isBacktest = preview.tool === "submit_backtest";
     const isAnalysis = preview.tool === "submit_analysis";
@@ -1098,7 +1199,11 @@
           heading.textContent = outcome;
           finishActivity(outcome);
         });
-        heading.textContent = response.confirmation.needs_review ? "Review task parameters." : "Ready for review.";
+        if (Object.hasOwn(accountActions, response.confirmation.tool)) {
+          heading.textContent = "Enter account details.";
+        } else {
+          heading.textContent = response.confirmation.needs_review ? "Review task parameters." : "Ready for review.";
+        }
         finishActivity(response.confirmation.needs_review ? "Waiting for parameter review." : "Waiting for your confirmation.");
       } else if (response.streamed_charts || response.results?.length || response.watches?.length || scheduledWatches.length) {
         heading.textContent = response.streamed_charts

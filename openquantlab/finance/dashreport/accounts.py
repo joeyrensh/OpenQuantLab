@@ -337,6 +337,23 @@ class AccountStore:
                 )
             return _public_user(account)
 
+    def reset_user_password(self, username, password):
+        _, key = _ordinary_username(username)
+        digest = _password_hash(password)
+        with self._connect() as conn:
+            if conn is None:
+                raise LookupError("User account not found.")
+            conn.execute("BEGIN IMMEDIATE")
+            account = conn.execute(
+                """UPDATE users SET password_hash = ? WHERE username_key = ? AND role = 'user'
+                   RETURNING id, username, expires_at, enabled""",
+                (digest, key),
+            ).fetchone()
+            if account is None:
+                raise LookupError("User account not found.")
+            _revoke_user_sessions(conn, account["id"], time.time())
+            return _public_user(account)
+
     def delete_user(self, user_id):
         with self._connect() as conn:
             if conn is None:

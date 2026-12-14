@@ -19,8 +19,11 @@ from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import AwareDatetime, Field
 from starlette.responses import FileResponse, HTMLResponse, Response
 
 from finance import FINANCE_ROOT
@@ -61,7 +64,6 @@ READ = ToolAnnotations(readOnlyHint=True)
 WRITE = ToolAnnotations(readOnlyHint=False)
 
 user_server = MCPServer("openquantlab")
-admin_server = MCPServer("openquantlab")
 View = Literal["cn", "us", "cn_dynamic", "us_dynamic", "backtest"]
 Chart = Literal[
     "annual_return", "heatmap", "industry_strength", "strategy", "trade",
@@ -83,6 +85,58 @@ def admin() -> Identity:
     if identity.role != "superadmin":
         raise ValueError("This operation requires the superadmin role")
     return identity
+
+
+DashUsername = Annotated[str, Field(min_length=1, max_length=128)]
+DashPassword = Annotated[
+    str,
+    Field(min_length=1, max_length=1024, repr=False, json_schema_extra={"format": "password", "writeOnly": True}),
+]
+
+
+def create_dash_user(username: DashUsername, password: DashPassword,
+                     expires_at: AwareDatetime | None = None) -> dict[str, Any]:
+    """SUPERADMIN. Create an ordinary Dash account. Supply the password through a secure input.
+
+    expires_at optionally takes an ISO 8601 timestamp with an explicit timezone offset.
+    Returns the account ID, username, expiry, and enabled status.
+    """
+    admin()
+    from finance.dashreport.accounts import AccountStore
+
+    try:
+        return {"user": AccountStore().create_user(username, password, expires_at)}
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def reset_dash_user_password(username: DashUsername, password: DashPassword) -> dict[str, Any]:
+    """SUPERADMIN. Set a new password for an ordinary Dash account and revoke its active sessions.
+
+    Supply the password through a secure input. Returns only account metadata.
+    """
+    admin()
+    from finance.dashreport.accounts import AccountStore
+
+    try:
+        return {"user": AccountStore().reset_user_password(username, password)}
+    except (LookupError, ValueError) as exc:
+        raise ToolError(str(exc)) from None
+
+
+def private_input_tool(function):
+    tool = Tool.from_function(function, annotations=WRITE)
+    # The SDK returns validation errors to callers, including failures on other fields.
+    arguments = tool.fn_metadata.arg_model
+    arguments.model_config = {**arguments.model_config, "hide_input_in_errors": True}
+    arguments.model_rebuild(force=True)
+    return tool
+
+
+admin_server = MCPServer("openquantlab", tools=[
+    private_input_tool(create_dash_user),
+    private_input_tool(reset_dash_user_password),
+])
 
 
 def check_run(run_id: str) -> None:

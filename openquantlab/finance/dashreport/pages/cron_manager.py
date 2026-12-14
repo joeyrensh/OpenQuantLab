@@ -21,6 +21,7 @@ class CronManager:
         "fetch_symbol_actions.py --market us": "us_actions_cron",
     }
     ENTRY = re.compile(r"^(\s*)((?:[^\s]+[ \t]+){5})(.+)$")
+    MACRO_ENTRY = re.compile(r"^\s*@[A-Za-z]+[ \t]+(.+)$")
     FIELD = re.compile(r"[A-Za-z0-9*,/\-]+")
 
     @classmethod
@@ -43,40 +44,63 @@ class CronManager:
         )
 
     @classmethod
+    def script_entry(cls, script: str) -> tuple[Path, list[str]]:
+        """Resolve a configured task's script path and identifying arguments."""
+        key = cls.SCRIPT_MAPPING[script]
+        name, *args = script.split()
+        folder = cls.FINANCE_ROOT / "proxy" if key in {"cn_proxy_cron", "oversea_proxy_cron"} else cls.FINANCE_ROOT
+        return folder / name, args
+
+    @classmethod
+    def _schedule_keys(cls, command, selected=None):
+        try:
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            tokens = list(lexer)
+        except ValueError:
+            return
+        for script, key in cls.SCRIPT_MAPPING.items():
+            if selected is not None and key not in selected:
+                continue
+            expected, args = cls.script_entry(script)
+            for index, token in enumerate(tokens):
+                script_path = Path(token)
+                if script_path.name != expected.name:
+                    continue
+                if script_path.is_absolute() and script_path.resolve() != expected:
+                    continue
+                if args:
+                    market_args = tokens[index + 1:index + 3]
+                    if market_args != args and market_args[:1] != [f"--market={args[-1]}"]:
+                        continue
+                yield key
+                break
+
+    @classmethod
+    def active_schedule_keys(cls, content: str) -> set[str]:
+        """Find installed strategy tasks without changing their schedule or command."""
+        installed = set()
+        for line in content.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            macro = cls.MACRO_ENTRY.match(line)
+            if macro:
+                installed.update(cls._schedule_keys(macro[1]))
+            elif (entry := cls.ENTRY.match(line)) and "=" not in entry[2]:
+                installed.update(cls._schedule_keys(entry[3]))
+        return installed
+
+    @classmethod
     def replace_schedules(cls, content, schedules, required):
         counts = dict.fromkeys(schedules, 0)
         lines = []
         for line in content.splitlines(keepends=True):
             match = cls.ENTRY.match(line)
             if match and not line.lstrip().startswith("#") and "=" not in match[2]:
-                try:
-                    lexer = shlex.shlex(match[3], posix=True, punctuation_chars=";&|<>")
-                    lexer.whitespace_split = True
-                    lexer.commenters = ""
-                    tokens = list(lexer)
-                except ValueError:
-                    tokens = []
-                for script, key in cls.SCRIPT_MAPPING.items():
-                    if key not in schedules:
-                        continue
-                    name, *args = script.split()
-                    filename = Path("proxy", name) if key in {"cn_proxy_cron", "oversea_proxy_cron"} else Path(name)
-                    for index, token in enumerate(tokens):
-                        script_path = Path(token)
-                        if script_path.name != name:
-                            continue
-                        if script_path.is_absolute() and script_path.resolve() != cls.FINANCE_ROOT / filename:
-                            continue
-                        if args:
-                            market_args = tokens[index + 1:index + 3]
-                            if market_args != args and market_args[:1] != [f"--market={args[-1]}"]:
-                                continue
-                        counts[key] += 1
-                        line = line[:match.start(2)] + schedules[key] + " " + line[match.end(2):]
-                        break
-                    else:
-                        continue
-                    break
+                if key := next(cls._schedule_keys(match[3], schedules), None):
+                    counts[key] += 1
+                    line = line[:match.start(2)] + schedules[key] + " " + line[match.end(2):]
             lines.append(line)
         for key in required:
             if counts.get(key) != 1:

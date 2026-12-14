@@ -143,11 +143,12 @@ def make_server():
     server = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     server.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
     server.add_middleware(DashSessionMiddleware, accounts=accounts)
+    private_forms = {_LOGIN_PATH, _USERS_PATH}
 
     @server.exception_handler(RequestValidationError)
     async def invalid_request(request, error):
         path = request.url.path
-        if path in (_LOGIN_PATH, _USERS_PATH) or path.startswith(_USERS_PATH + "/"):
+        if path in private_forms or path.startswith(_USERS_PATH + "/"):
             return JSONResponse({"detail": "Check the account fields and expiry time."}, status_code=422,
                                 headers=_NO_STORE)
         return await request_validation_exception_handler(request, error)
@@ -246,8 +247,9 @@ def make_server():
             FINANCE_ROOT.parent / ".env", interpolate=False
         ).get("OPENQUANT_MOBILE_CHAT_ENABLED")
     if chat_enabled == "1":
-        from finance.dashreport.chat import register_mobile_chat
+        from finance.dashreport.chat import ACCOUNT_CONFIRM_PATH, register_mobile_chat
 
+        private_forms.add(ACCOUNT_CONFIRM_PATH)
         register_mobile_chat(server, session_claims)
     return server
 

@@ -21,7 +21,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from finance import FINANCE_ROOT
 from finance.dashreport.analysis_markdown import render_analysis_html
@@ -42,6 +42,7 @@ from finance.utility.task_stream import (
 )
 
 PREFIX = "/dash-financial-report/chat"
+ACCOUNT_CONFIRM_PATH = PREFIX + "/accounts/confirm"
 CHAT_ROUTER_PROMPT = FINANCE_ROOT / "conf/prompts/mobile_chat.md"
 CHAT_EVIDENCE_PROMPT = CHAT_ROUTER_PROMPT.with_name("mobile_chat_evidence.md")
 ASSETS = Path(__file__).with_name("mobile_chat")
@@ -55,7 +56,8 @@ READ = {
 }
 BACKTEST = "submit_backtest"
 ANALYSIS = "submit_analysis"
-ADMIN_WRITE = {"update_settings", "run_cron_task", ANALYSIS}
+ACCOUNT_WRITE = {"create_dash_user", "reset_dash_user_password"}
+ADMIN_WRITE = {"update_settings", "run_cron_task", ANALYSIS} | ACCOUNT_WRITE
 WRITE = ADMIN_WRITE | {BACKTEST}
 SCHEDULED_LOG_WATCH = "watch_scheduled_strategy_log"
 ADMIN_READ = {
@@ -214,6 +216,16 @@ class StrategyResearchIntent(BaseModel):
     symbol: str | InstrumentReference | None
     year_return: bool
     steps: list[QueryStep] | None
+    request_history_index: int | None = Field(
+        ge=1, le=6, description="One-based index of the original analysis request in history when answering a clarification.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def fill_legacy_history_index(cls, data):
+        if isinstance(data, dict) and data.get("intent") == "strategy_research" and "request_history_index" not in data:
+            return {**data, "request_history_index": None}
+        return data
 
 
 class AnalysisPresetIntent(BaseModel):
@@ -253,6 +265,12 @@ class SessionIntent(BaseModel):
     intent: Literal["session_status", "confirmation_help"]
 
 
+class AccountManagementIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Literal["create_dash_user", "reset_dash_user_password"]
+    username: str | None
+
+
 class ModelPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     outcome: Literal["respond", "observe", "clarify"]
@@ -261,7 +279,7 @@ class ModelPlan(BaseModel):
         StrategySettingsIntent | IndustryRankIntent | StrategyChartsIntent | StrategyTableIntent
         | ComposedQueryIntent | InstrumentSearchIntent
         | StrategyResearchIntent | AnalysisPresetIntent | BacktestIntent | BacktestCandidatesIntent | SessionIntent
-        | ScheduleReadIntent | ScheduledStatusIntent | ScheduleChangeIntent | Action
+        | ScheduleReadIntent | ScheduledStatusIntent | ScheduleChangeIntent | AccountManagementIntent | Action
     ]
 
     @model_validator(mode="before")
@@ -315,6 +333,12 @@ class Confirmation(BaseModel):
 
 class CronPreviewRequest(Confirmation):
     args: dict
+
+
+class AccountConfirmation(Confirmation):
+    username: str = Field(min_length=1, max_length=128)
+    password: SecretStr = Field(min_length=1, max_length=1024)
+    expires_at: AwareDatetime | None = None
 
 
 class HoldingsPageRequest(StrategyTableInput):
@@ -553,7 +577,9 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
                last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
                settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None):
     context = {
-        "tools": tools, "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
+        "tools": [tool for tool in tools if tool["name"] not in ACCOUNT_WRITE],
+        "account_tools": [tool["name"] for tool in tools if tool["name"] in ACCOUNT_WRITE],
+        "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
         "analysis_presets": analysis_presets, "chart_catalog": chart_catalog, "last_strategy_view": strategy_view,
         "last_instrument_lookup": last_instrument.model_dump() if last_instrument else None,
         "last_backtest_id": last_backtest_id,
@@ -570,7 +596,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     schema = ModelPlan.model_json_schema()
     typed_tools = {BACKTEST, "get_settings", "list_backtest_candidates", "query_table", "query_strategy_data", "search_instruments",
                    "list_cron_tasks", "get_scheduled_strategy_status", SCHEDULED_LOG_WATCH}
-    legacy_tools = [tool["name"] for tool in tools if tool["name"] not in typed_tools]
+    legacy_tools = [tool["name"] for tool in tools if tool["name"] not in typed_tools | ACCOUNT_WRITE]
     if legacy_tools:
         schema["$defs"]["Action"]["properties"]["name"]["enum"] = legacy_tools
     llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
@@ -751,7 +777,7 @@ def _view_schedule_task(view):
 
 
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
-                       history=(), last_scheduled_task=None, observed_lookup=None):
+                       history=(), last_scheduled_task=None, observed_lookup=None, last_clarification=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -776,7 +802,19 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         return views[view_id]
 
     for intent in plan.actions:
+        if isinstance(intent, AccountManagementIntent):
+            if role != "admin":
+                raise HTTPException(403, "Only super admins can manage users.")
+            username = (intent.username or "").strip()
+            arguments = {"username": username} if (
+                1 <= len(username) <= 128 and username.isprintable() and mentions(text, username, whole_symbol=True)
+            ) else {}
+            calls.append(PlannedCall(intent.intent, arguments))
+            continue
+
         if isinstance(intent, Action):
+            if intent.name in ACCOUNT_WRITE:
+                raise HTTPException(422, "Open the account form to enter the account fields.")
             arguments = action_arguments(intent)
             if uses_generic_schedule_tool(intent.name, arguments):
                 raise HTTPException(422, "The assistant did not provide a structured schedule request.")
@@ -1026,7 +1064,17 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 continue
             if intent.year_return and not intent.symbol:
                 ask("要计算哪只股票的近一年涨幅？", "Which stock should I use for the rolling-year return?")
-            arguments = {"view": intent.view, "kind": "custom_query", "prompt": text}
+            research_prompt = text
+            if (index := intent.request_history_index) is not None:
+                if not last_clarification or index > len(history) or not history[index - 1].strip():
+                    ask("请把原始分析目标和补充条件一起发给我。",
+                        "Send the original analysis request with the additional details.")
+                turns = (*history[index - 1:], text)
+                research_prompt = "\n".join(turn.strip() for turn in turns if turn.strip())
+                if len(research_prompt) > 8000:
+                    ask("请把分析目标和补充条件简要合并到一条消息里。",
+                        "Summarize the analysis request and additional details in one message.")
+            arguments = {"view": intent.view, "kind": "custom_query", "prompt": research_prompt}
             if intent.symbol:
                 arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
             if query:
@@ -1131,6 +1179,9 @@ def register_mobile_chat(server, session_claims):
         }, raw
 
     async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None):
+        if action in ACCOUNT_WRITE:
+            return arguments, arguments
+
         if action == ANALYSIS:
             allowed = {"view", "kind", "symbol", "prompt", "preset", "run_id", "local_query", "year_return"}
             arguments = {key: value for key, value in arguments.items() if value is not None}
@@ -1595,8 +1646,9 @@ def register_mobile_chat(server, session_claims):
                     try:
                         actions = await resolve_plan(
                             plan, call, catalog, role=role, text=text, repair_field=repair_field,
-                            strategy_view=message.strategy_view, history=message.history,
+                            strategy_view=message.strategy_view, history=history,
                             last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
+                            last_clarification=message.last_clarification,
                         )
                     except ClarificationNeeded as exc:
                         return clarify(str(exc))
@@ -1744,6 +1796,8 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(403, "Your role cannot confirm this action.")
         if not item or item.id != confirmation.id:
             raise HTTPException(409, "This preview expired or was already submitted. Start a new request.")
+        if item.name in ACCOUNT_WRITE:
+            raise HTTPException(422, "Submit the account fields from the account form.")
         if item.name == "run_cron_task" and item.preview["needs_review"]:
             raise HTTPException(422, "Review the scheduled task parameters before confirming.")
         pending.pop(owner)
@@ -1794,6 +1848,41 @@ def register_mobile_chat(server, session_claims):
         except Exception as exc:
             LOG.warning("Mobile chat confirmation failed: %s", type(exc).__name__)
             raise HTTPException(502, "The result could not be confirmed. Check the task status before retrying.") from None
+
+    @server.post(ACCOUNT_CONFIRM_PATH)
+    async def confirm_account(request: Request, confirmation: AccountConfirmation):
+        role, owner = authorize(request, post=True)
+        if role != "admin":
+            raise HTTPException(403, "Only super admins can manage users.")
+        item = pending_for(owner)
+        if not item or item.id != confirmation.id or item.name not in ACCOUNT_WRITE:
+            raise HTTPException(409, "This account preview expired or was already submitted. Start a new request.")
+        if item.name == "reset_dash_user_password" and confirmation.expires_at is not None:
+            raise HTTPException(422, "Expiry can be set when creating a user.")
+        arguments = {"username": confirmation.username, "password": confirmation.password.get_secret_value()}
+        if item.name == "create_dash_user" and confirmation.expires_at is not None:
+            arguments["expires_at"] = confirmation.expires_at.isoformat()
+        pending.pop(owner)
+        try:
+            async with connect_mcp(role) as session:
+                result = await call_tool(session, item.name, arguments)
+        except HTTPException as exc:
+            if exc.status_code == 422:
+                if owner not in pending and item.expires > monotonic():
+                    pending[owner] = item
+                rejection = str(exc.detail).removeprefix(f"Error executing tool {item.name}: ")
+                if rejection == "User account not found.":
+                    raise HTTPException(404, "User account not found.") from None
+                if rejection == "That username is already in use.":
+                    raise HTTPException(409, "That username is already in use.") from None
+                raise HTTPException(422, "The account operation was rejected. Check the fields and username.") from None
+            raise HTTPException(502, "Could not verify the account operation. Check the Users page before retrying.") from None
+        except Exception as exc:
+            LOG.warning("Account confirmation failed: %s", type(exc).__name__)
+            raise HTTPException(502, "Could not verify the account operation. Check the Users page before retrying.") from None
+        if not isinstance(result.get("user"), dict):
+            raise HTTPException(502, "Could not verify the account operation. Check the Users page before retrying.")
+        return JSONResponse({"saved": True}, headers={"Cache-Control": "no-store"})
 
     def task_call(job, job_id, *, watch=False):
         if job.kind == "backtest":

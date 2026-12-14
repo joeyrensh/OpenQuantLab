@@ -58,6 +58,47 @@ export OPENQUANT_DASH_AUTH_DB=/var/lib/openquantlab/dash/auth.sqlite3
 账号库由 Dash 运行用户持有，初始化、迁移和重设密码时也使用该用户。已有部署应继续使用
 现有账号库路径。
 
+### 初始化环境变量和调度任务
+
+首次部署时，在安装 Python 依赖后、启动 Dash 和 MCP 前执行下列命令。使用准备运行
+策略任务的 Linux 用户，并保持 `dash_env` 已激活，让新建的 crontab 使用同一个 Python
+环境。
+
+```sh
+cd /root/openquantlab
+conda activate dash_env
+python -m finance.dashreport.bootstrap --dry-run
+python -m finance.dashreport.bootstrap
+```
+
+初始化会在项目根目录配置 `.env`。交互执行时，`API_KEY` 采用隐藏输入，可以回车留空。
+终端会提示选择下面两项开关。
+
+| 变量 | 新部署默认值 | 用途 |
+| --- | --- | --- |
+| `FINANCE_LLM_STREAM_DEBUG` | `0` | `0` 关闭 LLM 流式调试，`1` 开启 |
+| `OPENQUANT_MOBILE_CHAT_ENABLED` | `1` | `1` 启用 Strategy Assistant，`0` 关闭 |
+
+留空 `API_KEY` 时，后续可在项目 `.env` 中补充凭据。聊天和 AI 分析使用模型供应商配置
+指定的凭据。自动化部署可加 `--non-interactive`，按默认值补齐缺少的开关。若运行环境已经
+设置 `API_KEY`，非交互初始化可用它补齐缺少的凭据字段。`--dry-run` 只预览将补齐的配置，
+无需输入，也不会显示 API 密钥。
+
+初始化补齐当前用户 crontab 中缺少的六项任务。任务包括 A 股策略、美股策略、国内代理、
+海外代理和 A 股、美股除权。调度时间优先读取 `finance/utility/scoring_weights.json` 的
+`schedule_settings`，缺少某个时间时采用仓库默认值。调度时间按服务器的 cron 时区解释。要沿用生产的北京时间，请确认新服务器的 cron 时区。
+
+执行任务前请确认服务器已安装 Java 和 `crontab` 并运行 cron 服务。首次设置 Java 时，初始化
+优先使用 `--java-home PATH` 指定的目录，其次使用有效的 `JAVA_HOME` 或从 `PATH` 找到的 Java。
+生成的调度配置使用当前 Python 环境设置 `PATH`、`PYSPARK_PYTHON` 和
+`PYSPARK_DRIVER_PYTHON`。只配置 `.env` 时可用 `--env-only`，之后用 `--cron-only`
+补齐调度。
+
+可以重复运行初始化。它保留已有 `.env` 值（包括空值）、已有的 cron 环境变量、匹配的任务
+和其他 crontab 条目。新增任务使用补齐的环境变量。追加任务前会备份已有 crontab。
+策略调度时间后续由 Dash 的 **Settings → Schedule** 或
+Strategy Assistant 管理。
+
 ### 初始化管理员
 
 全新部署在启动 Dash 前运行以下命令，在终端输入并确认密码。管理员用户名固定为
@@ -147,8 +188,8 @@ Strategy Assistant 的入口为 `/dash-financial-report/chat`，使用 Dash 账�
 通过已配置的 HTTPS 入口访问。本地可使用回环 HTTP 地址。普通用户可查询策略、图表和设置，
 超级管理员还可确认保存参数或执行已配置的调度任务。
 
-在 Dash 服务环境或 `/root/openquantlab/.env` 中设置
-`OPENQUANT_MOBILE_CHAT_ENABLED=1` 后重启 Dash。进程环境中的设置优先于项目 `.env`。
+通过[部署初始化](#初始化环境变量和调度任务)设置 `OPENQUANT_MOBILE_CHAT_ENABLED`。
+修改该值后重启 Dash。进程环境中的设置优先于项目 `.env`。
 
 聊天默认调用内部地址 `http://127.0.0.1:8765/mcp`，使用
 `/etc/openquantlab-mcp/local-user.token` 和 `/etc/openquantlab-mcp/local-superadmin.token`。
@@ -162,6 +203,10 @@ Dash 进程需要能读取这两个令牌文件。若使用专用凭据，可设
 Strategy Assistant 可以根据只读 MCP 调用返回的数据继续规划。直接展示表格、图表或任务状态
 通常只需一次规划。缺少关键参数时，聊天会询问需要补充的信息。启动分析、回测或调度任务以及
 保存配置都需要通过确认卡提交。
+
+超级管理员也可以在 Strategy Assistant 请求新增普通用户或重置普通用户的密码。助手打开账号卡，
+在卡片中填写用户名和密码。新增用户时可以指定北京时间到期时间。密码由账号表单提交，重置后该用户
+原有的登录会话会失效。自定义 Dash 账号库路径时，Dash 和 MCP 服务应使用同一个绝对路径。
 
 在 `finance/conf/llm_config.yaml` 中设置 `features.mobile_chat.max_iterations` 可调整每条消息
 允许的规划轮数，默认为 4，可配置为 1 到 8 的整数。每条消息开始时读取该设置，首次规划也计入
