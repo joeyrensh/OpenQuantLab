@@ -499,6 +499,15 @@ class ChartCallback:
                             "chart_display.chart_time_range", default=120
                         ),
                     )
+                    if client_width > 550:
+                        fig.update_traces(
+                            line_width=1.5,
+                            selector={
+                                "type": "scatter",
+                                "mode": "lines",
+                                "name": "Cum. Return",
+                            },
+                        )
                 elif chart_type == "heatmap":
                     df = data_bundle.get("heatmap")
                     if df is None or df.empty:

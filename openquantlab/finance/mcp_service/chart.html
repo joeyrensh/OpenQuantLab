@@ -123,7 +123,11 @@ const metricLabels = {
   "Daily 5%": ["P5", "Daily Return P5"]
 };
 
-const mobileChat = new URLSearchParams(location.search).get("embed") === "mobile-chat";
+const query = new URLSearchParams(location.search);
+const mobileChat = query.get("embed") === "mobile-chat";
+let narrowChatViewport = query.has("viewport")
+  ? query.get("viewport") === "narrow"
+  : matchMedia("(max-width: 550px)").matches;
 const colorScheme = matchMedia("(prefers-color-scheme: dark)");
 if (mobileChat) {
   document.documentElement.dataset.mobileChat = "";
@@ -171,6 +175,32 @@ async function applyChatTheme() {
 if (mobileChat) colorScheme.addEventListener("change", () => {
   if (!activeFigure) return;
   rendering = rendering.then(applyChatTheme).catch(showResizeError);
+});
+
+async function applyChatLineWidth() {
+  if (!mobileChat) return;
+  const width = narrowChatViewport ? 1 : 1.5;
+  const indices = [];
+  chart.data.forEach((trace, index) => {
+    if (trace.type === "scatter" && trace.mode?.split("+").includes("lines") &&
+        trace.hoverinfo !== "skip" && trace.line?.width !== 0 && trace.line?.width !== width) {
+      indices.push(index);
+    }
+  });
+  if (indices.length) await Plotly.restyle(chart, {"line.width": width}, indices);
+}
+
+if (mobileChat) window.addEventListener("message", event => {
+  const message = event.data;
+  if (event.source !== window.parent || message?.method !== "openquantlab/chart-viewport" ||
+      typeof message.narrow !== "boolean" || message.narrow === narrowChatViewport) return;
+  narrowChatViewport = message.narrow;
+  if (!activeFigure) return;
+  rendering = rendering.then(async () => {
+    await applyChatLineWidth();
+    await resizeChart();
+    reportSize();
+  }).catch(showResizeError);
 });
 
 function renderMetrics(yearGroups) {
@@ -372,6 +402,7 @@ function update(result) {
          : {responsive: true, displaylogo: false}
   )).then(async function () {
     await applyChatTheme();
+    await applyChatLineWidth();
     status.hidden = true;
     if (kind) {
       try {

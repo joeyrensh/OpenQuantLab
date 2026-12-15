@@ -663,6 +663,11 @@ class BacktestPage:
                     "chart_display.chart_time_range", default=120
                 ),
             )
+            if width > 550:
+                figure.update_traces(
+                    line_width=1.5,
+                    selector={"type": "scatter", "mode": "lines", "name": "Cum. Return"},
+                )
             metrics = ChartCallback.build_annual_return_metrics(
                 (figure.layout.meta or {}).get("annual_metrics", [])
             )

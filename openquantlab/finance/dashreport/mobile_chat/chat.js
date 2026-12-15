@@ -16,6 +16,7 @@
   const running = new Map();
   const scheduledStreams = new Map();
   const chartFrames = new WeakMap();
+  const narrowChartViewport = matchMedia("(max-width: 550px)");
   let mathReady;
   let mathQueue = Promise.resolve();
   const markdownVersions = new WeakMap();
@@ -41,6 +42,19 @@
         message?.method === "ui/notifications/size-changed" &&
         Number.isFinite(height) && height > 0 && height <= 12000) {
       frame.style.setProperty("--mcp-chart-height", `${Math.ceil(height)}px`);
+    }
+  });
+
+  function sendChartViewport(frame) {
+    // The sandboxed frame has an opaque origin. Only send the viewport category.
+    frame.contentWindow?.postMessage({
+      method: "openquantlab/chart-viewport", narrow: narrowChartViewport.matches,
+    }, "*");
+  }
+
+  narrowChartViewport.addEventListener("change", () => {
+    for (const frame of messages.querySelectorAll(".chart-card iframe")) {
+      if (chartFrames.get(frame.contentWindow) === frame) sendChartViewport(frame);
     }
   });
 
@@ -477,6 +491,8 @@
       chartFrames.set(chart.contentWindow, chart);
       const embeddedUrl = new URL(url);
       embeddedUrl.searchParams.set("embed", "mobile-chat");
+      embeddedUrl.searchParams.set("viewport", narrowChartViewport.matches ? "narrow" : "wide");
+      chart.addEventListener("load", () => sendChartViewport(chart));
       chart.src = embeddedUrl.href;
       const link = node("a", "Open chart in a new tab", parent);
       link.href = url.href;
