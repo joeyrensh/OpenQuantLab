@@ -147,12 +147,15 @@ def _wide_industry_trend(source):
     if svg.tag != "{http://www.w3.org/2000/svg}svg" or svg.get("viewBox") != "0 0 300 120":
         return None
 
+    wide_width = 360
+    horizontal_scale = wide_width / 300
+
     def expand_x(value):
-        return f"{float(value) * 1.5:.3f}"
+        return f"{float(value) * horizontal_scale:.3f}"
 
     # The exported paths and point lists use comma-separated x,y coordinates.
-    svg.set("width", "450")
-    svg.set("viewBox", "0 0 450 120")
+    svg.set("width", str(wide_width))
+    svg.set("viewBox", f"0 0 {wide_width} 120")
     try:
         for element in svg.iter():
             for attr in ("d", "points"):
