@@ -26,6 +26,11 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, Val
 
 from finance import FINANCE_ROOT
 from finance.dashreport.analysis_markdown import render_analysis_html
+from finance.dashreport.chat_state import ChatState
+from finance.dashreport.chat_context import (
+    Clarification, ConversationStore, MARKET_ALIASES, RANK_ALIASES, STRATEGY_ALIASES,
+    dimensions, market_answer, view_conflicts,
+)
 from finance.dashreport.pages.cron_manager import CronManager
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryInput, ComposedQueryOutput, InstrumentKind, InstrumentSearchInput,
@@ -48,6 +53,7 @@ from finance.utility.task_stream import (
 
 PREFIX = "/dash-financial-report/chat"
 ACCOUNT_CONFIRM_PATH = PREFIX + "/accounts/confirm"
+ConversationId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 CHAT_ROUTER_PROMPT = FINANCE_ROOT / "conf/prompts/mobile_chat.md"
 CHAT_EVIDENCE_PROMPT = CHAT_ROUTER_PROMPT.with_name("mobile_chat_evidence.md")
 ASSETS = Path(__file__).with_name("mobile_chat")
@@ -110,6 +116,8 @@ class InstrumentLookup(BaseModel):
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=1500)
+    conversation_id: ConversationId | None = None
+    tab_scoped: bool = False
     history: list[str] = Field(default_factory=list, max_length=6)
     last_clarification: str | None = Field(default=None, max_length=600)
     theme: Literal["light", "dark"] = "light"
@@ -235,15 +243,11 @@ class StrategyResearchIntent(BaseModel):
     symbol: str | InstrumentReference | None
     year_return: bool
     steps: list[QueryStep] | None
-    request_history_index: int | None = Field(
-        ge=1, le=6, description="One-based index of the original analysis request in history when answering a clarification.",
-    )
-
     @model_validator(mode="before")
     @classmethod
-    def fill_legacy_history_index(cls, data):
-        if isinstance(data, dict) and data.get("intent") == "strategy_research" and "request_history_index" not in data:
-            return {**data, "request_history_index": None}
+    def ignore_legacy_history_index(cls, data):
+        if isinstance(data, dict) and "request_history_index" in data:
+            return {key: value for key, value in data.items() if key != "request_history_index"}
         return data
 
 
@@ -254,8 +258,11 @@ class AnalysisPresetIntent(BaseModel):
     symbol: str | InstrumentReference | None
     preset: str | None
     number: int | None
-    scope: Literal["previous_query"] | None = Field(
-        default=None, description="Use the validated filtered holdings from an earlier round of this request."
+    scope: Literal["whole_page", "result_ref"] | None = Field(
+        default=None, description="Use the ordinary preset scope or an explicitly selected filtered holdings result."
+    )
+    result_ref: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$", description="Server result ID from filtered_results, or null for whole_page."
     )
 
 
@@ -301,11 +308,25 @@ class AccountManagementIntent(BaseModel):
     username: str | None
 
 
+class AnalysisClarification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    missing: Literal["market", "strategy", "instrument", "scope", "other"]
+    strategy: Literal["main", "dynamic"] | None
+    action: StrategyResearchIntent | AnalysisPresetIntent
+
+
 class ModelPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     public_summary: str = Field(
         max_length=PUBLIC_SUMMARY_LIMIT,
         description="First JSON field. A short user-facing overview of the data and next steps for this round.",
+    )
+    clarification_id: str | None = Field(
+        pattern=r"^[0-9a-f]{32}$",
+        description="Pending clarification ID when this turn answers it. Null for a standalone request.",
+    )
+    clarification: AnalysisClarification | None = Field(
+        description="Incomplete analysis action and missing field when asking a follow-up; otherwise null."
     )
     outcome: Literal["respond", "observe", "clarify"]
     reply: str
@@ -320,7 +341,7 @@ class ModelPlan(BaseModel):
     @classmethod
     def fill_legacy_fields(cls, data):
         if isinstance(data, dict):
-            return {"public_summary": "", "outcome": "respond", **data}
+            return {"public_summary": "", "outcome": "respond", "clarification": None, "clarification_id": None, **data}
         return data
 
 
@@ -351,7 +372,8 @@ class PlannedCall:
     result_target: str | None = None
     unavailable: str | None = None
     row_number: int | None = None
-    use_previous_query: bool = False
+    analysis_scope: Literal["whole_page", "result_ref"] | None = None
+    result_ref: str | None = None
 
 
 @dataclass
@@ -413,8 +435,18 @@ class ClarificationNeeded(ValueError):
     """The user must supply a value before the action can be prepared."""
 
 
+class AnalysisMarketNeeded(ClarificationNeeded):
+    def __init__(self, question, action, strategy):
+        super().__init__(question)
+        self.proposal = AnalysisClarification(missing="market", strategy=strategy, action=action)
+
+
 class InvalidPlan(ValueError):
     """The model returned more actions than a planning round can accept."""
+
+
+class InvalidPresetSelector(ValueError):
+    """The model did not identify one entry in the current preset catalog."""
 
 
 class MCPServiceError(RuntimeError):
@@ -424,6 +456,7 @@ class MCPServiceError(RuntimeError):
 class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern="^[0-9a-f]{32}$")
+    conversation_id: ConversationId | None = None
 
 
 class CronPreviewRequest(Confirmation):
@@ -466,14 +499,8 @@ class Pending:
     preview: dict
     theme: str
 
-
-@dataclass(frozen=True)
-class TrackedJob:
-    owner: str
-    expires: float
-    kind: str
-    theme: str
-    analysis_kind: str = ""
+    def confirmation(self):
+        return {"id": self.id, "tool": self.name, **self.preview}
 
 
 @asynccontextmanager
@@ -688,7 +715,7 @@ def planner_observation(output):
                                        if key in parameters}}
     snapshot = {}
     remaining = 4400
-    truncated = False
+    truncated = data.get("next_offset") is not None or bool(data.get("offset", 0))
     for key in OBSERVATION_FIELDS[tool]:
         if key not in data:
             continue
@@ -701,10 +728,13 @@ def planner_observation(output):
                 if len(json.dumps([*sample, compact], ensure_ascii=False)) > min(2200, remaining):
                     break
                 sample.append(compact)
+                truncated |= compact != item
             truncated |= len(sample) < len(value)
             value = sample
         else:
-            value = compact_observation(value)
+            compact = compact_observation(value)
+            truncated |= compact != value
+            value = compact
         size = len(key) + len(json.dumps(value, ensure_ascii=False)) + 5
         if size <= remaining:
             snapshot[key] = value
@@ -749,7 +779,8 @@ def analysis_scope_summary(query, result, chinese):
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
                last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
                settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None,
-               last_instrument_ambiguous=False, observed_instrument_ambiguous=False, on_public_summary=None):
+               last_instrument_ambiguous=False, observed_instrument_ambiguous=False, on_public_summary=None,
+               pending_clarification=None, continuation_view=None, filtered_results=()):
     context = {
         "tools": [tool for tool in tools if tool["name"] not in ACCOUNT_WRITE],
         "account_tools": [tool["name"] for tool in tools if tool["name"] in ACCOUNT_WRITE],
@@ -764,6 +795,9 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "observations": observations,
         "remaining_iterations": remaining_iterations,
         "last_clarification": last_clarification,
+        "pending_clarification": pending_clarification,
+        "continuation_view": continuation_view,
+        "filtered_results": filtered_results,
         "observed_instrument_lookup": observed_lookup.model_dump() if observed_lookup else None,
         "observed_instrument_ambiguous": observed_instrument_ambiguous,
     }
@@ -797,6 +831,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
             "schedule_settings": schedules,
             "last_scheduled_task": last_scheduled_task,
             "last_strategy_view": strategy_view,
+            "pending_clarification": pending_clarification,
         }, ensure_ascii=False)
         repair_settings = {
             **llm_settings,
@@ -995,12 +1030,24 @@ def mentions(text, value, *, whole_symbol=False):
     return needle in text
 
 
+def explicit_preset_request(text, presets):
+    names = [entry[key] for entry in presets for key in ("value", "label")]
+    terms = ("内置分析", "预设", "preset", "saved analysis")
+    if any(mentions(text, name) for name in (*names, *terms)):
+        return True
+    return bool(re.search(
+        r"第\s*[一二三四五六七八九十百\d]+\s*(?:项|个)\s*分析"
+        r"|\b(?:first|second|third|\d+(?:st|nd|rd|th))\s+(?:analysis|workflow)\b", text, re.IGNORECASE,
+    ))
+
+
 def _view_schedule_task(view):
     return STRATEGY_TASK_BY_MARKET.get(view.split("_", 1)[0]) if view else None
 
 
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
-                       history=(), last_scheduled_task=None, observed_lookup=None, last_clarification=None):
+                       history=(), last_scheduled_task=None, observed_lookup=None, continuation=None,
+                       filtered_results=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -1009,11 +1056,38 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         raise ClarificationNeeded(zh if chinese else en)
 
     def quoted_in_conversation(phrase, *, whole_symbol=False):
-        return any(mentions(turn, phrase, whole_symbol=whole_symbol) for turn in (text, *history))
+        grounded_turns = continuation.turns(text) if continuation else (text, *history)
+        return any(mentions(turn, phrase, whole_symbol=whole_symbol) for turn in grounded_turns)
 
     views = {page["view"]: page for page in (catalog or {}).get("views", [])}
 
+    def check_view(view_id, reference=None):
+        # The current request outranks the previous view. A market-only answer
+        # keeps the strategy dimension of the verified clarification request.
+        if view_conflicts(view_id, text) or (reference and view_conflicts(view_id, reference)):
+            ask("策略页面与指定的市场或策略不一致。请确认要使用哪个页面。",
+                "The page conflicts with the specified market or strategy. Which page should I use?")
+        if view_id and continuation and market_answer(text):
+            original_strategies = dimensions(continuation.request, STRATEGY_ALIASES)
+            strategy = view_id.partition("_")[2] or "main"
+            if len(original_strategies) == 1 and strategy not in original_strategies:
+                ask("请确认原分析目标使用哪个策略页面。", "Which strategy page should I use for the original analysis?")
+
+    def check_market(market):
+        markets = dimensions(text, MARKET_ALIASES)
+        if market and market != "all" and len(markets) == 1 and market not in markets:
+            ask("计划中的市场与当前请求不一致。请确认 A 股或美股。",
+                "The planned market conflicts with the request. Confirm A-shares or US equities.")
+
     def selected_page(intent):
+        markets = dimensions(text, MARKET_ALIASES)
+        strategies = dimensions(text, STRATEGY_ALIASES)
+        if len(markets) == len(strategies) == 1:
+            check_view(intent.view)
+            market = next(iter(markets))
+            grounded = f"{market}_dynamic" if "dynamic" in strategies else market
+            if grounded in views:
+                return views[grounded]
         view_id = None
         if intent.page_reference and quoted_in_conversation(intent.page_reference):
             view_id = intent.view
@@ -1022,9 +1096,14 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if view_id not in views:
             ask("要查看哪个页面？请指定 A 股或美股，以及主策略或动态策略。",
                 "Which page should I use: A-share or US, main or dynamic strategy?")
+        check_view(view_id, intent.page_reference)
         return views[view_id]
 
     for intent in plan.actions:
+        if continuation and isinstance(intent, (StrategyResearchIntent, AnalysisPresetIntent)):
+            resolved_view = continuation.view_after_market(text)
+            if resolved_view and intent.view is None:
+                intent = intent.model_copy(update={"view": resolved_view})
         if isinstance(intent, AccountManagementIntent):
             if role != "admin":
                 raise HTTPException(403, "Only super admins can manage users.")
@@ -1092,6 +1171,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, BacktestIntent):
             if not intent.market:
                 ask("要在哪个市场回测？", "Which market should I backtest?")
+            check_market(intent.market)
             if not intent.symbols or not all(
                 quoted_in_conversation(symbol, whole_symbol=True) or (
                     observed_lookup and observed_lookup.market == intent.market
@@ -1117,6 +1197,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, BacktestCandidatesIntent):
             if not intent.market:
                 ask("要查看 A 股还是美股的回测候选标的？", "Show backtest candidates for A-shares or US equities?")
+            check_market(intent.market)
             limit = 100 if intent.limit is None else intent.limit
             if not 1 <= limit <= 200:
                 ask("回测候选标的数量须在 1 到 200 之间。", "Choose a backtest candidate limit between 1 and 200.")
@@ -1126,6 +1207,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, TradeDateIntent):
             if not intent.market:
                 ask("要查询 A 股还是美股的交易日？", "Which market's trading date should I use, A-shares or US equities?")
+            check_market(intent.market)
             arguments = intent.model_dump(mode="json", exclude={"intent"}, exclude_none=True)
             calls.append(PlannedCall("get_trade_date", arguments))
             continue
@@ -1137,20 +1219,40 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, AnalysisPresetIntent):
             if role != "admin":
                 raise HTTPException(403, "Only super admins can run AI research.")
-            if bool(intent.preset) == (intent.number is not None):
-                ask("请指定一个分析预设的名称或编号。", "Choose one analysis preset by name or number.")
-            preset = intent.preset
+            presets = (await call("list_analysis_presets"))["presets"]
+            preset = None
+            if intent.preset:
+                name = normalize("NFKC", intent.preset).strip().casefold()
+                matches = {item["value"] for item in presets
+                           if name in (item["value"].casefold(), normalize("NFKC", item["label"]).casefold())}
+                if len(matches) != 1:
+                    raise InvalidPresetSelector("The preset name must identify one entry in analysis_presets.")
+                preset = next(iter(matches))
             if intent.number is not None:
-                presets = (await call("list_analysis_presets"))["presets"]
                 if not 1 <= intent.number <= len(presets):
-                    ask(f"请选择第 1 到第 {len(presets)} 项分析预设。", f"Choose a preset from 1 to {len(presets)}.")
-                preset = presets[intent.number - 1]["value"]
-            if not intent.view and not intent.symbol:
+                    raise InvalidPresetSelector(f"The preset number must be between 1 and {len(presets)}.")
+                numbered = presets[intent.number - 1]["value"]
+                if preset is not None and preset != numbered:
+                    raise InvalidPresetSelector("The preset name and number identify different catalog entries.")
+                preset = numbered
+            if preset is None:
+                raise InvalidPresetSelector("Select a preset name or a 1-based number from analysis_presets.")
+            view, result_ref = intent.view, intent.result_ref
+            if intent.scope == "result_ref" and filtered_results:
+                if result_ref is None:
+                    eligible = [result for result in filtered_results.values()
+                                if view is None or view == result.query.view]
+                    if len(eligible) == 1:
+                        result_ref = eligible[0].id
+                if view is None and (matched := filtered_results.get(result_ref)):
+                    view = matched.query.view
+            if not view and not intent.symbol:
                 ask("要在哪个策略页面执行该分析？", "Which strategy page should I analyze?")
-            arguments = {"view": intent.view, "kind": "custom_query", "preset": preset}
+            check_view(view)
+            arguments = {"view": view, "kind": "custom_query", "preset": preset}
             if intent.symbol:
                 arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
-            calls.append(PlannedCall(ANALYSIS, arguments, use_previous_query=intent.scope == "previous_query"))
+            calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=intent.scope, result_ref=result_ref))
             continue
 
         if isinstance(intent, InstrumentSearchIntent):
@@ -1158,6 +1260,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 ask("要查询哪个标的？请输入名称或代码。", "Which instrument should I look up? Provide a name or code.")
             if intent.market is None:
                 ask("要在哪个市场查询？请指定 A 股或美股。", "Which market should I search, A-shares or US equities?")
+            check_market(intent.market)
             try:
                 parameters = InstrumentPageRequest(
                     tool="search_instruments", market=intent.market, query=intent.query,
@@ -1178,6 +1281,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 ask("要操作 A 股还是美股的策略调度？", "Which schedule do you mean, A-shares or US?")
             if intent.market and intent.job:
                 ask("要修改策略调度还是指定的后台任务？", "Which scheduler job should I use?")
+            check_market(intent.market)
             job = intent.job or f"{intent.market}_stock"
             if isinstance(intent, ScheduleReadIntent):
                 if intent.job and not any(task["name"] == job for task in (await call("list_cron_tasks"))["jobs"]):
@@ -1213,6 +1317,11 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 if not intent.basis or not quoted_in_conversation(intent.basis_reference):
                     ask("行业要按什么口径排名？例如页面原排名、持仓股票数、策略盈亏、收益率或胜率。",
                         "Rank industries by existing page rank, number of held stocks, profit, return ratio, or win rate?")
+                for source in (text, intent.basis_reference):
+                    criteria = dimensions(source, RANK_ALIASES)
+                    if len(criteria) == 1 and intent.basis not in criteria:
+                        ask("计划中的排名指标与请求不一致。请确认要使用的行业排名指标。",
+                            "The planned ranking metric conflicts with your request. Which industry ranking metric should I use?")
                 required_table = "detail" if intent.basis == "holding_count" else "category"
                 if required_table not in page["tables"]:
                     ask(f"{page['name_zh']}没有这个排名所需的行业表。要改查主策略，还是按持仓股票数排名？",
@@ -1253,7 +1362,26 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                     calls.append(chart)
             continue
 
-        view = selected_page(intent) if isinstance(intent, ComposedQueryIntent) else views.get(intent.view)
+        if isinstance(intent, ComposedQueryIntent):
+            view = selected_page(intent)
+        else:
+            check_view(intent.view)
+            view = views.get(intent.view)
+        if isinstance(intent, StrategyResearchIntent) and not intent.symbol:
+            source_turns = continuation.turns(text) if continuation else (text,)
+            source = "\n".join(source_turns)
+            if not dimensions(source, MARKET_ALIASES) and not (
+                view and intent.view == strategy_view
+            ):
+                strategies = dimensions(source, STRATEGY_ALIASES)
+                strategy = next(iter(strategies)) if len(strategies) == 1 else None
+                question = (
+                    "要分析 A 股还是美股？" if strategy else "请指定要分析的市场和策略页面。"
+                ) if chinese else (
+                    "Which market should I analyze, A-shares or US equities?" if strategy
+                    else "Which market and strategy page should I analyze?"
+                )
+                raise AnalysisMarketNeeded(question, intent.model_copy(update={"view": None}), strategy)
         if isinstance(intent, StrategyTableIntent) and intent.table == "catalog":
             if intent.row_number is not None:
                 ask("要从哪张表选择这一行？", "Which table should I select this row from?")
@@ -1299,15 +1427,13 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if intent.year_return and not intent.symbol:
                 ask("要计算哪只股票的近一年涨幅？", "Which stock should I use for the rolling-year return?")
             research_prompt = text
-            if (index := intent.request_history_index) is not None:
-                if not last_clarification or index > len(history) or not history[index - 1].strip():
-                    ask("请把原始分析目标和补充条件一起发给我。",
-                        "Send the original analysis request with the additional details.")
-                turns = (*history[index - 1:], text)
-                research_prompt = "\n".join(turn.strip() for turn in turns if turn.strip())
+            if continuation:
+                research_prompt = "\n".join(continuation.turns(text))
                 if len(research_prompt) > 8000:
                     ask("请把分析目标和补充条件简要合并到一条消息里。",
                         "Summarize the analysis request and additional details in one message.")
+            elif market_answer(text):
+                ask("请补充你要分析的原始问题。", "Please include the original analysis question.")
             arguments = {"view": intent.view, "kind": "custom_query", "prompt": research_prompt}
             if intent.symbol:
                 arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
@@ -1344,12 +1470,18 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
     return calls
 
 
+def conversation_owner(login_owner, conversation_id):
+    if conversation_id is None:
+        return login_owner
+    return sha256(f"{login_owner}\0{conversation_id}".encode()).hexdigest()
+
+
 def register_mobile_chat(server, session_claims):
-    # The Dash entry point runs one process. Confirmations and job access are
-    # bounded to the signed login session and expire across process restarts.
+    # Each conversation owns its previews and recoverable submissions.
     pending: dict[str, Pending] = {}
-    jobs: dict[str, TrackedJob] = {}
+    state = ChatState()
     planner_slots = asyncio.Semaphore(2)
+    conversations = ConversationStore()
 
     def require_https(request):
         if request.url.scheme == "https":
@@ -1358,7 +1490,7 @@ def register_mobile_chat(server, session_claims):
         if request.url.hostname not in loopback or request.client is None or request.client.host not in loopback:
             raise HTTPException(403, "Open the Strategy Assistant over HTTPS.")
 
-    def authorize(request, *, post=False):
+    def authorize(request, *, post=False, conversation_id=None):
         require_https(request)
         claims = session_claims()
         role, session = claims.get("role"), claims.get("sid")
@@ -1368,32 +1500,24 @@ def register_mobile_chat(server, session_claims):
             origin = urlsplit(request.headers.get("origin", ""))
             if origin.scheme != request.url.scheme or origin.netloc != request.headers.get("host"):
                 raise HTTPException(403, "Invalid request origin.")
-        return role, session
+        owner = sha256(f"{claims.get('user_id', '')}\0{session}".encode()).hexdigest()
+        return role, conversation_owner(owner, conversation_id)
 
     def tracked_job(role, owner, job_id):
-        job = jobs.get(job_id) if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else None
-        if not job or job.owner != owner or job.expires <= monotonic():
+        job = state.job(owner, job_id) if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else None
+        if not job:
             raise HTTPException(404, "This task was not found in the current session.")
         if job.kind != "backtest" and role != "admin":
             raise HTTPException(403, "Only super admins can view this task.")
         return job
 
     def backtest_in_conversation(owner, run_id):
-        job = jobs.get(run_id)
-        return bool(job and job.owner == owner and job.kind == "backtest" and job.expires > monotonic())
+        job = state.job(owner, run_id) if run_id else None
+        return bool(job and job.kind == "backtest")
 
-    def owned_job(request, job_id):
-        role, owner = authorize(request)
+    def owned_job(request, job_id, conversation_id):
+        role, owner = authorize(request, conversation_id=conversation_id)
         return role, tracked_job(role, owner, job_id)
-
-    def remember_job(job_id, owner, *, kind, theme, analysis_kind=""):
-        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
-            raise HTTPException(502, "MCP did not return a task ID.")
-        now = monotonic()
-        for key in list(jobs):
-            if jobs[key].expires <= now:
-                jobs.pop(key)
-        jobs[job_id] = TrackedJob(owner, now + 86400, kind, theme, analysis_kind)
 
     async def preview_cron(call, arguments, *, reviewed=False):
         name = arguments.get("name")
@@ -1420,7 +1544,7 @@ def register_mobile_chat(server, session_claims):
         }, raw
 
     async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None,
-                      observed_instrument_ambiguous=False, scope_query=None):
+                      observed_instrument_ambiguous=False, scope_result=None):
         if action in ACCOUNT_WRITE:
             return arguments, arguments
 
@@ -1549,9 +1673,13 @@ def register_mobile_chat(server, session_claims):
                         else "Enter a stock symbol for this analysis preset."
                     )
             research = {}
-            if scope_query is not None:
+            if preset and scope_result is None:
+                chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
+                research["scope_summary"] = ("预设默认范围" if chinese else "Default preset scope")
+            if scope_result is not None:
                 if not preset or "local_query" in arguments or "year_return" in arguments:
                     raise HTTPException(422, "Use one preset and the observed holdings filter.")
+                scope_query = scope_result.query
                 data = await call("query_strategy_data", {
                     "query": scope_query.model_dump(mode="json"), "limit": ANALYSIS_SCOPE_PAGE_SIZE,
                 })
@@ -1564,6 +1692,12 @@ def register_mobile_chat(server, session_claims):
                 except ValueError as exc:
                     raise ClarificationNeeded("无法确定完整的分析标的，请缩小持仓筛选范围。" if chinese else
                                               "Unable to verify all matching instruments. Narrow the holdings filter.") from exc
+                as_of = data.get("holdings_as_of") or data.get("as_of")
+                current_sample = tuple(row["SYMBOL"] for row in data["rows"][:len(scope_result.sample_symbols)])
+                if (as_of != scope_result.as_of or data["total"] != scope_result.total
+                        or current_sample != scope_result.sample_symbols):
+                    raise ClarificationNeeded("这组持仓筛选结果已更新。请重新查询后再分析。" if chinese else
+                                              "The filtered holdings have changed. Query them again before analyzing.")
                 if symbol and symbols != [symbol]:
                     raise ClarificationNeeded("所选预设需要单只股票，请将筛选范围缩小到该股票。" if chinese else
                                               "Select a filter that matches only the stock required by this preset.")
@@ -1677,25 +1811,27 @@ def register_mobile_chat(server, session_claims):
 
     @server.get(PREFIX + "/session")
     async def whoami(request: Request):
-        role, _ = authorize(request)
-        return JSONResponse({"role": role}, headers={"Cache-Control": "no-store"})
+        role, owner = authorize(request)
+        return JSONResponse({"role": role, "identity": owner}, headers={"Cache-Control": "no-store"})
 
     def pending_for(owner):
         item = pending.get(owner)
         return item if item and item.expires > monotonic() else None
 
+    @server.get(PREFIX + "/conversation")
+    async def restore_conversation(request: Request, conversation_id: ConversationId):
+        role, owner = authorize(request, conversation_id=conversation_id)
+        item = pending_for(owner)
+        preview = {"confirmation": item.confirmation()} if item and (
+            role == "admin" or item.name not in ADMIN_WRITE
+        ) else {}
+        return JSONResponse(preview, headers={"Cache-Control": "no-store"})
+
     async def session_status(role, owner):
         item = pending_for(owner)
-        tracked = [
-            (job_id, job) for job_id, job in jobs.items()
-            if job.owner == owner and job.expires > monotonic()
-        ][-8:]
-        current = []
-        if tracked:
-            async with connect_mcp(role) as session:
-                for job_id, job in tracked:
-                    state = await call_tool(session, *task_call(job, job_id))
-                    current.append({"id": job_id, "kind": job.kind, "status": state["status"]})
+        restored = await recover_jobs(role, owner)
+        current = [{"id": job["job_id"], "kind": job["kind"], "status": job["status"]}
+                   for job in restored["jobs"]]
         return {"results": [{"tool": "session_status", "data": {
             "pending": item.name if item else None, "jobs": current,
         }}]}
@@ -1715,7 +1851,9 @@ def register_mobile_chat(server, session_claims):
 
     @server.post(PREFIX + "/messages")
     async def messages(request: Request, message: ChatMessage):
-        role, owner = authorize(request, post=True)
+        # Older Chat pages already send a conversation ID but use login-scoped task endpoints.
+        role, owner = authorize(request, post=True,
+                                conversation_id=message.conversation_id if message.tab_scoped else None)
         if not message.text.strip():
             raise HTTPException(422, "Enter a message.")
         if "text/event-stream" not in request.headers.get("accept", ""):
@@ -1783,11 +1921,13 @@ def register_mobile_chat(server, session_claims):
                     )
                     schedules = dash_settings["parameters"].get("schedule_settings", {})
                 recent = [
-                    {"kind": job.kind, "id": job_id}
-                    for job_id, job in jobs.items() if job.owner == owner and job.expires > monotonic()
-                ][-8:]
+                    {"kind": job.kind, "id": job.id}
+                    for job in state.jobs(owner, allow_admin=role == "admin")
+                ]
                 history = [item[:1500] for item in message.history]
-                lookup_turns = (text, *history) if message.last_clarification else (text,)
+                conversation = conversations.get(owner, message.conversation_id)
+                pending_clarification = conversation.clarification
+                continuation = None
                 instrument_evidence = InstrumentEvidence()
 
                 async def execute_reads(actions, evidence):
@@ -1839,7 +1979,7 @@ def register_mobile_chat(server, session_claims):
                                     outputs.append(chart)
                             continue
                         data = await call(action.name, arguments)
-                        evidence.add_result(action, data, lookup_turns)
+                        evidence.add_result(action, data, continuation.turns(text) if continuation else (text,))
                         if action.result_tool == "chart_catalog":
                             views = [view for view in data["views"] if view["view"] == action.result_target]
                             output = {"tool": "list_views", "data": {**data, "views": views}}
@@ -1854,14 +1994,57 @@ def register_mobile_chat(server, session_claims):
                             output = {"tool": action.name, "data": data}
                         if paginated and action.row_number is None:
                             output["pagination"] = arguments
+                        query = None
+                        scope_data = data
+                        if action.name == "query_strategy_data":
+                            query = StrategyQuery.model_validate(arguments["query"])
+                        elif action.name == "query_table" and arguments.get("table") == "detail":
+                            filters = [
+                                {"op": "filter", "field": field, "operator": operator, "value": arguments[key]}
+                                for key, field, operator in (("symbol", "SYMBOL", "eq"), ("industry", "IND", "contains"))
+                                if arguments.get(key)
+                            ]
+                            if action.row_number is not None:
+                                rows = data["rows"]
+                                if data["offset"] == action.row_number - 1 and len(rows) == 1 and rows[0].get("SYMBOL"):
+                                    filters = [{"op": "filter", "field": "SYMBOL", "operator": "eq",
+                                                "value": rows[0]["SYMBOL"]}]
+                                    scope_data = {**data, "total": 1, "offset": 0, "next_offset": None}
+                                else:
+                                    filters = []
+                            if filters:
+                                query = StrategyQuery(view=arguments["view"], steps=[
+                                    {"op": "table", "table": "detail", "view": None}, *filters,
+                                ])
+                        if query:
+                            try:
+                                query = validate_analysis_scope_query(query, query.view)
+                            except ValueError:
+                                pass
+                            else:
+                                if reference := conversation.remember(query, scope_data):
+                                    output["result_ref"] = reference.id
                         outputs.append(output)
                     return {"results": outputs, "watches": watches, "scheduled_watches": scheduled_watches,
                             "streamed_charts": streamed_charts}
 
-                def clarify(reply):
+                def clarify(reply, analysis=None):
                     fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
                                 "Specify the information, page, or action you want.")
-                    return {"reply": reply.strip()[:600] or fallback, "clarification": True,
+                    question = reply.strip()[:600] or fallback
+                    original_request = continuation.request if continuation else text
+                    if (analysis and isinstance(analysis.action, AnalysisPresetIntent)
+                            and not explicit_preset_request(original_request, analysis_presets)):
+                        analysis = None
+                    proposal = analysis.model_dump(mode="json") if analysis else None
+                    if continuation and len(continuation.additions) < 4:
+                        conversation.clarification = Clarification(
+                            continuation.request, question, additions=(*continuation.additions, text),
+                            analysis=proposal or continuation.analysis,
+                        )
+                    else:
+                        conversation.clarification = Clarification(text, question, analysis=proposal)
+                    return {"reply": question, "clarification": True,
                             **instrument_evidence.response_fields()}
 
                 async def repair_field(text, query, error):
@@ -1877,7 +2060,16 @@ def register_mobile_chat(server, session_claims):
                 last_scheduled_task = message.last_scheduled_task or _view_schedule_task(message.last_scheduled_market)
                 observations = []
                 observed_calls = []
-                observed_scopes = []
+                continuation_view = pending_clarification.view_after_market(text) if pending_clarification else None
+                pending_analysis = (AnalysisClarification.model_validate(pending_clarification.analysis)
+                                    if pending_clarification and pending_clarification.analysis else None)
+                completed_analysis = None
+                if pending_analysis and pending_analysis.missing == "market" and continuation_view:
+                    candidate = pending_analysis.action
+                    if isinstance(candidate, StrategyResearchIntent) or explicit_preset_request(
+                        pending_clarification.request, analysis_presets,
+                    ):
+                        completed_analysis = candidate.model_copy(update={"view": continuation_view})
 
                 for remaining in range(iterations, 0, -1):
                     observed_lookup = instrument_evidence.lookup()
@@ -1887,23 +2079,63 @@ def register_mobile_chat(server, session_claims):
                                  f"Reviewing data · round {round_number} of {iterations}…")
                         await emit("stage", {"message": stage})
                     try:
-                        async with planner_slots:
-                            plan = await run_plan_round(
-                                emit, round_number, message.text, history, tools, paths, recent, schedules, analysis_presets,
-                                catalog, message.strategy_view, message.last_instrument,
-                                pending_action.name if pending_action else None, last_backtest_id, last_scheduled_task,
-                                settings=llm_settings, observations=observations[-8:], remaining_iterations=remaining,
-                                last_clarification=message.last_clarification, observed_lookup=observed_lookup,
-                                last_instrument_ambiguous=message.last_instrument_ambiguous,
-                                observed_instrument_ambiguous=instrument_evidence.ambiguous,
+                        if completed_analysis is not None:
+                            plan = ModelPlan(
+                                public_summary="", outcome="respond", reply="",
+                                clarification_id=pending_clarification.id, actions=[completed_analysis],
                             )
+                            completed_analysis = None
+                        else:
+                            async with planner_slots:
+                                plan = await run_plan_round(
+                                    emit, round_number, message.text, history, tools, paths, recent, schedules, analysis_presets,
+                                    catalog, message.strategy_view, message.last_instrument,
+                                    pending_action.name if pending_action else None, last_backtest_id, last_scheduled_task,
+                                    settings=llm_settings, observations=observations[-8:], remaining_iterations=remaining,
+                                    last_clarification=pending_clarification.question if pending_clarification else None,
+                                    pending_clarification=pending_clarification.prompt_fields() if pending_clarification else None,
+                                    continuation_view=continuation_view,
+                                    filtered_results=[reference.prompt_fields() for reference in reversed(conversation.results.values())],
+                                    observed_lookup=observed_lookup,
+                                    last_instrument_ambiguous=message.last_instrument_ambiguous,
+                                    observed_instrument_ambiguous=instrument_evidence.ambiguous,
+                                )
                     except (ValidationError, InvalidPlan):
                         LOG.warning("Strategy Assistant generated an invalid plan.")
                         observations.append({"error": "The plan did not match the declared schema. Return a valid plan."})
                         continue
 
+                    continuation = None
+                    if plan.clarification_id or (pending_clarification and market_answer(text)):
+                        if pending_clarification and plan.clarification_id in (None, pending_clarification.id):
+                            continuation = pending_clarification
+                        else:
+                            return clarify("上一次追问已过期。请重新提供完整请求。" if chinese else
+                                           "The clarification has expired. Please restate the complete request.")
                     if plan.outcome == "clarify":
-                        return clarify(plan.reply)
+                        if continuation and continuation_view and remaining > 1 and (
+                            plan.clarification is None or plan.clarification.missing in {"market", "strategy"}
+                        ):
+                            observations.append({"error": f"The page is resolved as {continuation_view}. "
+                                                 "Complete the pending analysis goal using that page."})
+                            continue
+                        return clarify(plan.reply, plan.clarification)
+                    if continuation and plan.outcome == "respond":
+                        unsafe_preset = any(isinstance(action, AnalysisPresetIntent) for action in plan.actions) and (
+                            (pending_analysis and isinstance(pending_analysis.action, StrategyResearchIntent))
+                            or not explicit_preset_request(continuation.request, analysis_presets)
+                        )
+                        switched_goal = pending_analysis and plan.actions and not any(
+                            isinstance(action, type(pending_analysis.action)) for action in plan.actions
+                        )
+                        if unsafe_preset or switched_goal:
+                            if remaining > 1:
+                                goal = pending_analysis.action.intent if pending_analysis else "strategy_research"
+                                observations.append({"error": f"The follow-up completes the original {goal} goal. "
+                                                     "Keep that intent and use the resolved page."})
+                                continue
+                            return clarify("请确认原分析目标，或明确指定要使用的预设。" if chinese else
+                                           "Confirm the original research goal or name the analysis preset.")
                     if plan.outcome == "observe" and remaining == 1:
                         break
 
@@ -1922,8 +2154,17 @@ def register_mobile_chat(server, session_claims):
                             plan, call, catalog, role=role, text=text, repair_field=repair_field,
                             strategy_view=message.strategy_view, history=history,
                             last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
-                            last_clarification=message.last_clarification,
+                            continuation=continuation, filtered_results=conversation.results,
                         )
+                    except InvalidPresetSelector as exc:
+                        if remaining > 1:
+                            observations.append({
+                                "error_code": "invalid_preset_selector",
+                                "error": str(exc) + " Keep the requested analysis scope and verified result_ref.",
+                            })
+                            continue
+                        return clarify("请确认要执行的分析预设名称或编号。" if chinese else
+                                       "Confirm the name or number of the analysis preset.")
                     except (InvalidDateFilter, InvalidRatioFilter) as exc:
                         if remaining > 1:
                             observations.append({"error": str(exc)})
@@ -1934,7 +2175,8 @@ def register_mobile_chat(server, session_claims):
                         return clarify("请确认要筛选的日期范围或月份。" if chinese else
                                        "Which date range or calendar month should I use?")
                     except ClarificationNeeded as exc:
-                        return clarify(str(exc))
+                        proposal = exc.proposal if isinstance(exc, AnalysisMarketNeeded) else None
+                        return clarify(str(exc), proposal)
                     if any(action.name in ADMIN_READ | ADMIN_WRITE and action.name not in allowed for action in actions):
                         raise HTTPException(403, "Your role does not have access to this tool.")
                     if any(action.name not in offered for action in actions):
@@ -1955,25 +2197,34 @@ def register_mobile_chat(server, session_claims):
                                            "Should I show the data first or prepare the action for confirmation?")
                         action = confirmed_actions[0]
                         arguments = action.arguments.copy()
-                        scope_query = None
+                        scope_result = None
                         if action.name == ANALYSIS and arguments.get("preset"):
-                            matching_scopes = [query for query in observed_scopes if query.view == arguments.get("view")]
-                            if len(matching_scopes) == 1:
-                                scope_query = matching_scopes[0]
-                            elif action.use_previous_query or matching_scopes:
-                                if remaining > 1 and not matching_scopes:
-                                    observations.append({"error": "Run one filtered holdings query for this view before preparing a scoped preset."})
-                                    continue
-                                return clarify("请明确要用于内置分析的一组持仓筛选条件。" if chinese else
-                                               "Specify one holdings filter to use for this preset.")
+                            if action.analysis_scope == "result_ref":
+                                scope_result = conversation.results.get(action.result_ref)
+                                if not scope_result or scope_result.query.view != arguments.get("view"):
+                                    if conversation.results and remaining > 1:
+                                        observations.append({
+                                            "error": "Bind result_ref to an exact ID in filtered_results and use that "
+                                                     "result's view. Keep the filtered analysis scope.",
+                                        })
+                                        continue
+                                    return clarify("请指定当前策略页面的一组有效持仓筛选结果。" if chinese else
+                                                   "Choose a valid filtered holdings result for this strategy page.")
+                            elif action.analysis_scope != "whole_page" or action.result_ref is not None:
+                                return clarify("要分析整页持仓，还是某次查询筛选出的标的？" if chinese else
+                                               "Analyze the full page or the instruments from a specific filtered query?")
                         if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
                             data, _ = await preview(call, action.name, arguments, role, owner, message=message)
                             return {"results": [{"tool": "cron_preview", "data": data}]}
                         try:
+                            preview_message = message.model_copy(update={
+                                "history": list(continuation.turns(text)[:-1]) if continuation else [],
+                                "last_clarification": continuation.question if continuation else None,
+                            })
                             data, arguments = await preview(
-                                call, action.name, arguments, role, owner, message=message,
+                                call, action.name, arguments, role, owner, message=preview_message,
                                 observed_lookup=observed_lookup, observed_instrument_ambiguous=instrument_evidence.ambiguous,
-                                scope_query=scope_query,
+                                scope_result=scope_result,
                             )
                         except ClarificationNeeded as exc:
                             return clarify(str(exc))
@@ -1987,7 +2238,8 @@ def register_mobile_chat(server, session_claims):
                         if len(pending) >= 256 and owner not in pending:
                             raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
                         item = pending[owner] = Pending(uuid4().hex, action.name, arguments, now + 300, data, message.theme)
-                        return {"reply": plan.reply[:600], "confirmation": {"id": item.id, "tool": action.name, **data},
+                        conversation.clarification = None
+                        return {"reply": plan.reply[:600], "confirmation": item.confirmation(),
                                 **instrument_evidence.response_fields()}
 
                     if plan.outcome == "observe":
@@ -2010,16 +2262,10 @@ def register_mobile_chat(server, session_claims):
                                 observations.append({"tool": action.name, "error": str(exc.detail)[:220]})
                                 continue
                             for output in result["results"]:
-                                observations.append(planner_observation(output))
-                                if action.name == "query_strategy_data":
-                                    query = StrategyQuery.model_validate(action.arguments["query"])
-                                    try:
-                                        scope = validate_analysis_scope_query(query, query.view)
-                                    except ValueError:
-                                        pass
-                                    else:
-                                        if scope not in observed_scopes:
-                                            observed_scopes.append(scope)
+                                observed = planner_observation(output)
+                                if "result_ref" in output:
+                                    observed["result_ref"] = output["result_ref"]
+                                observations.append(observed)
                         instrument_evidence.merge_round(round_evidence)
                         if not made_read:
                             observations.append({"error": "These reads were already attempted. Use their observations, "
@@ -2028,12 +2274,13 @@ def register_mobile_chat(server, session_claims):
 
                     round_evidence = InstrumentEvidence()
                     result = await execute_reads(actions, round_evidence)
+                    conversation.clarification = None
                     instrument_evidence.merge_round(round_evidence)
                     reply = plan.reply[:600]
                     outputs = result["results"]
                     summarized = any("data" in item for item in observations)
                     if not summarized and len(outputs) == 1 and outputs[0]["tool"] == "get_scheduled_strategy_status":
-                        state = outputs[0]["data"]
+                        scheduled_state = outputs[0]["data"]
                         if chinese:
                             labels = {"completed": "日志记录显示已完成。", "error_in_log": "日志有异常记录，未见完成标记。",
                                       "unconfirmed": "日志尚不能确认这次执行是否完成。", "unavailable": "暂时无法读取对应的执行日志。"}
@@ -2042,7 +2289,7 @@ def register_mobile_chat(server, session_claims):
                                       "error_in_log": "The log records an error and no completion marker.",
                                       "unconfirmed": "The log does not confirm completion.",
                                       "unavailable": "The execution log is unavailable."}
-                        reply = labels[state["status"]]
+                        reply = labels[scheduled_state["status"]]
                     return {"reply": reply, **result, "has_observations": summarized,
                             **instrument_evidence.response_fields()}
 
@@ -2076,7 +2323,7 @@ def register_mobile_chat(server, session_claims):
 
     @server.post(PREFIX + "/cancel")
     async def cancel(request: Request, confirmation: Confirmation):
-        _, owner = authorize(request, post=True)
+        _, owner = authorize(request, post=True, conversation_id=confirmation.conversation_id)
         item = pending_for(owner)
         if not item or item.id != confirmation.id:
             raise HTTPException(409, "This preview has expired.")
@@ -2085,7 +2332,7 @@ def register_mobile_chat(server, session_claims):
 
     @server.post(PREFIX + "/cron-preview")
     async def review_cron(request: Request, change: CronPreviewRequest):
-        role, owner = authorize(request, post=True)
+        role, owner = authorize(request, post=True, conversation_id=change.conversation_id)
         if role != "admin":
             raise HTTPException(403, "Only super admins can prepare scheduled tasks.")
         item = pending_for(owner)
@@ -2108,103 +2355,149 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(409, "This task preview has changed. Review the latest preview.")
         updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, data, item.theme)
         pending[owner] = updated
-        return {"confirmation": {"id": updated.id, "tool": updated.name, **data}}
+        return {"confirmation": updated.confirmation()}
 
-    @server.post(PREFIX + "/confirm")
-    async def confirm(request: Request, confirmation: Confirmation):
-        role, owner = authorize(request, post=True)
-        item = pending_for(owner)
-        if role != "admin" and (not item or item.name in ADMIN_WRITE):
-            raise HTTPException(403, "Your role cannot confirm this action.")
-        if not item or item.id != confirmation.id:
-            raise HTTPException(409, "This preview expired or was already submitted. Start a new request.")
-        if item.name in ACCOUNT_WRITE:
-            raise HTTPException(422, "Submit the account fields from the account form.")
-        if item.name == "run_cron_task" and item.preview["needs_review"]:
-            raise HTTPException(422, "Review the scheduled task parameters before confirming.")
-        pending.pop(owner)
+    def read_submission(role, owner, submission_id):
+        entry = state.get(owner, submission_id) if JOB_ID.fullmatch(submission_id) else None
+        if not entry or (entry.action in ADMIN_WRITE and role != "admin"):
+            raise HTTPException(404, "This submission was not found in the current session.")
+        return entry
+
+    def record_submission(owner, entry, status, *, job=None, saved=None, detail=None):
+        response = {"submission_id": entry.id, "status": status}
+        if job is not None:
+            response["job"] = job
+        if saved is not None:
+            response["saved"] = saved
+        if detail:
+            response["detail"] = detail
+        updated = state.finish(owner, entry.id, response,
+                               job_id=job["job_id"] if job else None, job_kind=job["kind"] if job else None)
+        return updated.public()
+
+    async def apply_receipt(session, owner, entry, receipt):
+        if receipt.get("submission_id") != entry.id or receipt.get("action", entry.action) != entry.action:
+            raise ValueError("Unexpected submission receipt")
+        status = receipt.get("status")
+        if status in {"not_found", "unknown"}:
+            return record_submission(owner, entry, "unknown")
+        if status == "submitting":
+            return record_submission(owner, entry, "submitting")
+        if status == "rejected":
+            detail = receipt.get("error")
+            return record_submission(owner, entry, status, detail=detail if isinstance(detail, str) else None)
+        result = receipt.get("result")
+        if status != "accepted" or not isinstance(result, dict):
+            raise ValueError("Invalid submission receipt")
+        kind = {BACKTEST: "backtest", ANALYSIS: "analysis", "run_cron_task": "cron"}.get(entry.action)
+        if kind:
+            job_id = result.get("run_id" if kind == "backtest" else "job_id")
+            if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+                raise ValueError("MCP receipt did not contain a task ID")
+            job = {**result, "job_id": job_id, "kind": kind}
+            return record_submission(owner, entry, "accepted", job=job)
+        if entry.action in ACCOUNT_WRITE:
+            if not isinstance(result.get("user"), dict):
+                raise ValueError("MCP receipt did not contain the account result")
+            return record_submission(owner, entry, "accepted", saved=True)
+        try:
+            current = await call_tool(session, "get_settings")
+            verified = current["revision"] == result["revision"]
+        except Exception:
+            verified = False
+        return record_submission(owner, entry, "accepted", saved={**result, "verified": verified})
+
+    async def lookup_receipt(session, owner, entry):
+        receipt = await call_tool(session, "get_chat_submission", {"submission_id": entry.id})
+        return await apply_receipt(session, owner, entry, receipt)
+
+    async def reconcile_submission(role, owner, entry):
+        if entry.status in {"accepted", "rejected"}:
+            return entry.public()
+        try:
+            async with asyncio.timeout(10), connect_mcp(role) as session:
+                return await lookup_receipt(session, owner, entry)
+        except Exception as exc:
+            LOG.warning("Mobile chat submission lookup failed: %s", type(exc).__name__)
+            return record_submission(owner, entry, "unknown")
+
+    async def dispatch_submission(role, owner, item, arguments):
+        analysis_kind = arguments.get("kind", "") if item.name == ANALYSIS else ""
+        claimed = state.start(owner, item.id, item.name, item.theme, analysis_kind)
+        entry = read_submission(role, owner, item.id)
+        if not claimed:
+            return await reconcile_submission(role, owner, entry)
+        if pending_for(owner) is item:
+            pending.pop(owner)
         try:
             async with connect_mcp(role) as session:
-                if item.name == BACKTEST:
-                    result = await call_tool(session, BACKTEST, item.arguments)
-                    if result.get("status") == "busy":
-                        raise HTTPException(409, "Backtest capacity is full. Wait for a running backtest to finish.")
-                    job_id = result.get("run_id")
-                    remember_job(job_id, owner, kind="backtest", theme=item.theme)
-                    return {"job": {**result, "job_id": job_id, "kind": "backtest"}}
-                if item.name == ANALYSIS:
-                    result = await call_tool(session, ANALYSIS, item.arguments)
-                    remember_job(result.get("job_id"), owner, kind="analysis", theme=item.theme,
-                                 analysis_kind=item.arguments["kind"])
-                    return {"job": result}
                 if item.name == "run_cron_task":
-                    check = await call_tool(session, item.name, {**item.arguments, "dry_run": True})
+                    check = await call_tool(session, item.name, {**arguments, "dry_run": True})
                     resolved = {key: check[key] for key in ("task", "args")}
                     if any(resolved[key] != item.preview[key] for key in ("task", "args")):
-                        raise HTTPException(409, "The task configuration changed. Request a new preview.")
-                    result = await call_tool(session, item.name, {"name": resolved["task"], "args": resolved["args"]})
-                    remember_job(result.get("job_id"), owner, kind="cron", theme=item.theme)
-                    return {"job": result}
+                        return record_submission(owner, entry, "rejected",
+                                                 detail="The task configuration changed. Request a new preview.")
+                    arguments = {"name": resolved["task"], "args": resolved["args"]}
                 previous_schedules = item.preview.get("previous_schedules", {})
                 if previous_schedules:
                     tasks = await call_tool(session, "list_cron_tasks")
                     live = {task["name"]: task["schedule"] for task in tasks["jobs"]}
                     if any(live.get(name) != value for name, value in previous_schedules.items()):
-                        raise HTTPException(409, "The crontab changed. Request a new preview.")
-                try:
-                    saved = await call_tool(session, item.name, item.arguments)
-                except HTTPException as exc:
-                    if not previous_schedules or exc.detail != "Error executing tool update_settings":
-                        raise
-                    raise HTTPException(
-                        exc.status_code, "MCP could not save the schedule. Check the current schedule before retrying.",
-                    ) from exc
-                try:
-                    current = await call_tool(session, "get_settings")
-                    saved["verified"] = current["revision"] == saved["revision"]
-                except Exception:
-                    saved["verified"] = False
-                return {"saved": saved}
-        except HTTPException:
-            raise
+                        return record_submission(owner, entry, "rejected",
+                                                 detail="The crontab changed. Request a new preview.")
+                receipt = await call_tool(session, "submit_chat_confirmation", {
+                    "submission_id": item.id, "action": item.name, "arguments": arguments,
+                })
+                return await apply_receipt(session, owner, entry, receipt)
         except Exception as exc:
-            LOG.warning("Mobile chat confirmation failed: %s", type(exc).__name__)
-            raise HTTPException(502, "The result could not be confirmed. Check the task status before retrying.") from None
+            LOG.warning("Mobile chat confirmation receipt unavailable: %s", type(exc).__name__)
+            return record_submission(owner, entry, "unknown")
+
+    @server.post(PREFIX + "/confirm")
+    async def confirm(request: Request, confirmation: Confirmation):
+        role, owner = authorize(request, post=True, conversation_id=confirmation.conversation_id)
+        existing = state.get(owner, confirmation.id)
+        if existing:
+            if existing.action in ACCOUNT_WRITE:
+                raise HTTPException(422, "Use the account confirmation form.")
+            return await reconcile_submission(role, owner, read_submission(role, owner, confirmation.id))
+        item = pending_for(owner)
+        if not item or item.id != confirmation.id:
+            raise HTTPException(409, "This preview expired. Start a new request.")
+        if item.name in ADMIN_WRITE and role != "admin":
+            raise HTTPException(403, "Your role cannot confirm this action.")
+        if item.name in ACCOUNT_WRITE:
+            raise HTTPException(422, "Submit the account fields from the account form.")
+        if item.name == "run_cron_task" and item.preview["needs_review"]:
+            raise HTTPException(422, "Review the scheduled task parameters before confirming.")
+        return await dispatch_submission(role, owner, item, item.arguments)
 
     @server.post(ACCOUNT_CONFIRM_PATH)
     async def confirm_account(request: Request, confirmation: AccountConfirmation):
-        role, owner = authorize(request, post=True)
+        role, owner = authorize(request, post=True, conversation_id=confirmation.conversation_id)
         if role != "admin":
             raise HTTPException(403, "Only super admins can manage users.")
+        existing = state.get(owner, confirmation.id)
+        if existing:
+            if existing.action not in ACCOUNT_WRITE:
+                raise HTTPException(422, "Use the corresponding confirmation card.")
+            return await reconcile_submission(role, owner, existing)
         item = pending_for(owner)
         if not item or item.id != confirmation.id or item.name not in ACCOUNT_WRITE:
-            raise HTTPException(409, "This account preview expired or was already submitted. Start a new request.")
+            raise HTTPException(409, "This account preview expired. Start a new request.")
         if item.name == "reset_dash_user_password" and confirmation.expires_at is not None:
             raise HTTPException(422, "Expiry can be set when creating a user.")
         arguments = {"username": confirmation.username, "password": confirmation.password.get_secret_value()}
         if item.name == "create_dash_user" and confirmation.expires_at is not None:
             arguments["expires_at"] = confirmation.expires_at.isoformat()
-        pending.pop(owner)
-        try:
-            async with connect_mcp(role) as session:
-                result = await call_tool(session, item.name, arguments)
-        except HTTPException as exc:
-            if exc.status_code == 422:
-                if owner not in pending and item.expires > monotonic():
-                    pending[owner] = item
-                rejection = str(exc.detail).removeprefix(f"Error executing tool {item.name}: ")
-                if rejection == "User account not found.":
-                    raise HTTPException(404, "User account not found.") from None
-                if rejection == "That username is already in use.":
-                    raise HTTPException(409, "That username is already in use.") from None
-                raise HTTPException(422, "The account operation was rejected. Check the fields and username.") from None
-            raise HTTPException(502, "Could not verify the account operation. Check the Users page before retrying.") from None
-        except Exception as exc:
-            LOG.warning("Account confirmation failed: %s", type(exc).__name__)
-            raise HTTPException(502, "Could not verify the account operation. Check the Users page before retrying.") from None
-        if not isinstance(result.get("user"), dict):
-            raise HTTPException(502, "Could not verify the account operation. Check the Users page before retrying.")
-        return JSONResponse({"saved": True}, headers={"Cache-Control": "no-store"})
+        receipt = await dispatch_submission(role, owner, item, arguments)
+        return JSONResponse(receipt, headers={"Cache-Control": "no-store"})
+
+    @server.get(PREFIX + "/submissions/{submission_id}")
+    async def submission_status(request: Request, submission_id: str, conversation_id: ConversationId | None = None):
+        role, owner = authorize(request, conversation_id=conversation_id)
+        entry = read_submission(role, owner, submission_id)
+        return JSONResponse(await reconcile_submission(role, owner, entry), headers={"Cache-Control": "no-store"})
 
     def task_call(job, job_id, *, watch=False):
         if job.kind == "backtest":
@@ -2216,6 +2509,43 @@ def register_mobile_chat(server, session_claims):
                 return "watch_job", {"job_id": job_id, "stream_cron_log": True}
             return "get_job", {"job_id": job_id, "include_cron_log": True}
         return ("watch_job" if watch else "get_job"), {"job_id": job_id}
+
+    async def recover_jobs(role, owner):
+        unresolved = [entry for entry in state.unresolved(owner)
+                      if role == "admin" or entry.action not in ADMIN_WRITE]
+        jobs = state.jobs(owner, allow_admin=role == "admin")
+        if not unresolved and not jobs:
+            return {"jobs": [], "submissions": []}
+        recovered = []
+        try:
+            async with asyncio.timeout(15), connect_mcp(role) as session:
+                for entry in unresolved:
+                    try:
+                        await lookup_receipt(session, owner, entry)
+                    except Exception as exc:
+                        LOG.warning("Could not reconcile chat submission: %s", type(exc).__name__)
+                jobs = state.jobs(owner, allow_admin=role == "admin")
+                for job in jobs:
+                    try:
+                        snapshot = await call_tool(session, *task_call(job, job.id))
+                        status = snapshot.get("status", "unavailable")
+                    except Exception as exc:
+                        LOG.warning("Could not load chat task status: %s", type(exc).__name__)
+                        status = "unavailable"
+                    recovered.append({"job_id": job.id, "kind": job.kind, "status": status})
+        except Exception as exc:
+            LOG.warning("Could not restore chat tasks: %s", type(exc).__name__)
+            restored_ids = {entry["job_id"] for entry in recovered}
+            recovered.extend({"job_id": job.id, "kind": job.kind, "status": "unavailable"}
+                             for job in jobs if job.id not in restored_ids)
+        submissions = [{"submission_id": entry.id, "status": entry.status}
+                       for entry in state.unresolved(owner) if role == "admin" or entry.action not in ADMIN_WRITE]
+        return {"jobs": recovered, "submissions": submissions}
+
+    @server.get(PREFIX + "/jobs")
+    async def list_jobs(request: Request, conversation_id: ConversationId | None = None):
+        role, owner = authorize(request, conversation_id=conversation_id)
+        return JSONResponse(await recover_jobs(role, owner), headers={"Cache-Control": "no-store"})
 
     async def analysis_html(job, text):
         return await asyncio.to_thread(render_analysis_html, text, stock_analysis=job.analysis_kind == "stock_analysis")
@@ -2230,8 +2560,8 @@ def register_mobile_chat(server, session_claims):
         return state
 
     @server.get(PREFIX + "/jobs/{job_id}")
-    async def status(request: Request, job_id: str):
-        role, job = owned_job(request, job_id)
+    async def status(request: Request, job_id: str, conversation_id: ConversationId | None = None):
+        role, job = owned_job(request, job_id, conversation_id)
         try:
             async with connect_mcp(role) as session:
                 state = await call_tool(session, *task_call(job, job_id))
@@ -2261,8 +2591,8 @@ def register_mobile_chat(server, session_claims):
         return stream_events(watch, {"complete", "unavailable"}, session_claims)
 
     @server.get(PREFIX + "/jobs/{job_id}/events")
-    async def events(request: Request, job_id: str):
-        role, job = owned_job(request, job_id)
+    async def events(request: Request, job_id: str, conversation_id: ConversationId | None = None):
+        role, job = owned_job(request, job_id, conversation_id)
 
         async def watch(emit):
             async def forward(event, data):

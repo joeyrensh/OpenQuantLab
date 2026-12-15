@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 import os
@@ -6,7 +7,7 @@ from pathlib import Path
 import shutil
 import numpy as np
 import pandas as pd
-from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
+from dash import ClientsideFunction, Dash, Input, Output, State, ctx, dcc, html, no_update
 import dash_bootstrap_components as dbc
 from finance.dashreport.asgi import session_role
 
@@ -234,6 +235,14 @@ IND_KEYS = list(_init_cfg_for_keys.get("sub_weights", {}).get("industry", {}).ke
 PNL_KEYS = list(_init_cfg_for_keys.get("sub_weights", {}).get("pnl", {}).keys())
 STA_KEYS = list(_init_cfg_for_keys.get("sub_weights", {}).get("stability", {}).keys())
 STR_KEYS = list(_init_cfg_for_keys.get("sub_weights", {}).get("strategy", {}).keys())
+SCORING_GROUPS = {
+    "root": ("Global Weights", None, ROOT_KEYS),
+    "sta": ("Stability Sub-weights", "stability", STA_KEYS),
+    "ind": ("Industry Sub-weights", "industry", IND_KEYS),
+    "pnl": ("PnL Sub-weights", "pnl", PNL_KEYS),
+    "str": ("Strategy Sub-weights", "strategy", STR_KEYS),
+}
+WEIGHT_UNITS = 100
 STK_KEYS = list(_init_cfg_for_keys.get("stock_filter", {}).keys())
 CHT_KEYS = list(_init_cfg_for_keys.get("chart_display", {}).keys())
 
@@ -259,36 +268,86 @@ if not SCHEDULE_KEYS:
 
 
 # -------------------------- 卡片构建函数 --------------------------
-def build_root_card(cfg):
-    row_list = []
-    for k in ROOT_KEYS:
-        display_text = LABEL_MAPPING.get(k, k)
-        row_list.append(
+def _scoring_units(cfg, section, keys):
+    """Prepare an exact 0.01-step draft, including for legacy settings."""
+    values = cfg.get("weights", {}) if section is None else cfg.get("sub_weights", {}).get(section, {})
+    weights = []
+    for key in keys:
+        try:
+            weight = Decimal(str(values.get(key, 0)))
+        except InvalidOperation:
+            weight = Decimal(0)
+        weights.append(min(Decimal(1), max(Decimal(0), weight)) if weight.is_finite() else Decimal(0))
+    total = sum(weights)
+    if not total:
+        weights = [Decimal(1)] * len(keys)
+        total = len(keys)
+    shares = [weight * WEIGHT_UNITS / total for weight in weights]
+    units = [int(share) for share in shares]
+    ranked = sorted(range(len(shares)), key=lambda index: shares[index] - units[index], reverse=True)
+    for index in ranked[:WEIGHT_UNITS - sum(units)]:
+        units[index] += 1
+    return units
+
+
+def _scoring_slider_ids(group, keys):
+    return [f"slider_{group}_{key}" for key in keys]
+
+
+def build_scoring_card(cfg, group, title, section, keys):
+    sliders = _scoring_slider_ids(group, keys)
+    units = _scoring_units(cfg, section, keys)
+    rows = []
+    for key, slider_id, unit in zip(keys, sliders, units):
+        label = LABEL_MAPPING.get(key, key)
+        weight = unit / WEIGHT_UNITS
+        rows.append(
             dbc.Row(
                 [
-                    dbc.Label(
-                        display_text, width=2, className="mb-0 fw-normal l2_label"
-                    ),
+                    dbc.Label(label, className="mb-0 fw-normal l2_label"),
                     dbc.Col(
-                        dcc.Slider(
-                            id=f"slider_root_{k}",
-                            min=0,
-                            max=1,
-                            step=0.01,
-                            value=cfg.get("weights", {}).get(k, 0),
-                            marks={0.25: "0.25", 0.5: "0.5", 0.75: "0.75", 1: "1"},
-                            tooltip={"placement": "top", "always_visible": False},
-                            className="mb-0 weight-slider-primary",
-                            drag_value=0,
-                            disabled=False,
+                        html.Div(
+                            [
+                                html.Div(
+                                    dcc.Slider(
+                                        id=slider_id,
+                                        min=0,
+                                        max=1,
+                                        step=0.01,
+                                        value=weight,
+                                        updatemode="drag",
+                                        marks=None,
+                                        tooltip={"placement": "top", "always_visible": False},
+                                        className="mb-0 weight-slider-primary scoring-slider",
+                                    ),
+                                    id=f"{slider_id}_range",
+                                    className="scoring-slider-range",
+                                ),
+                                html.Div(
+                                    [
+                                        html.Span(str(mark), style={"--scoring-mark": str(mark)})
+                                        for mark in (0.25, 0.5, 0.75, 1)
+                                    ],
+                                    className="scoring-slider-marks",
+                                    **{"aria-hidden": "true"},
+                                ),
+                            ],
+                            className="scoring-slider-ruler",
                         ),
                         className="weight-slider-column",
-                        width=8,
                     ),
-                    _weight_current_value(
-                        f"slider_root_{k}",
-                        cfg.get("weights", {}).get(k, 0),
-                        0.01,
+                    html.Div(
+                        [
+                            _weight_current_value(slider_id, weight, 0.01),
+                            html.Button(
+                                id=f"{slider_id}_pin",
+                                type="button",
+                                className="scoring-pin",
+                                title="Switch between automatic rebalancing and a fixed weight",
+                                **{"aria-pressed": "false", "aria-label": f"Fix {label} weight"},
+                            ),
+                        ],
+                        className="scoring-weight-controls",
                     ),
                 ],
                 className="mb-3 align-items-center",
@@ -296,210 +355,17 @@ def build_root_card(cfg):
         )
     return dbc.Card(
         [
-            dbc.CardHeader(
-                html.H3(
-                    "Global Weights", className="fs-5 fw-bold text-dark l1_label"
-                ),
+            dcc.Store(
+                id=f"scoring-draft-{group}",
+                data={"group": group, "sliders": sliders, "units": units, "pinned": [False] * len(keys)},
             ),
-            dbc.CardBody(row_list, className="py-3 card-body"),
-        ],
-        className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
-    )
-
-
-def build_industry_card(cfg):
-    row_list = []
-    for k in IND_KEYS:
-        display_text = LABEL_MAPPING.get(k, k)
-        row_list.append(
-            dbc.Row(
-                [
-                    dbc.Label(
-                        display_text, width=2, className="mb-0 fw-normal l2_label"
-                    ),
-                    dbc.Col(
-                        dcc.Slider(
-                            id=f"slider_ind_{k}",
-                            min=0,
-                            max=1,
-                            step=0.01,
-                            value=cfg.get("sub_weights", {})
-                            .get("industry", {})
-                            .get(k, 0),
-                            marks={0.25: "0.25", 0.5: "0.5", 0.75: "0.75", 1: "1"},
-                            tooltip={"placement": "top", "always_visible": False},
-                            className="mb-0 weight-slider-primary",
-                            drag_value=0,
-                            disabled=False,
-                        ),
-                        className="weight-slider-column",
-                        width=8,
-                    ),
-                    _weight_current_value(
-                        f"slider_ind_{k}",
-                        cfg.get("sub_weights", {}).get("industry", {}).get(k, 0),
-                        0.01,
-                    ),
-                ],
-                className="mb-3 align-items-center",
-            )
-        )
-    return dbc.Card(
-        [
             dbc.CardHeader(
-                html.H3(
-                    "Industry Sub-weights", className="fs-5 fw-bold text-dark l1_label"
-                )
+                [html.H3(title, className="fs-5 fw-bold text-dark l1_label"),
+                 html.Span("Total 1.00", className="scoring-total")],
+                className="scoring-card-header",
             ),
-            dbc.CardBody(row_list, className="py-3 card-body"),
-        ],
-        className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
-    )
-
-
-def build_pnl_card(cfg):
-    row_list = []
-    for k in PNL_KEYS:
-        display_text = LABEL_MAPPING.get(k, k)
-        row_list.append(
-            dbc.Row(
-                [
-                    dbc.Label(
-                        display_text, width=2, className="mb-0 fw-normal l2_label"
-                    ),
-                    dbc.Col(
-                        dcc.Slider(
-                            id=f"slider_pnl_{k}",
-                            min=0,
-                            max=1,
-                            step=0.01,
-                            value=cfg.get("sub_weights", {}).get("pnl", {}).get(k, 0),
-                            marks={0.25: "0.25", 0.5: "0.5", 0.75: "0.75", 1: "1"},
-                            tooltip={"placement": "top", "always_visible": False},
-                            className="mb-0 weight-slider-primary",
-                            drag_value=0,
-                            disabled=False,
-                        ),
-                        className="weight-slider-column",
-                        width=8,
-                    ),
-                    _weight_current_value(
-                        f"slider_pnl_{k}",
-                        cfg.get("sub_weights", {}).get("pnl", {}).get(k, 0),
-                        0.01,
-                    ),
-                ],
-                className="mb-3 align-items-center",
-            )
-        )
-    return dbc.Card(
-        [
-            dbc.CardHeader(
-                html.H3(
-                    "PnL Sub-weights", className="fs-5 fw-bold text-dark l1_label"
-                )
-            ),
-            dbc.CardBody(row_list, className="py-3 card-body"),
-        ],
-        className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
-    )
-
-
-def build_stability_card(cfg):
-    row_list = []
-    for k in STA_KEYS:
-        display_text = LABEL_MAPPING.get(k, k)
-        row_list.append(
-            dbc.Row(
-                [
-                    dbc.Label(
-                        display_text, width=2, className="mb-0 fw-normal l2_label"
-                    ),
-                    dbc.Col(
-                        dcc.Slider(
-                            id=f"slider_sta_{k}",
-                            min=0,
-                            max=1,
-                            step=0.01,
-                            value=cfg.get("sub_weights", {})
-                            .get("stability", {})
-                            .get(k, 0),
-                            marks={0.25: "0.25", 0.5: "0.5", 0.75: "0.75", 1: "1"},
-                            tooltip={"placement": "top", "always_visible": False},
-                            className="mb-0 weight-slider-primary",
-                            drag_value=0,
-                            disabled=False,
-                        ),
-                        className="weight-slider-column",
-                        width=8,
-                    ),
-                    _weight_current_value(
-                        f"slider_sta_{k}",
-                        cfg.get("sub_weights", {}).get("stability", {}).get(k, 0),
-                        0.01,
-                    ),
-                ],
-                className="mb-3 align-items-center",
-            )
-        )
-    return dbc.Card(
-        [
-            dbc.CardHeader(
-                html.H3(
-                    "Stability Sub-weights", className="fs-5 fw-bold text-dark l1_label"
-                )
-            ),
-            dbc.CardBody(row_list, className="py-3 card-body"),
-        ],
-        className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
-    )
-
-
-def build_strategy_card(cfg):
-    row_list = []
-    for k in STR_KEYS:
-        display_text = LABEL_MAPPING.get(k, k)
-        row_list.append(
-            dbc.Row(
-                [
-                    dbc.Label(
-                        display_text, width=2, className="mb-0 fw-normal l2_label"
-                    ),
-                    dbc.Col(
-                        dcc.Slider(
-                            id=f"slider_str_{k}",
-                            min=0,
-                            max=1,
-                            step=0.01,
-                            value=cfg.get("sub_weights", {})
-                            .get("strategy", {})
-                            .get(k, 0),
-                            marks={0.25: "0.25", 0.5: "0.5", 0.75: "0.75", 1: "1"},
-                            tooltip={"placement": "top", "always_visible": False},
-                            className="mb-0 weight-slider-primary",
-                            drag_value=0,
-                            disabled=False,
-                        ),
-                        className="weight-slider-column",
-                        width=8,
-                    ),
-                    _weight_current_value(
-                        f"slider_str_{k}",
-                        cfg.get("sub_weights", {}).get("strategy", {}).get(k, 0),
-                        0.01,
-                    ),
-                ],
-                className="mb-3 align-items-center",
-            )
-        )
-    return dbc.Card(
-        [
-            dbc.CardHeader(
-                html.H3(
-                    "Strategy Sub-weights", className="fs-5 fw-bold text-dark l1_label"
-                )
-            ),
-            dbc.CardBody(row_list, className="py-3 card-body"),
+            dbc.CardBody(rows, className="py-3 card-body"),
+            html.P(id=f"scoring-status-{group}", className="scoring-status", role="status"),
         ],
         className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
     )
@@ -1384,11 +1250,12 @@ def create_layout(app: Dash):
 
     weights = html.Div(
         [
-            build_root_card(init_cfg),
-            build_stability_card(init_cfg),
-            build_industry_card(init_cfg),
-            build_pnl_card(init_cfg),
-            build_strategy_card(init_cfg),
+            dcc.Store(id="scoring-reset"),
+            html.P(
+                "Edited weights are pinned. Other unpinned weights absorb the change. Unpin a weight to let it rebalance.",
+                className="scoring-instructions settings-wide-card",
+            ),
+            *(build_scoring_card(init_cfg, group, *spec) for group, spec in SCORING_GROUPS.items()),
             build_chart_display_card(init_cfg),
         ],
         className="settings-card-grid",
@@ -1525,17 +1392,6 @@ def _settings_slider_mark_specs():
     specs = []
     common_marks = {0.25: "0.25", 0.5: "0.5", 0.75: "0.75", 1: "1"}
 
-    for prefix, keys in (
-        ("root", ROOT_KEYS),
-        ("ind", IND_KEYS),
-        ("pnl", PNL_KEYS),
-        ("sta", STA_KEYS),
-        ("str", STR_KEYS),
-    ):
-        specs.extend(
-            (f"slider_{prefix}_{key}", 0, 1, 0.01, common_marks) for key in keys
-        )
-
     for key in STK_KEYS:
         is_days = key == "collection_days"
         is_quantile = key == "quantile"
@@ -1602,6 +1458,25 @@ def register_callbacks(app: Dash):
         Input("settings-section", "value"),
     )
 
+    for group, (_, _, keys) in SCORING_GROUPS.items():
+        sliders = _scoring_slider_ids(group, keys)
+        draft_id = f"scoring-draft-{group}"
+        app.clientside_callback(
+            ClientsideFunction(namespace="settingsWeights", function_name="balance"),
+            [Output(draft_id, "data"), Output(f"scoring-status-{group}", "children")]
+            + [Output(slider, "value") for slider in sliders]
+            + [Output(f"{slider}_pin", "aria-pressed") for slider in sliders]
+            + [Output(f"{slider}_value", "children") for slider in sliders]
+            + [Output(slider, "max") for slider in sliders]
+            + [Output(slider, "disabled") for slider in sliders]
+            + [Output(f"{slider}_range", "style") for slider in sliders],
+            [Input(slider, "value") for slider in sliders]
+            + [Input(f"{slider}_pin", "n_clicks") for slider in sliders]
+            + [Input("scoring-reset", "data")],
+            State(draft_id, "data"),
+            prevent_initial_call=True,
+        )
+
     slider_mark_specs = _settings_slider_mark_specs()
     if slider_mark_specs:
 
@@ -1642,11 +1517,7 @@ def register_callbacks(app: Dash):
     schedule_outputs = [Output(f"input_cron_{k}", "value") for k in SCHEDULE_KEYS]
 
     all_slider_input_list = (
-        [Input(f"slider_root_{k}", "value") for k in ROOT_KEYS]
-        + [Input(f"slider_ind_{k}", "value") for k in IND_KEYS]
-        + [Input(f"slider_pnl_{k}", "value") for k in PNL_KEYS]
-        + [Input(f"slider_sta_{k}", "value") for k in STA_KEYS]
-        + [Input(f"slider_str_{k}", "value") for k in STR_KEYS]
+        [Input(f"scoring-draft-{group}", "data") for group in SCORING_GROUPS]
         + [Input(f"slider_stk_{k}", "value") for k in STK_KEYS]
         + [Input(f"slider_cht_{k}", "value") for k in CHT_KEYS]
         + [
@@ -1668,11 +1539,7 @@ def register_callbacks(app: Dash):
     )
 
     reset_outputs = (
-        [Output(f"slider_root_{k}", "value") for k in ROOT_KEYS]
-        + [Output(f"slider_ind_{k}", "value") for k in IND_KEYS]
-        + [Output(f"slider_pnl_{k}", "value") for k in PNL_KEYS]
-        + [Output(f"slider_sta_{k}", "value") for k in STA_KEYS]
-        + [Output(f"slider_str_{k}", "value") for k in STR_KEYS]
+        [Output("scoring-reset", "data")]
         + [Output(f"slider_stk_{k}", "value") for k in STK_KEYS]
         + [Output(f"slider_cht_{k}", "value") for k in CHT_KEYS]
         + [
@@ -1746,19 +1613,11 @@ def register_callbacks(app: Dash):
 
         def_cfg = load_default_config()
 
-        root_vals = [def_cfg.get("weights", {}).get(k) for k in ROOT_KEYS]
-        ind_vals = [
-            def_cfg.get("sub_weights", {}).get("industry", {}).get(k) for k in IND_KEYS
-        ]
-        pnl_vals = [
-            def_cfg.get("sub_weights", {}).get("pnl", {}).get(k) for k in PNL_KEYS
-        ]
-        sta_vals = [
-            def_cfg.get("sub_weights", {}).get("stability", {}).get(k) for k in STA_KEYS
-        ]
-        str_vals = [
-            def_cfg.get("sub_weights", {}).get("strategy", {}).get(k) for k in STR_KEYS
-        ]
+        reset_scoring = {
+            group: _scoring_units(def_cfg, section, keys)
+            for group, (_, section, keys) in SCORING_GROUPS.items()
+        }
+        reset_scoring["revision"] = n_clicks
         stk_vals = [def_cfg.get("stock_filter", {}).get(k) for k in STK_KEYS]
         cht_vals = [def_cfg.get("chart_display", {}).get(k) for k in CHT_KEYS]
 
@@ -1793,11 +1652,7 @@ def register_callbacks(app: Dash):
         cron_vals = [sch_cfg.get(k) for k in SCHEDULE_KEYS]
 
         return (
-            root_vals
-            + ind_vals
-            + pnl_vals
-            + sta_vals
-            + str_vals
+            [reset_scoring]
             + stk_vals
             + cht_vals
             + grp_vals
@@ -1819,21 +1674,18 @@ def register_callbacks(app: Dash):
         + all_slider_input_list,
     )
     def update_and_save(btn_save_clicks, btn_save_default_clicks, *args):
-        idx = 0
-        root_vals = args[idx : idx + len(ROOT_KEYS)]
-        idx += len(ROOT_KEYS)
-
-        ind_vals = args[idx : idx + len(IND_KEYS)]
-        idx += len(IND_KEYS)
-
-        pnl_vals = args[idx : idx + len(PNL_KEYS)]
-        idx += len(PNL_KEYS)
-
-        sta_vals = args[idx : idx + len(STA_KEYS)]
-        idx += len(STA_KEYS)
-
-        str_vals = args[idx : idx + len(STR_KEYS)]
-        idx += len(STR_KEYS)
+        idx = len(SCORING_GROUPS)
+        scoring = {}
+        for draft, (group, (title, section, keys)) in zip(args[:idx], SCORING_GROUPS.items()):
+            units = draft.get("units") if isinstance(draft, dict) and draft.get("group") == group else None
+            if (
+                not isinstance(units, list)
+                or len(units) != len(keys)
+                or any(type(unit) is not int or not 0 <= unit <= WEIGHT_UNITS for unit in units)
+                or sum(units) != WEIGHT_UNITS
+            ):
+                return no_update, html.Span(f"{title} must total 1.00.", style={"color": "#dc3545"})
+            scoring[section] = {key: unit / WEIGHT_UNITS for key, unit in zip(keys, units)}
 
         stk_vals = args[idx : idx + len(STK_KEYS)]
         idx += len(STK_KEYS)
@@ -1884,11 +1736,8 @@ def register_callbacks(app: Dash):
         current_cfg = json.loads(raw_config)
         old_schedule = current_cfg.get("schedule_settings", {})
 
-        current_cfg["weights"] = dict(zip(ROOT_KEYS, root_vals))
-        current_cfg["sub_weights"]["industry"] = dict(zip(IND_KEYS, ind_vals))
-        current_cfg["sub_weights"]["pnl"] = dict(zip(PNL_KEYS, pnl_vals))
-        current_cfg["sub_weights"]["stability"] = dict(zip(STA_KEYS, sta_vals))
-        current_cfg["sub_weights"]["strategy"] = dict(zip(STR_KEYS, str_vals))
+        current_cfg["weights"] = scoring.pop(None)
+        current_cfg.setdefault("sub_weights", {}).update(scoring)
         current_cfg["stock_filter"] = dict(zip(STK_KEYS, stk_vals))
         current_cfg["chart_display"] = dict(zip(CHT_KEYS, cht_vals))
 
@@ -1924,10 +1773,11 @@ def register_callbacks(app: Dash):
         current_cfg["schedule_settings"] = schedule_dict
 
         preview_json = json.dumps(current_cfg, indent=4, ensure_ascii=False)
-        triggered_id = ctx.triggered_id
+        triggered = ctx.triggered_prop_ids
+        save_as_default = "btn-save-default.n_clicks" in triggered
         msg = ""
 
-        if triggered_id in ("btn-save", "btn-save-default"):
+        if save_as_default or "btn-save.n_clicks" in triggered:
             role = session_role()
             if role != "admin":
                 msg = html.Span(
@@ -1943,7 +1793,7 @@ def register_callbacks(app: Dash):
                         required={key for key, value in schedule_dict.items() if old_schedule.get(key) != value},
                         expected_revision=sha256(raw_config).hexdigest(),
                     )
-                    if triggered_id == "btn-save-default":
+                    if save_as_default:
                         active = Path(JSON_FILE_PATH).read_bytes()
                         Path(DEFAULT_JSON_FILE_PATH).write_bytes(active)
                         msg_text = "✅ Saved to both default & active configurations successfully."

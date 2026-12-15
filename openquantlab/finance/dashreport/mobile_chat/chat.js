@@ -4,6 +4,7 @@
   const login = document.querySelector("#login");
   const composer = document.querySelector("#composer");
   const messages = document.querySelector("#messages");
+  const welcome = [...messages.children];
   const status = document.querySelector("#status");
   const question = document.querySelector("#question");
   const history = [];
@@ -14,7 +15,21 @@
   let lastInstrumentAmbiguous = false;
   let lastBacktestId = null;
   const running = new Map();
+  const displayedJobs = new Set();
+  const displayedSubmissions = new Set();
+  const activeJobStatuses = new Set(["queued", "running", "charting"]);
+  const storedSubmissionLimit = 16;
+  const transcriptLimit = 20;
+  const transcriptSize = 512 * 1024;
+  const conversationStorageKey = "openquant_chat_conversation";
+  const conversationIdPattern = /^[a-f0-9]{32}$/;
+  const transcript = [];
+  const turnHeadings = new WeakMap();
   const scheduledStreams = new Map();
+  let identity = null;
+  let sessionController = new AbortController();
+  let conversationId = newConversationId();
+  let releaseConversation;
   const chartFrames = new WeakMap();
   const narrowChartViewport = matchMedia("(max-width: 550px)");
   let mathReady;
@@ -116,11 +131,131 @@
     }).catch(() => {});
   }
 
-  async function api(path, body, signal) {
-    const response = await fetch(path, body === undefined ? {signal} : {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  function newConversationId() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      value => value.toString(16).padStart(2, "0")).join("");
+  }
+
+  function storedConversation() {
+    try {
+      const stored = sessionStorage.getItem(conversationStorageKey);
+      return stored?.length <= transcriptSize ? JSON.parse(stored) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveConversation() {
+    if (!identity) return;
+    try {
+      const snapshot = {
+        identity, conversationId, history, lastClarification, lastStrategyView, lastScheduledTask,
+        lastInstrument, lastInstrumentAmbiguous, turns: transcript.slice(-transcriptLimit),
+      };
+      let data = JSON.stringify(snapshot);
+      while (data.length > transcriptSize && snapshot.turns.length > 1) {
+        snapshot.turns.shift();
+        data = JSON.stringify(snapshot);
+      }
+      if (data.length > transcriptSize && snapshot.turns.length) {
+        const newest = snapshot.turns[0];
+        snapshot.turns[0] = {...newest, results: [], omittedResults: true};
+        data = JSON.stringify(snapshot);
+      }
+      if (data.length <= transcriptSize) sessionStorage.setItem(conversationStorageKey, data);
+    } catch {
+      // The current conversation still works if browser storage is unavailable.
+    }
+  }
+
+  function claimConversation(id, signal) {
+    if (!navigator.locks) return Promise.resolve(true);
+    return new Promise(resolve => {
+      navigator.locks.request(`openquant-chat:${id}`, {ifAvailable: true}, lock => {
+        if (!lock || signal.aborted) return resolve(false);
+        return new Promise(release => {
+          releaseConversation = release;
+          resolve(true);
+        });
+      }).catch(() => resolve(true));
     });
-    const value = await response.json();
+  }
+
+  window.addEventListener("pagehide", () => releaseConversation?.());
+
+  async function resumeConversation(signal) {
+    const stored = storedConversation();
+    // Some browsers copy sessionStorage when opening or duplicating a tab.
+    const reload = performance.getEntriesByType("navigation")[0]?.type === "reload";
+    const candidate = reload && stored?.identity === identity && typeof stored.conversationId === "string" &&
+      conversationIdPattern.test(stored.conversationId) ? stored.conversationId : null;
+    const resumed = candidate && await claimConversation(candidate, signal);
+    if (signal.aborted) return false;
+    if (resumed) {
+      conversationId = candidate;
+      if (Array.isArray(stored.history)) history.push(...stored.history.filter(item => typeof item === "string").slice(-6));
+      lastClarification = typeof stored.lastClarification === "string" ? stored.lastClarification : null;
+      lastStrategyView = Object.hasOwn(viewLabels, stored.lastStrategyView) ? stored.lastStrategyView : null;
+      lastScheduledTask = Object.hasOwn(cronLabels, stored.lastScheduledTask) ? stored.lastScheduledTask : null;
+      const instrument = stored.lastInstrument;
+      if (["cn", "us"].includes(instrument?.market) && typeof instrument.symbol === "string" &&
+          instrument.symbol.length > 0 && instrument.symbol.length <= 16) {
+        lastInstrument = {market: instrument.market, symbol: instrument.symbol};
+      }
+      lastInstrumentAmbiguous = stored.lastInstrumentAmbiguous === true;
+      if (Array.isArray(stored.turns)) transcript.push(...stored.turns.slice(-transcriptLimit));
+    } else {
+      await claimConversation(conversationId, signal);
+    }
+    if (!signal.aborted) saveConversation();
+    return Boolean(resumed);
+  }
+
+  function conversationPath(path) {
+    return `${prefix}${path}?conversation_id=${conversationId}`;
+  }
+
+  function submissionStorageKey() {
+    return `openquant_chat_submissions:${identity}:${conversationId}`;
+  }
+
+  function pendingSubmissionIds() {
+    if (!identity) return [];
+    try {
+      const stored = JSON.parse(sessionStorage.getItem(submissionStorageKey()) || "[]");
+      if (!Array.isArray(stored)) return [];
+      return stored.filter(id => typeof id === "string" && /^[a-f0-9]{32}$/.test(id))
+        .slice(-storedSubmissionLimit);
+    } catch {
+      return [];
+    }
+  }
+
+  function keepSubmissionId(id, pending) {
+    if (!identity) return;
+    const remaining = pendingSubmissionIds().filter(prior => prior !== id);
+    if (pending) remaining.push(id);
+    try {
+      if (remaining.length) {
+        sessionStorage.setItem(submissionStorageKey(), JSON.stringify(remaining.slice(-storedSubmissionLimit)));
+      } else {
+        sessionStorage.removeItem(submissionStorageKey());
+      }
+    } catch {
+      // Receipt polling in the current page does not depend on browser storage.
+    }
+  }
+
+  async function api(path, body, signal) {
+    const sessionSignal = sessionController.signal;
+    const response = await fetch(path, {
+      signal: signal || sessionSignal,
+      ...(body === undefined ? {} : {
+        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+      }),
+    });
+    const value = await response.json().catch(() => ({}));
+    if (sessionSignal.aborted) throw sessionSignal.reason;
     if (!response.ok) {
       if (response.status === 401) showLogin();
       const error = new Error(typeof value.detail === "string" ? value.detail : "The request failed. Check your input and try again.");
@@ -131,11 +266,14 @@
   }
 
   async function streamMessage(body, onEvent) {
+    const signal = sessionController.signal;
     const response = await fetch(prefix + "/messages", {
       method: "POST",
       headers: {"Content-Type": "application/json", Accept: "text/event-stream"},
       body: JSON.stringify(body),
+      signal,
     });
+    if (signal.aborted) throw signal.reason;
     if (!response.ok) {
       if (response.status === 401) showLogin();
       const value = await response.json().catch(() => ({}));
@@ -186,10 +324,18 @@
     return "";
   }
 
-  function showLogin() {
+  function resetConversation() {
+    sessionController.abort();
+    sessionController = new AbortController();
+    releaseConversation?.();
+    releaseConversation = null;
+    for (const stop of running.values()) stop();
+    displayedJobs.clear();
+    displayedSubmissions.clear();
     for (const stream of scheduledStreams.values()) stream.close();
     scheduledStreams.clear();
     history.length = 0;
+    transcript.length = 0;
     lastClarification = null;
     lastStrategyView = null;
     lastScheduledTask = null;
@@ -197,9 +343,31 @@
     lastInstrumentAmbiguous = false;
     lastBacktestId = null;
     for (const field of messages.querySelectorAll('.account-form input[type="password"]')) field.value = "";
+    messages.replaceChildren(...welcome);
+    question.value = "";
+    sendButton.disabled = false;
+    try {
+      if (identity) sessionStorage.removeItem(submissionStorageKey());
+      if (identity) sessionStorage.removeItem(`openquant_chat_submissions:${identity}`);
+      sessionStorage.removeItem(conversationStorageKey);
+      sessionStorage.removeItem("openquant_mobile_job");
+      sessionStorage.removeItem("openquant_mobile_job_kind");
+    } catch {
+      // Authorization changes still clear in-memory content when storage is blocked.
+    }
+    conversationId = newConversationId();
+  }
+
+  function displayLogin() {
     login.hidden = false;
     document.querySelector("#chat").hidden = true;
     document.querySelector("#role").textContent = "";
+  }
+
+  function showLogin() {
+    resetConversation();
+    identity = null;
+    displayLogin();
   }
 
   function card(title, user = false, parent = messages) {
@@ -574,6 +742,38 @@
     });
   }
 
+  function storeResult(turn, result) {
+    // A chart's sandboxed frame loads by URL. Avoid persisting an entire figure.
+    if (result.tool === "get_chart") {
+      const {view, kind, view_url} = result.data;
+      turn.results.push({tool: result.tool, title: result.title, data: {view, kind, view_url}});
+    } else {
+      turn.results.push(result);
+    }
+  }
+
+  function showTranscript() {
+    for (const turn of transcript) {
+      if (typeof turn?.text !== "string") continue;
+      card(turn.text, true);
+      const parent = card(turn.heading || "Result");
+      turnHeadings.set(turn, parent.querySelector("h2"));
+      if (turn.reply) node("p", turn.reply, parent);
+      for (const result of turn.results || []) showResult(result);
+      if (turn.omittedResults) node("p", "Some results were too large to restore.", parent);
+      if (turn.selection) showInstrumentSelection(turn.selection);
+    }
+  }
+
+  function settleTurn(turn, message) {
+    if (!turn) return;
+    turn.heading = message;
+    turn.awaitingConfirmation = false;
+    const heading = turnHeadings.get(turn);
+    if (heading) heading.textContent = message;
+    saveConversation();
+  }
+
   function executionLog(parent) {
     const execution = node("details", undefined, parent);
     execution.open = true;
@@ -646,13 +846,10 @@
     stream.onerror = () => finish({status: "disconnected"});
   }
 
-  function watch(jobId, kind) {
-    if (running.has(jobId)) return;
-    const previousJob = sessionStorage.getItem("openquant_mobile_job");
-    let taskKind = kind || (previousJob === jobId && sessionStorage.getItem("openquant_mobile_job_kind"));
-    sessionStorage.setItem("openquant_mobile_job", jobId);
-    if (taskKind) sessionStorage.setItem("openquant_mobile_job_kind", taskKind);
-    else sessionStorage.removeItem("openquant_mobile_job_kind");
+  function watch(jobId, kind, snapshot) {
+    if (displayedJobs.has(jobId)) return;
+    displayedJobs.add(jobId);
+    let taskKind = kind;
     const parent = card("Task progress");
     node("p", jobId, parent).className = "task-id";
     const current = node("p", "Connecting…", parent);
@@ -707,11 +904,9 @@
     }
     let rememberedBacktest = false;
     function render(data, isFinal = false) {
+      if (data.kind === "backtest") taskKind = "backtest";
       if (data.kind === "cron") {
         taskKind = "cron";
-        if (sessionStorage.getItem("openquant_mobile_job") === jobId) {
-          sessionStorage.setItem("openquant_mobile_job_kind", taskKind);
-        }
         execution.hidden = false;
         renderLog(data.cron_log);
         if (!isFinal) scheduleStatusCheck();
@@ -740,8 +935,8 @@
       } else if (isFinal && data.result) {
         details(summary, "Task result", data.result);
       }
-      if (data.kind === "backtest" && ["charting", "done"].includes(data.status) && data.symbols?.length) {
-        if (!rememberedBacktest) {
+      if (taskKind === "backtest" && ["charting", "done"].includes(data.status) && data.symbols?.length) {
+        if (!rememberedBacktest && data.status === "done") {
           lastBacktestId = jobId;
           rememberedBacktest = true;
         }
@@ -769,17 +964,14 @@
       }
     }
     let finished = false;
+    let stream;
     let statusTimer;
     let checkingStatus = false;
     function finish() {
       finished = true;
       clearTimeout(statusTimer);
-      stream.close();
+      stream?.close();
       running.delete(jobId);
-      if (sessionStorage.getItem("openquant_mobile_job") === jobId) {
-        sessionStorage.removeItem("openquant_mobile_job");
-        sessionStorage.removeItem("openquant_mobile_job_kind");
-      }
     }
     function complete(data) {
       if (finished) return;
@@ -796,9 +988,9 @@
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 10000);
       try {
-        const data = await api(path, undefined, controller.signal);
+        const data = await api(conversationPath(path), undefined, controller.signal);
         if (finished) return;
-        if (["queued", "running"].includes(data.status)) render(data);
+        if (activeJobStatuses.has(data.status)) render(data);
         else complete(data);
       } catch (error) {
         if (finished) return;
@@ -814,55 +1006,94 @@
         scheduleStatusCheck();
       }
     }
-    const path = `${prefix}/jobs/${encodeURIComponent(jobId)}`;
-    const stream = new EventSource(path + "/events");
-    running.set(jobId, stream);
-    if (taskKind === "cron") scheduleStatusCheck();
-    stream.addEventListener("state", event => render(JSON.parse(event.data)));
-    stream.addEventListener("progress", event => add(JSON.parse(event.data).message));
-    stream.addEventListener("analysis_preview", event => {
-      const data = JSON.parse(event.data);
-      updateAnalysisPreview(data.text, data.html);
-    });
-    stream.addEventListener("analysis_reasoning", event => updateReasoning(JSON.parse(event.data)));
-    stream.addEventListener("cron_log", event => {
-      if (!finished) renderLog(JSON.parse(event.data));
-    });
-    stream.addEventListener("tool", event => {
-      const message = toolMessage(JSON.parse(event.data));
-      if (message) add(message);
-    });
-    stream.addEventListener("chart", event => showResult(JSON.parse(event.data), charts));
-    stream.addEventListener("complete", event => {
-      complete(JSON.parse(event.data));
-    });
-    async function disconnected() {
-      if (finished) return;
-      stream.close();
-      if (taskKind === "cron") {
-        scheduleStatusCheck(0);
-        return;
+    const path = `/jobs/${encodeURIComponent(jobId)}`;
+    const shownCharts = new Set();
+    let reconnectAttempts = 0;
+    function openStream() {
+      const source = new EventSource(conversationPath(path + "/events"));
+      stream = source;
+      running.set(jobId, finish);
+      function listen(event, handler) {
+        source.addEventListener(event, ({data}) => {
+          if (!finished && stream === source) handler(JSON.parse(data));
+        });
       }
+      listen("state", data => {
+        reconnectAttempts = 0;
+        render(data);
+      });
+      listen("progress", data => add(data.message));
+      listen("analysis_preview", data => updateAnalysisPreview(data.text, data.html));
+      listen("analysis_reasoning", updateReasoning);
+      listen("cron_log", renderLog);
+      listen("tool", data => {
+        const message = toolMessage(data);
+        if (message) add(message);
+      });
+      listen("chart", result => {
+        if (shownCharts.has(result.title)) return;
+        shownCharts.add(result.title);
+        showResult(result, charts);
+      });
+      listen("complete", complete);
+      function disconnected() {
+        if (finished || stream !== source) return;
+        source.close();
+        stream = undefined;
+        if (taskKind === "cron") scheduleStatusCheck(0);
+        else retryFromSnapshot();
+      }
+      source.addEventListener("unavailable", disconnected, {once: true});
+      source.onerror = disconnected;
+    }
+    async function retryFromSnapshot() {
+      statusTimer = undefined;
+      if (finished) return;
+      reconnectAttempts += 1;
       try {
-        const data = await api(path);
+        const data = await api(conversationPath(path));
         if (finished) return;
-        const active = ["queued", "running"].includes(data.status);
-        render(data, !active);
-        if (!active && !(data.kind === "backtest" && data.status === "done")) return finish();
-        if (taskKind === "cron") return;
+        const active = activeJobStatuses.has(data.status);
+        const needsCharts = data.kind === "backtest" && data.status === "done";
+        if (!active && !needsCharts) return complete(data);
+        render(data);
+        if (reconnectAttempts <= 3) {
+          openStream();
+          return;
+        }
       } catch (error) {
+        if (finished) return;
         current.textContent = error.message;
+        if ([401, 403, 404].includes(error.status)) return finish();
+        if (reconnectAttempts <= 3) {
+          current.textContent = "Reconnecting to task status…";
+          statusTimer = setTimeout(retryFromSnapshot, 1200);
+          return;
+        }
       }
       const retry = node("button", "Reconnect", parent);
       retry.addEventListener("click", () => {
-        running.delete(jobId);
-        parent.remove();
-        charts.remove();
-        watch(jobId);
+        retry.remove();
+        reconnectAttempts = 0;
+        retryFromSnapshot();
       }, {once: true});
     }
-    stream.addEventListener("unavailable", disconnected, {once: true});
-    stream.onerror = disconnected;
+    if (snapshot && !activeJobStatuses.has(snapshot.status)) {
+      // A restored result can be read from its snapshot. Generate charts only on request.
+      complete(snapshot);
+      if (taskKind === "backtest" && snapshot.status === "done") {
+        const button = node("button", "Load charts", parent);
+        button.addEventListener("click", () => {
+          button.remove();
+          finished = false;
+          openStream();
+        }, {once: true});
+      }
+      return;
+    }
+    if (snapshot) render(snapshot);
+    openStream();
+    if (taskKind === "cron") scheduleStatusCheck();
   }
 
   function cronForm(preview, parent) {
@@ -949,6 +1180,73 @@
     };
   }
 
+  function showSubmissionResult(parent, response, onSettled, accountMessage) {
+    if (response.status === "rejected" || response.status === "failed") {
+      parent.replaceChildren(node("p", response.detail || "The confirmed action was rejected."));
+      onSettled("The confirmed action failed.");
+      return true;
+    }
+    if (response.status !== "accepted" && !response.job && !response.saved && !response.account) return false;
+    const label = accountMessage || (response.saved?.status === "unchanged" ? "The settings already match the requested values."
+      : response.saved?.cron_status === "updated" ? "Settings saved and crontab updated."
+      : response.saved === true ? "Account change saved."
+      : response.saved ? "Settings saved." : response.job ? "Task submitted." : "Confirmed request complete.");
+    parent.replaceChildren(node("p", label));
+    onSettled(accountMessage || (response.saved ? "Settings request complete." : "Task confirmed."));
+    if (response.job) watch(response.job.job_id, response.job.kind);
+    if (response.saved && typeof response.saved === "object") details(parent, "Save details", response.saved);
+    return true;
+  }
+
+  function watchSubmission(id, parent, onSettled, accountMessage) {
+    if (displayedSubmissions.has(id)) return;
+    displayedSubmissions.add(id);
+    const current = sessionController.signal;
+    const message = node("p", "Checking the submission receipt…", parent);
+    message.setAttribute("role", "status");
+    const checkButton = node("button", "Check submission", parent);
+    let checks = 0;
+    let timer;
+    async function check() {
+      clearTimeout(timer);
+      if (current.aborted || !parent.isConnected || checkButton.disabled) return;
+      checkButton.disabled = true;
+      try {
+        const receipt = await api(conversationPath(`/submissions/${encodeURIComponent(id)}`));
+        if (current.aborted) return;
+        if (showSubmissionResult(parent, receipt, onSettled, accountMessage)) {
+          keepSubmissionId(id, false);
+          return;
+        }
+        message.textContent = receipt.status === "submitting" ? "The submission is being processed."
+          : "The submission outcome is unknown. Check its status before starting a new request.";
+      } catch (error) {
+        if (current.aborted) return;
+        message.textContent = error.status === 404 ? "No submission receipt is available yet."
+          : "The submission status could not be checked.";
+      }
+      checkButton.disabled = false;
+      if (++checks < 5) timer = setTimeout(check, 1500);
+    }
+    current.addEventListener("abort", () => clearTimeout(timer), {once: true});
+    checkButton.addEventListener("click", check);
+    check();
+  }
+
+  function showConfirmationResponse(parent, response, id, onSettled, accountMessage) {
+    if (!parent.isConnected) return;
+    if (showSubmissionResult(parent, response, onSettled, accountMessage)) {
+      keepSubmissionId(id, false);
+      displayedSubmissions.add(id);
+    } else {
+      watchSubmission(response.submission_id || id, parent, onSettled, accountMessage);
+    }
+  }
+
+  function uncertainSubmission(error) {
+    return !error.status || error.status >= 500;
+  }
+
   function accountConfirmation(preview, onSettled) {
     if (typeof preview.id !== "string") {
       throw new Error("The account preview is incomplete. Ask for the operation again.");
@@ -993,7 +1291,7 @@
       submit.disabled = cancel.disabled = true;
       clearPasswords();
       try {
-        await api(prefix + "/cancel", {id: preview.id});
+        await api(prefix + "/cancel", {id: preview.id, conversation_id: conversationId});
         parent.replaceChildren(node("p", "Canceled."));
         onSettled("Confirmation canceled.");
       } catch {
@@ -1016,16 +1314,24 @@
       }
       submit.disabled = cancel.disabled = true;
       feedback.textContent = "Submitting…";
-      const body = {id: preview.id, username: username.value.trim(), password: password.value};
+      const body = {id: preview.id, conversation_id: conversationId,
+        username: username.value.trim(), password: password.value};
       if (creating) body.expires_at = expiry.value ? expiry.value + "+08:00" : null;
       clearPasswords();
+      keepSubmissionId(preview.id, true);
       try {
         const request = api(prefix + "/accounts/confirm", body);
         delete body.password;
-        await request;
-        parent.replaceChildren(node("p", complete));
-        onSettled(complete);
+        const response = await request;
+        showConfirmationResponse(parent, response, preview.id, onSettled, complete);
       } catch (error) {
+        if (!parent.isConnected) return;
+        if (uncertainSubmission(error)) {
+          feedback.textContent = "Checking whether the account change was submitted…";
+          watchSubmission(preview.id, parent, onSettled, complete);
+          return;
+        }
+        keepSubmissionId(preview.id, false);
         const messages = {
           400: "Check the account details and enter the password again.",
           401: "Sign in again to manage users.",
@@ -1112,7 +1418,7 @@
         const groups = editor.form.querySelectorAll("fieldset");
         for (const group of groups) group.disabled = true;
         try {
-          const result = await api(prefix + "/cron-preview", {id: preview.id, args});
+          const result = await api(prefix + "/cron-preview", {id: preview.id, args, conversation_id: conversationId});
           parent.remove();
           confirm(result.confirmation, onSettled).focus();
         } catch (error) {
@@ -1126,7 +1432,7 @@
       button.disabled = cancel.disabled = true;
       if (review) review.disabled = true;
       try {
-        await api(prefix + "/cancel", {id: preview.id});
+        await api(prefix + "/cancel", {id: preview.id, conversation_id: conversationId});
         parent.replaceChildren(node("p", "Canceled."));
         onSettled("Confirmation canceled.");
       } catch (error) {
@@ -1138,16 +1444,17 @@
       button.disabled = cancel.disabled = true;
       if (review) review.disabled = true;
       button.textContent = "Submitting…";
+      keepSubmissionId(preview.id, true);
       try {
-        const response = await api(prefix + "/confirm", {id: preview.id});
-        const label = response.saved?.status === "unchanged" ? "The settings already match the requested values."
-          : response.saved?.cron_status === "updated" ? "Settings saved and crontab updated."
-          : isSetting ? "Settings saved." : "Task submitted.";
-        parent.replaceChildren(node("p", label));
-        onSettled(response.saved ? "Settings request complete." : "Task confirmed.");
-        if (response.job) watch(response.job.job_id, response.job.kind);
-        if (response.saved) details(parent, "Save details", response.saved);
+        const response = await api(prefix + "/confirm", {id: preview.id, conversation_id: conversationId});
+        showConfirmationResponse(parent, response, preview.id, onSettled);
       } catch (error) {
+        if (!parent.isConnected) return;
+        if (uncertainSubmission(error)) {
+          watchSubmission(preview.id, parent, onSettled);
+          return;
+        }
+        keepSubmissionId(preview.id, false);
         parent.replaceChildren(node("p", error.message));
         onSettled("The confirmed action failed.");
       }
@@ -1155,21 +1462,100 @@
     return button;
   }
 
-  async function start() {
+  async function restoreTasks() {
+    const signal = sessionController.signal;
     try {
-      const session = await api(prefix + "/session");
-      document.querySelector("#role").textContent = session.role === "admin" ? "Super Admin" : "Member";
-      document.querySelector(".intro").textContent = session.role === "admin"
-        ? "Explore strategies and charts, run backtests or AI analysis, and manage settings and scheduled tasks."
-        : "Explore strategies, view charts and settings, or run a backtest.";
-      login.hidden = true;
-      document.querySelector("#chat").hidden = false;
-      status.textContent = "";
-      const previous = sessionStorage.getItem("openquant_mobile_job");
-      if (previous) watch(previous);
+      const state = await api(conversationPath("/jobs"));
+      if (signal.aborted) return;
+      for (const job of [...(state.jobs || [])].reverse()) {
+        if (signal.aborted) return;
+        if (displayedJobs.has(job.job_id)) continue;
+        if (activeJobStatuses.has(job.status)) {
+          watch(job.job_id, job.kind, job);
+          continue;
+        }
+        try {
+          const snapshot = await api(conversationPath(`/jobs/${encodeURIComponent(job.job_id)}`));
+          if (!signal.aborted) watch(job.job_id, job.kind, snapshot);
+        } catch (error) {
+          if (!signal.aborted && ![401, 403, 404].includes(error.status)) watch(job.job_id, job.kind);
+        }
+      }
+      if (signal.aborted) return;
+      const receiptIds = new Set([
+        ...(state.submissions || []).map(({submission_id}) => submission_id).reverse(),
+        ...pendingSubmissionIds(),
+      ]);
+      for (const id of receiptIds) {
+        if (!displayedSubmissions.has(id)) {
+          const parent = card("Confirmed request");
+          watchSubmission(id, parent, outcome => settleTurn(
+            transcript.find(turn => turn.confirmationId === id), outcome,
+          ));
+        }
+      }
     } catch (error) {
-      showLogin();
-      status.textContent = error.status === 401 ? "" : error.message;
+      if (!signal.aborted) status.textContent = "Previous tasks could not be loaded.";
+    }
+  }
+
+  async function restoreConfirmation(signal) {
+    try {
+      const {confirmation} = await api(conversationPath("/conversation"));
+      if (signal.aborted) return;
+      const awaiting = [...transcript].reverse().filter(item => item.awaitingConfirmation &&
+        !displayedSubmissions.has(item.confirmationId));
+      const turn = awaiting.find(item => item.confirmationId === confirmation?.id) || awaiting[0];
+      if (confirmation && !pendingSubmissionIds().includes(confirmation.id) &&
+          !displayedSubmissions.has(confirmation.id)) {
+        if (turn) {
+          turn.confirmationId = confirmation.id;
+          saveConversation();
+        }
+        confirm(confirmation, outcome => settleTurn(turn, outcome));
+      } else if (turn && !confirmation) {
+        settleTurn(turn, "This preview is no longer available. Ask again to prepare a new one.");
+      }
+    } catch (error) {
+      if (!signal.aborted && ![401, 404].includes(error.status)) {
+        status.textContent = "The previous confirmation could not be loaded.";
+      }
+    }
+  }
+
+  async function start() {
+    const signal = sessionController.signal;
+    let session;
+    try {
+      session = await api(prefix + "/session");
+    } catch (error) {
+      if (!signal.aborted) {
+        if (!identity) displayLogin();
+        status.textContent = error.message;
+      }
+      return;
+    }
+    if (signal.aborted) return;
+    const nextIdentity = session.identity || session.role;
+    if (identity && identity !== nextIdentity) resetConversation();
+    identity = nextIdentity;
+    const current = sessionController.signal;
+    sendButton.disabled = true;
+    const resumed = await resumeConversation(current);
+    if (current.aborted) return;
+    if (resumed) showTranscript();
+    document.querySelector("#role").textContent = session.role === "admin" ? "Super Admin" : "Member";
+    document.querySelector(".intro").textContent = session.role === "admin"
+      ? "Explore strategies and charts, run backtests or AI analysis, and manage settings and scheduled tasks."
+      : "Explore strategies, view charts and settings, or run a backtest.";
+    login.hidden = true;
+    document.querySelector("#chat").hidden = false;
+    status.textContent = "";
+    try {
+      await restoreTasks();
+      if (resumed && !current.aborted) await restoreConfirmation(current);
+    } finally {
+      if (!current.aborted) sendButton.disabled = false;
     }
   }
 
@@ -1324,11 +1710,17 @@
     event.preventDefault();
     const text = question.value.trim();
     if (!text || sendButton.disabled) return;
+    const conversation = conversationId;
     sendButton.disabled = true;
     question.value = "";
+    const turn = {text, heading: "The request ended before a response was received.", results: []};
+    transcript.push(turn);
+    if (transcript.length > transcriptLimit) transcript.shift();
+    saveConversation();
     card(text, true);
     const progress = card("Working…");
     const heading = progress.querySelector("h2");
+    turnHeadings.set(turn, heading);
     heading.setAttribute("role", "status");
     const activity = node("details", undefined, progress);
     activity.className = "chat-activity";
@@ -1360,13 +1752,14 @@
         }
       }
       const body = {
-        text, history: history.slice(-6), theme, strategy_view: lastStrategyView,
+        text, conversation_id: conversation, tab_scoped: true, history: history.slice(-6), theme, strategy_view: lastStrategyView,
         last_clarification: lastClarification,
         last_scheduled_task: lastScheduledTask,
         last_instrument: lastInstrument, last_backtest_id: lastBacktestId,
         last_instrument_ambiguous: lastInstrumentAmbiguous || undefined,
       };
       const response = await streamMessage(body, (type, data) => {
+        if (conversation !== conversationId) return;
         if (type === "planning_summary") {
           const {round, text} = data;
           if (!Number.isInteger(round) || round < 1 || typeof text !== "string" || !text.trim()) return;
@@ -1383,6 +1776,7 @@
         if (type === "chart") {
           rememberResult(data);
           showResult(data);
+          storeResult(turn, data);
           return;
         }
         const description = type === "tool" ? toolMessage(data) : data.message;
@@ -1397,6 +1791,7 @@
         node("li", description, steps);
         heading.textContent = description;
       });
+      if (conversation !== conversationId) return;
       history.push(text);
       if (history.length > 6) history.shift();
       lastClarification = response.clarification ? response.reply : null;
@@ -1427,13 +1822,16 @@
       if (response.selection) {
         heading.textContent = "Select an instrument to continue.";
         showInstrumentSelection(response.selection);
+        turn.selection = response.selection;
         finishActivity(heading.textContent);
       } else if (response.clarification) {
         heading.textContent = response.reply;
         finishActivity("Waiting for your answer.");
       } else if (response.confirmation) {
+        turn.awaitingConfirmation = true;
+        turn.confirmationId = response.confirmation.id;
         confirm(response.confirmation, outcome => {
-          heading.textContent = outcome;
+          settleTurn(turn, outcome);
           finishActivity(outcome);
         });
         if (Object.hasOwn(accountActions, response.confirmation.tool)) {
@@ -1449,8 +1847,12 @@
           : response.results?.length ? "Query complete." : "Connected to task.";
         if (response.has_observations && response.reply && !response.streamed_charts) {
           node("p", response.reply, progress);
+          turn.reply = response.reply;
         }
-        for (const output of response.results || []) showResult(output);
+        for (const output of response.results || []) {
+          showResult(output);
+          storeResult(turn, output);
+        }
         for (const jobId of response.watches || []) watch(jobId);
         for (const {task} of scheduledWatches) watchScheduled(task);
         finishActivity(heading.textContent);
@@ -1459,11 +1861,16 @@
         finishActivity("Request closed. No action submitted.");
       }
     } catch (error) {
+      if (conversation !== conversationId) return;
       heading.textContent = error.message;
       finishActivity("Request ended before completion.");
     } finally {
       activeSummary?.finish();
-      sendButton.disabled = false;
+      if (conversation === conversationId) {
+        turn.heading = heading.textContent;
+        saveConversation();
+        sendButton.disabled = false;
+      }
     }
   });
   followMessages();

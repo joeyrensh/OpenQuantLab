@@ -24,10 +24,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, TypeAdapter
 from starlette.responses import FileResponse, HTMLResponse, Response
 
 from finance import FINANCE_ROOT
+from finance.mcp_service.chat_submissions import ChatSubmissions, RejectedSubmission, canonical_json
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryOutput, IndustryFilter, InstrumentKind, InstrumentSearchOutput, Market,
     Offset, PageSize, QueryPipeline, SearchTerm, StrategyTableOutput, SymbolFilter,
@@ -63,10 +64,10 @@ OWNER_DIR = STATE / "backtest-owners"
 OWNER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
 ARTIFACTS = ChartArtifacts(STATE / "charts", CLIENT_URL)
 JOBS = Jobs(STATE / "jobs")
+CHAT_SUBMISSIONS = ChatSubmissions(STATE / "chat-submissions.sqlite3")
 READ = ToolAnnotations(readOnlyHint=True)
 WRITE = ToolAnnotations(readOnlyHint=False)
 
-user_server = MCPServer("openquantlab")
 View = Literal["cn", "us", "cn_dynamic", "us_dynamic", "backtest"]
 Chart = Literal[
     "annual_return", "heatmap", "industry_strength", "strategy", "trade",
@@ -136,10 +137,69 @@ def private_input_tool(function):
     return tool
 
 
+ChatSubmissionId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+ChatAction = Literal[
+    "submit_backtest", "submit_analysis", "run_cron_task", "update_settings",
+    "create_dash_user", "reset_dash_user_password",
+]
+_JSON_ARGUMENTS = TypeAdapter(dict[str, Any])
+_CHAT_ARGUMENT_LIMIT = 65536
+
+
+def submit_chat_confirmation(submission_id: ChatSubmissionId, action: ChatAction,
+                             arguments: dict[str, Any]) -> dict[str, Any]:
+    """Submit one already-confirmed Chat operation and return its durable receipt.
+
+    Reuse the same submission ID for the same confirmation. Each authenticated
+    principal can execute only the operations exposed to its role.
+    """
+    principal = IDENTITY.get()
+    tool = _CHAT_ACTIONS.get(action)
+    if tool is None or (action != "submit_backtest" and principal.role != "superadmin"):
+        raise ToolError("This action is not available to the current role.")
+    try:
+        if len(canonical_json(arguments).encode("utf-8")) > _CHAT_ARGUMENT_LIMIT:
+            raise ToolError("The confirmation arguments exceed the size limit.")
+        if set(arguments) - tool.fn_metadata.arg_model.model_fields.keys():
+            raise ToolError("The confirmation contains unexpected argument fields.")
+        validated = tool.fn_metadata.validate_arguments(arguments)
+        normalized = _JSON_ARGUMENTS.dump_python(validated, mode="json")
+    except (TypeError, ValueError, RecursionError):
+        # Never echo nested argument values from validation, including passwords.
+        raise ToolError("Invalid confirmation arguments.") from None
+    if action == "run_cron_task" and validated.get("dry_run"):
+        raise ToolError("Use the existing schedule preview before submitting a confirmation.")
+
+    def execute():
+        try:
+            result = tool.fn(**validated)
+        except (ValueError, ToolError) as exc:
+            raise RejectedSubmission(str(exc)) from None
+        if action == "submit_backtest" and result.get("status") == "busy":
+            raise RejectedSubmission("Backtest capacity is full. Wait for a running backtest to finish.")
+        return result
+
+    try:
+        return CHAT_SUBMISSIONS.submit(f"{principal.role}:{principal.name}", submission_id,
+                                       action, normalized, execute)
+    except RejectedSubmission as exc:
+        raise ToolError(str(exc)) from None
+
+
+def get_chat_submission(submission_id: ChatSubmissionId) -> dict[str, Any]:
+    """Read the current authenticated principal's confirmation receipt without submitting anything."""
+    principal = IDENTITY.get()
+    return CHAT_SUBMISSIONS.get(f"{principal.role}:{principal.name}", submission_id)
+
+
+user_server = MCPServer("openquantlab", tools=[private_input_tool(submit_chat_confirmation)])
 admin_server = MCPServer("openquantlab", tools=[
+    private_input_tool(submit_chat_confirmation),
     private_input_tool(create_dash_user),
     private_input_tool(reset_dash_user_password),
 ])
+for server in (user_server, admin_server):
+    server.add_tool(get_chat_submission, annotations=READ)
 
 
 def check_run(run_id: str) -> None:
@@ -709,6 +769,13 @@ async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False,
             if state.get("status") not in ("queued", "running"):
                 return state
     raise RuntimeError("Job ended without a terminal state")
+
+
+_CHAT_ACTIONS = {
+    function.__name__: Tool.from_function(function, annotations=WRITE)
+    for function in (submit_backtest, submit_analysis, run_cron_task, update_settings,
+                     create_dash_user, reset_dash_user_password)
+}
 
 
 transport_security = TransportSecuritySettings(

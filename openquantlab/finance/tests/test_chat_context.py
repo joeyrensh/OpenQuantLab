@@ -1,0 +1,329 @@
+"""Regression tests for the Strategy Assistant's planning context and analysis preview."""
+
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from finance.dashreport import chat
+from finance.mcp_service.operations import chart_views
+
+
+CATALOG = chart_views()
+PRESET = {"value": "holdings", "label": "Holdings review", "requires_symbol": False}
+QUERY = {
+    "intent": "composed_query",
+    "view": "us_dynamic",
+    "page_reference": "美股动态",
+    "steps": [{"op": "table", "table": "detail", "view": None}, {"op": "top", "n": 1}],
+    "limit": 10,
+}
+CONVERSATION = "c" * 32
+BACKTEST_RUN = "b" * 32
+
+
+def plan(*actions, outcome="respond", reply="", **fields):
+    return chat.ModelPlan.model_validate({"outcome": outcome, "reply": reply, "actions": actions, **fields})
+
+
+def preset(scope=None, **fields):
+    return {"intent": "analysis_preset", "view": "us_dynamic", "symbol": None,
+            "preset": PRESET["value"], "number": None, "scope": scope, **fields}
+
+
+def research(view=None):
+    return {"intent": "strategy_research", "view": view, "symbol": None,
+            "year_return": False, "steps": None}
+
+
+class PlanGroundingTest(IsolatedAsyncioTestCase):
+    async def test_current_catalog_dimensions_ground_a_page_without_verbatim_quote(self):
+        action = {**QUERY, "page_reference": "美股动态持仓，近10个交易日开仓",
+                  "steps": [QUERY["steps"][0], {"op": "recent_trade_days", "field": "OPEN DATE", "days": 10}]}
+        actions = await chat.resolve_plan(
+            plan(action), AsyncMock(), CATALOG, role="admin", repair_field=AsyncMock(),
+            text="查询美股动态持仓，其中近10个交易日开仓的股票，进行内置分析第一项",
+        )
+        self.assertEqual(actions[0].arguments["query"]["view"], "us_dynamic")
+
+    def test_observation_projection_marks_dropped_columns(self):
+        row = {f"field_{index}": index for index in range(28)}
+        observation = chat.planner_observation({"tool": "query_strategy_data", "data": {"rows": [row]}})
+        self.assertTrue(observation["truncated"])
+
+    async def test_market_reference_cannot_name_the_opposite_page(self):
+        action = {"intent": "strategy_charts", "view": "us", "page_reference": "A股主策略",
+                  "selection": "selected", "chart_ids": ["annual_return"], "industries": None,
+                  "days": None, "include_figure": None}
+        with self.assertRaises(chat.ClarificationNeeded):
+            await chat.resolve_plan(plan(action), AsyncMock(), CATALOG, role="admin",
+                                    text="请展示A股主策略收益图", repair_field=AsyncMock())
+
+    async def test_rank_reference_cannot_name_another_metric(self):
+        action = {"intent": "industry_rank", "view": "cn", "page_reference": "A股主策略",
+                  "basis": "profit", "basis_reference": "胜率", "direction": "desc",
+                  "top": 1, "members": None, "limit": 10}
+        with self.assertRaises(chat.ClarificationNeeded):
+            await chat.resolve_plan(plan(action), AsyncMock(), CATALOG, role="admin",
+                                    text="A股主策略行业按胜率排名，取第一", repair_field=AsyncMock())
+
+
+class ConversationContextTest(TestCase):
+    def setUp(self):
+        self.planner = AsyncMock()
+        self.writes = []
+        self.matched_symbol = "NVDA"
+        self.presets = [PRESET, {"value": "risk_review", "label": "Risk review", "requires_symbol": False}]
+        root = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(root) / "accounts.sqlite3")}))
+        tools = [
+            SimpleNamespace(name=name, description="", input_schema={})
+            for name in ("list_views", "list_analysis_presets", "query_strategy_data", "query_table",
+                         "get_backtest", "submit_analysis")
+        ]
+        session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=tools)))
+
+        @asynccontextmanager
+        async def connect(role):
+            yield session
+
+        async def call(_session, name, arguments=None, **kwargs):
+            if name == "list_views":
+                return CATALOG
+            if name == "list_analysis_presets":
+                return {"presets": self.presets}
+            if name == "query_strategy_data":
+                return {"view": arguments["query"]["view"], "table": "detail", "total": 1,
+                        "offset": 0, "next_offset": None, "as_of": "2026-12-14",
+                        "rows": [{"SYMBOL": self.matched_symbol}]}
+            if name == "query_table":
+                return {"view": arguments["view"], "table": "detail", "total": 3,
+                        "offset": arguments["offset"], "next_offset": None, "as_of": "2026-12-14",
+                        "rows": [{"SYMBOL": self.matched_symbol}]}
+            if name == "get_backtest" and arguments["run_id"] == BACKTEST_RUN:
+                return {"run_id": BACKTEST_RUN, "status": "done", "market": "us", "symbols": ["INTC"]}
+            self.writes.append((name, arguments))
+            self.fail(f"No tool may write while preparing a confirmation: {name}")
+
+        self.enterContext(patch.object(chat, "connect_mcp", connect))
+        self.enterContext(patch.object(chat, "call_tool", call))
+        self.enterContext(patch.object(chat, "get_llm_settings", return_value={"max_iterations": 4}))
+        self.enterContext(patch.object(chat, "run_plan_round", self.planner))
+        app = FastAPI()
+        chat.register_mobile_chat(app, lambda: {"role": "admin", "sid": "isolated-session", "user_id": "fixture-user"})
+        self.client = self.enterContext(TestClient(app, base_url="https://fixture.test"))
+
+    def message(self, text, **fields):
+        reply = self.client.post(chat.PREFIX + "/messages", headers={"Origin": "https://fixture.test"},
+                                 json={"text": text, **fields})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(self.writes, [])
+        return reply.json()
+
+    def test_market_only_reply_retains_original_goal_without_history_index(self):
+        initial = "查询动态持仓，分析是否具备低估价值股票"
+        self.planner.side_effect = [
+            plan(outcome="clarify", reply="请指定市场。"),
+            plan(research("us_dynamic")),
+        ]
+        self.assertTrue(self.message(initial, conversation_id=CONVERSATION, tab_scoped=True)["clarification"])
+        refreshed = self.client.get(chat.PREFIX + "/conversation", params={"conversation_id": CONVERSATION})
+        self.assertEqual(refreshed.status_code, 200)
+        result = self.message("美股", conversation_id=CONVERSATION, tab_scoped=True)
+        prompt = result["confirmation"]["prompt"]
+        self.assertIn(initial, prompt)
+        self.assertIn("美股", prompt)
+        self.assertEqual(result["confirmation"]["view"], "us_dynamic")
+
+    def test_research_with_no_market_cannot_invent_a_default_market(self):
+        initial = "给动态组合做个估值研判，找找有没有被低估、值得继续看的股票"
+        self.planner.side_effect = [plan(
+            {"intent": "strategy_research", "view": "cn_dynamic", "symbol": None,
+             "year_return": False, "steps": None},
+        )]
+        self.assertTrue(self.message(initial)["clarification"])
+        confirmation = self.message("美国股票")["confirmation"]
+        self.assertEqual(confirmation["view"], "us_dynamic")
+        self.assertIn(initial, confirmation["prompt"])
+        self.assertIn("美国股票", confirmation["prompt"])
+
+    def test_market_reply_cannot_switch_free_research_to_an_implicit_preset(self):
+        initial = "查询动态持仓，分析是否具备低估价值股票"
+        self.planner.side_effect = [
+            plan(
+                outcome="clarify", reply="请指定市场。",
+                clarification={"missing": "market", "strategy": "dynamic", "action": preset("whole_page")},
+            ),
+            plan(preset("whole_page")),
+            plan(research("us_dynamic")),
+        ]
+        self.assertTrue(self.message(initial)["clarification"])
+        confirmation = self.message("美股")["confirmation"]
+        self.assertNotIn("preset", confirmation)
+        self.assertIn(initial, confirmation["prompt"])
+
+    def test_market_alias_supplies_view_for_original_dynamic_portfolio_goal(self):
+        initial = "看看动态组合里有没有估值偏低、值得研究的标的"
+        self.planner.side_effect = [plan(outcome="clarify", reply="请补充市场。"), plan(research())]
+        self.assertTrue(self.message(initial)["clarification"])
+        confirmation = self.message("美国股票")["confirmation"]
+        self.assertEqual(confirmation["view"], "us_dynamic")
+        self.assertIn(initial, confirmation["prompt"])
+
+    def test_typed_pending_action_only_needs_the_missing_market(self):
+        initial = "给动态组合做个估值研判，找找有没有被低估、值得继续看的股票"
+        self.planner.side_effect = [plan(
+            outcome="clarify", reply="请先指定市场。",
+            clarification={"missing": "market", "strategy": "dynamic", "action": research()},
+        )]
+        self.assertTrue(self.message(initial)["clarification"])
+        confirmation = self.message("美国股票")["confirmation"]
+        self.assertEqual(confirmation["view"], "us_dynamic")
+        self.assertIn(initial, confirmation["prompt"])
+        self.assertIn("美国股票", confirmation["prompt"])
+        self.assertEqual(self.planner.await_count, 1)
+
+    def test_market_reply_to_read_only_screen_stays_read_only(self):
+        query = {**QUERY, "page_reference": "美国股票"}
+        self.planner.side_effect = [plan(outcome="clarify", reply="请先指定市场。"), plan(query)]
+        self.assertTrue(self.message("列出动态组合估值最低的一只股票")["clarification"])
+        result = self.message("美国股票")
+        self.assertNotIn("confirmation", result)
+        self.assertEqual(result["results"][0]["tool"], "query_strategy_data")
+
+    def test_explicit_whole_page_never_inherits_a_query_observation(self):
+        self.planner.side_effect = [plan(QUERY, outcome="observe"), plan(preset("whole_page"))]
+        result = self.message("先查美股动态持仓第一只，然后对整页持仓执行第一项分析")
+        self.assertNotIn("local_data_count", result["confirmation"])
+        self.assertEqual(result["confirmation"]["scope_summary"], "预设默认范围")
+
+    def test_unspecified_scope_after_filter_cannot_silently_widen_on_next_message(self):
+        self.planner.side_effect = [plan(QUERY), plan(preset())]
+        self.assertEqual(self.message("查询美股动态持仓第一只")["results"][0]["data"]["total"], 1)
+        result = self.message("对这些标的执行第一项分析")
+        self.assertTrue(result["clarification"])
+        self.assertNotIn("confirmation", result)
+
+    def test_filtered_result_reference_binds_the_next_confirmation(self):
+        self.planner.side_effect = [plan(QUERY)]
+        initial = self.message("查询美股动态持仓第一只", conversation_id=CONVERSATION, tab_scoped=True)
+        result_ref = initial["results"][0]["result_ref"]
+        self.planner.side_effect = [plan(preset("result_ref", result_ref=result_ref))]
+        confirmation = self.message("对这组标的执行第一项分析", conversation_id=CONVERSATION, tab_scoped=True)["confirmation"]
+        self.assertEqual(confirmation["local_data_count"], 1)
+        self.assertTrue(confirmation["scope_summary"])
+
+    def test_instrument_from_a_query_can_be_used_after_refresh(self):
+        self.planner.side_effect = [plan(QUERY)]
+        original = self.message("查询美股动态持仓第一只", conversation_id=CONVERSATION, tab_scoped=True)
+        lookup = original["instrument_lookup"]
+        self.assertEqual(lookup, {"market": "us", "symbol": "NVDA"})
+        self.planner.side_effect = [plan(research("us_dynamic") | {"symbol": {"source": "last_lookup"}})]
+        with patch.object(chat.FileInfo, "resolve_analysis_instrument", return_value=("us", "NVDA")):
+            result = self.message("分析这只股票的基本面", conversation_id=CONVERSATION, tab_scoped=True,
+                                  last_instrument=lookup)
+        self.assertEqual(result["confirmation"]["symbol"], "NVDA")
+
+    def test_completed_backtest_can_supply_the_instrument_after_refresh(self):
+        identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
+        owner = chat.conversation_owner(identity, CONVERSATION)
+        state = chat.ChatState()
+        submission_id = "e" * 32
+        state.start(owner, submission_id, chat.BACKTEST, "light")
+        state.finish(owner, submission_id, {"status": "accepted"}, job_id=BACKTEST_RUN, job_kind="backtest")
+        snapshot = self.client.get(chat.PREFIX + "/jobs/" + BACKTEST_RUN, params={"conversation_id": CONVERSATION})
+        self.assertEqual(snapshot.json()["symbols"], ["INTC"])
+
+        action = research() | {"symbol": {"source": "last_backtest"}}
+        self.planner.side_effect = [plan(action), plan(action)]
+        with patch.object(chat.FileInfo, "resolve_analysis_instrument", return_value=("us", "INTC")):
+            result = self.message("分析这只股票的基本面", conversation_id=CONVERSATION, tab_scoped=True,
+                                  last_backtest_id=snapshot.json()["run_id"])
+            foreign = self.message("分析这只股票的基本面", conversation_id="a" * 32, tab_scoped=True,
+                                   last_backtest_id=BACKTEST_RUN)
+        self.assertEqual(result["confirmation"]["symbol"], "INTC")
+        self.assertTrue(foreign["clarification"])
+        self.assertNotIn("confirmation", foreign)
+
+    def test_result_reference_cannot_cross_conversations_in_one_login(self):
+        self.planner.side_effect = [plan(QUERY)]
+        initial = self.message("查询美股动态持仓第一只", conversation_id="a" * 32)
+        result_ref = initial["results"][0]["result_ref"]
+        self.planner.side_effect = [plan(preset("result_ref", result_ref=result_ref))]
+        result = self.message("对这组标的执行第一项分析", conversation_id="b" * 32)
+        self.assertTrue(result["clarification"])
+        self.assertNotIn("confirmation", result)
+
+    def test_scoped_analysis_recovers_an_invalid_planner_reference(self):
+        self.planner.side_effect = [plan(QUERY)]
+        reference = self.message("查询美股动态持仓第一只")["results"][0]["result_ref"]
+        self.planner.side_effect = [plan(preset("result_ref", result_ref="f" * 32)),
+                                    plan(preset("result_ref", result_ref=reference))]
+        result = self.message("用内置第一项分析刚才筛出的标的")
+        self.assertEqual(result["confirmation"]["local_data_count"], 1)
+
+    def test_same_turn_filtered_plan_can_use_observed_result(self):
+        async def plan_from_context(_emit, round_number, *args, **kwargs):
+            if round_number == 1:
+                return plan(QUERY, outcome="observe")
+            reference = kwargs["filtered_results"][0]["id"]
+            self.assertEqual(kwargs["observations"][0]["result_ref"], reference)
+            return plan(preset("result_ref", result_ref=reference))
+
+        self.planner.side_effect = plan_from_context
+        result = self.message("筛出美股动态持仓第一只，然后对筛出的持仓执行第一项分析")
+        self.assertEqual(result["confirmation"]["local_data_count"], 1)
+
+    def test_consistent_preset_name_and_number_keep_the_filtered_scope(self):
+        async def plan_from_context(_emit, round_number, *args, **kwargs):
+            if round_number == 1:
+                return plan(QUERY, outcome="observe")
+            reference = kwargs["filtered_results"][0]["id"]
+            return plan(preset("result_ref", result_ref=reference) | {"number": 1})
+
+        self.planner.side_effect = plan_from_context
+        result = self.message("筛出美股动态持仓第一只，对结果运行内置分析第一项")
+        self.assertEqual(result["confirmation"]["preset"], PRESET["label"])
+        self.assertEqual(result["confirmation"]["local_data_count"], 1)
+
+    def test_conflicting_preset_selectors_allow_replanning_without_losing_scope(self):
+        async def plan_from_context(_emit, round_number, *args, **kwargs):
+            if round_number == 1:
+                return plan(QUERY, outcome="observe")
+            reference = kwargs["filtered_results"][0]["id"]
+            action = preset("result_ref", result_ref=reference)
+            if round_number == 2:
+                return plan(action | {"number": 2})
+            self.assertIn("preset", kwargs["observations"][-1]["error"])
+            return plan(action | {"preset": None, "number": 1})
+
+        self.planner.side_effect = plan_from_context
+        result = self.message("筛出美股动态持仓第一只，对结果运行内置分析第一项")
+        self.assertEqual(result["confirmation"]["preset"], PRESET["label"])
+        self.assertEqual(result["confirmation"]["local_data_count"], 1)
+
+    def test_changed_result_does_not_confirm_a_different_symbol_set(self):
+        self.planner.side_effect = [plan(QUERY)]
+        initial = self.message("查询美股动态持仓第一只")
+        result_ref = initial["results"][0]["result_ref"]
+        self.matched_symbol = "MSFT"
+        self.planner.side_effect = [plan(preset("result_ref", result_ref=result_ref))]
+        result = self.message("对这些标的执行第一项分析")
+        self.assertTrue(result["clarification"])
+        self.assertNotIn("confirmation", result)
+
+    def test_selected_table_row_can_be_used_as_a_filtered_scope(self):
+        action = {"intent": "strategy_table", "view": "us_dynamic", "table": "detail",
+                  "symbol": None, "industry": None, "limit": 1, "row_number": 3}
+        self.planner.side_effect = [plan(action)]
+        result = self.message("查美股动态持仓第三只")["results"][0]
+        self.assertEqual(result["data"]["offset"], 2)
+        self.planner.side_effect = [plan(preset("result_ref", result_ref=result["result_ref"]))]
+        confirmation = self.message("用第一项分析这只股票")["confirmation"]
+        self.assertEqual(confirmation["local_data_count"], 1)
