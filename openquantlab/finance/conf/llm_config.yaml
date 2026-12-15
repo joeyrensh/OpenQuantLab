@@ -109,7 +109,7 @@ features:
   mobile_chat:
     max_iterations: 4
     timeout_seconds: 35
-    max_output_tokens: 1600
+    max_output_tokens: 4096
     sdk_max_retries: 0
     tools: []
     structured_output:

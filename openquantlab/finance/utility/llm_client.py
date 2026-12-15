@@ -26,6 +26,13 @@ class LLMResponseError(ValueError):
         self.retryable = retryable
 
 
+class LLMOutputLimitError(LLMResponseError):
+    """The model exhausted its output budget before completing the answer."""
+
+    def __init__(self, message):
+        super().__init__(message, retryable=False)
+
+
 def _load_config():
     return YAML(typ="safe").load(LLM_CONFIG_PATH.read_text(encoding="utf-8"))
 
@@ -798,10 +805,12 @@ def request_llm(
                 incomplete_reason = _field(
                     _field(response, "incomplete_details"), "reason"
                 )
+                diagnostics = _empty_response_diagnostics(response, settings, api_type, request)
+                if incomplete_reason == "max_output_tokens":
+                    raise LLMOutputLimitError(f"LLM output limit reached ({diagnostics})")
                 raise LLMResponseError(
                     "LLM response was not complete ("
-                    f"{_empty_response_diagnostics(response, settings, api_type, request)})",
-                    retryable=incomplete_reason != "max_output_tokens",
+                    f"{diagnostics})"
                 )
         elif api_type == "chat_completions":
             request = {
@@ -819,6 +828,7 @@ def request_llm(
                 text_parts = []
                 announced_tools = set()
                 reasoning_status_sent = False
+                finish_reason = None
                 for chunk in client.chat.completions.create(**request):
                     choices = _field(chunk, "choices", []) or []
                     if not choices:
@@ -845,13 +855,20 @@ def request_llm(
                         text_parts.append(delta)
                         if on_text_delta:
                             on_text_delta(delta)
-                    if _field(choice, "finish_reason") == "tool_calls":
+                    if reason := _field(choice, "finish_reason"):
+                        finish_reason = reason
+                    if reason == "tool_calls":
                         emit_progress("Tool step complete; continuing analysis…")
                 response = None
                 text = "".join(text_parts)
             else:
                 response = client.chat.completions.create(**request)
-                text = response.choices[0].message.content
+                choice = response.choices[0]
+                text = choice.message.content
+                finish_reason = _field(choice, "finish_reason")
+            if finish_reason == "length":
+                diagnostics = _empty_response_diagnostics(response, settings, api_type, request)
+                raise LLMOutputLimitError(f"LLM output limit reached ({diagnostics})")
         else:
             raise ValueError(f"Unsupported LLM api_type: {api_type!r}")
 

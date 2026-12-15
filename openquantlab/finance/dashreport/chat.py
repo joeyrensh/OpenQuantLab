@@ -21,6 +21,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from openai import OpenAIError
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from finance import FINANCE_ROOT
@@ -33,8 +34,11 @@ from finance.mcp_service.schemas.strategy_reads import (
 )
 from finance.mcp_service.scheduled_runs import ScheduledTask
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, CN_SYMBOL, FileInfo
-from finance.utility.llm_client import configure_structured_output, get_llm_settings, request_llm
+from finance.utility.llm_client import (
+    LLMOutputLimitError, LLMResponseError, configure_structured_output, get_llm_settings, request_llm,
+)
 from finance.utility.strategy_query import (
+    ANALYSIS_SCOPE_PAGE_SIZE, analysis_scope_symbols, validate_analysis_scope_query,
     InvalidDateFilter, InvalidRatioFilter, QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
     query_field_catalog, validate_query_fields,
 )
@@ -250,6 +254,9 @@ class AnalysisPresetIntent(BaseModel):
     symbol: str | InstrumentReference | None
     preset: str | None
     number: int | None
+    scope: Literal["previous_query"] | None = Field(
+        default=None, description="Use the validated filtered holdings from an earlier round of this request."
+    )
 
 
 class BacktestIntent(BaseModel):
@@ -344,6 +351,7 @@ class PlannedCall:
     result_target: str | None = None
     unavailable: str | None = None
     row_number: int | None = None
+    use_previous_query: bool = False
 
 
 @dataclass
@@ -409,6 +417,10 @@ class InvalidPlan(ValueError):
     """The model returned more actions than a planning round can accept."""
 
 
+class MCPServiceError(RuntimeError):
+    """MCP could not establish a session or complete a protocol request."""
+
+
 class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern="^[0-9a-f]{32}$")
@@ -469,29 +481,33 @@ async def connect_mcp(role):
     name = "SUPERADMIN" if role == "admin" else "USER"
     directory = Path(os.environ.get("OPENQUANT_MOBILE_CHAT_TOKEN_DIR", "/etc/openquantlab-mcp"))
     default = directory / f"local-{name.lower()}.token"
-    token = await asyncio.to_thread(
-        Path(os.environ.get(f"OPENQUANT_MOBILE_CHAT_{name}_TOKEN_FILE", default)).read_text,
-        encoding="utf-8",
-    )
     endpoint = os.environ.get("OPENQUANT_MOBILE_CHAT_MCP_URL", "http://127.0.0.1:8765/mcp")
-    target = urlsplit(endpoint)
-    if target.scheme != "http" or target.hostname not in {"127.0.0.1", "localhost", "::1"}:
-        raise RuntimeError("The mobile chat MCP endpoint must use private loopback HTTP.")
     rejection = None
-    async with httpx2.AsyncClient(
-        headers={"Authorization": f"Bearer {token.strip()}"},
-        timeout=httpx2.Timeout(None, connect=5, write=10, pool=5),
-        trust_env=False,
-    ) as http_client:
-        async with streamable_http_client(endpoint, http_client=http_client) as (incoming, outgoing):
-            async with ClientSession(incoming, outgoing) as session:
-                async with asyncio.timeout(10):
-                    await session.initialize()
-                try:
-                    yield session
-                except HTTPException as exc:
-                    rejection = exc
-    if rejection:
+    try:
+        token = await asyncio.to_thread(
+            Path(os.environ.get(f"OPENQUANT_MOBILE_CHAT_{name}_TOKEN_FILE", default)).read_text,
+            encoding="utf-8",
+        )
+        target = urlsplit(endpoint)
+        if target.scheme != "http" or target.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("The mobile chat MCP endpoint must use private loopback HTTP.")
+        async with httpx2.AsyncClient(
+            headers={"Authorization": f"Bearer {token.strip()}"},
+            timeout=httpx2.Timeout(None, connect=5, write=10, pool=5),
+            trust_env=False,
+        ) as http_client:
+            async with streamable_http_client(endpoint, http_client=http_client) as (incoming, outgoing):
+                async with ClientSession(incoming, outgoing) as session:
+                    async with asyncio.timeout(10):
+                        await session.initialize()
+                    try:
+                        yield session
+                    except Exception as exc:
+                        # Keep application errors outside the MCP task group's ExceptionGroup.
+                        rejection = exc
+    except Exception as exc:
+        raise MCPServiceError("Could not connect to MCP or complete the session.") from exc
+    if rejection is not None:
         raise rejection
 
 
@@ -527,10 +543,13 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
         await emit("tool", {**event, "phase": "start"})
     try:
         read_timeout = None if name == SCHEDULED_LOG_WATCH else (3600 if watch else 100)
-        result = await session.call_tool(
-            name, arguments or {}, read_timeout_seconds=read_timeout,
-            progress_callback=progress if emit else None,
-        )
+        try:
+            result = await session.call_tool(
+                name, arguments or {}, read_timeout_seconds=read_timeout,
+                progress_callback=progress if emit else None,
+            )
+        except Exception as exc:
+            raise MCPServiceError(f"MCP tool call failed for {name}.") from exc
         if result.is_error or not isinstance(result.structured_content, dict):
             message = next((item.text for item in result.content if item.type == "text"), "")
             raise HTTPException(422, message[:350] or "The MCP tool could not complete this request.")
@@ -539,7 +558,7 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
                 contract.model_validate(result.structured_content)
             except ValidationError:
                 LOG.warning("MCP tool returned an invalid result for %s", name)
-                raise HTTPException(502, "The query service returned an invalid response.") from None
+                raise HTTPException(502, "MCP returned an invalid query response.") from None
     except Exception:
         if emit:
             await emit("tool", {**event, "phase": "failed"})
@@ -693,6 +712,38 @@ def planner_observation(output):
         else:
             truncated = True
     return {"tool": tool, "data": snapshot, "truncated": truncated}
+
+
+def analysis_scope_summary(query, result, chinese):
+    windows = iter(result.get("trade_date_windows") or [])
+    labels = []
+    operators = {"eq": "=", "ne": "≠", "gt": ">", "gte": "≥", "lt": "<", "lte": "≤",
+                 "contains": "包含" if chinese else "contains", "in": "属于" if chinese else "in"}
+    for step in query.model_dump(mode="json")["steps"][1:]:
+        match step["op"]:
+            case "recent_trade_days":
+                dates = next(windows, {}).get("dates", [])
+                interval = f" ({min(dates)} – {max(dates)})" if dates else ""
+                window = f"最近 {step['days']} 个交易日" if chinese else f"Last {step['days']} trading sessions"
+                labels.append(f"{step['field']} · {window}{interval}")
+            case "date_month":
+                month = f"{step['year']}-{step['month']:02d}" if step["year"] else (
+                    f"{step['month']} 月" if chinese else f"Month {step['month']}"
+                )
+                labels.append(f"{step['field']} · {month}")
+            case "filter":
+                value = step["value"]
+                if isinstance(value, dict) and "amount" in value:
+                    value = f"{value['amount']:g}{'%' if value['unit'] == 'percent' else ''}"
+                elif isinstance(value, list):
+                    value = ", ".join(str(item) for item in value)
+                labels.append(f"{step['field']} {operators[step['operator']]} {value}")
+            case "sort":
+                direction = ("升序" if step["direction"] == "asc" else "降序") if chinese else step["direction"]
+                labels.append(f"{step['field']} {direction}")
+            case "top":
+                labels.append(f"前 {step['n']} 条" if chinese else f"First {step['n']} rows")
+    return " · ".join(labels)
 
 
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
@@ -1099,7 +1150,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             arguments = {"view": intent.view, "kind": "custom_query", "preset": preset}
             if intent.symbol:
                 arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
-            calls.append(PlannedCall(ANALYSIS, arguments))
+            calls.append(PlannedCall(ANALYSIS, arguments, use_previous_query=intent.scope == "previous_query"))
             continue
 
         if isinstance(intent, InstrumentSearchIntent):
@@ -1369,7 +1420,7 @@ def register_mobile_chat(server, session_claims):
         }, raw
 
     async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None,
-                      observed_instrument_ambiguous=False):
+                      observed_instrument_ambiguous=False, scope_query=None):
         if action in ACCOUNT_WRITE:
             return arguments, arguments
 
@@ -1498,7 +1549,27 @@ def register_mobile_chat(server, session_claims):
                         else "Enter a stock symbol for this analysis preset."
                     )
             research = {}
-            if "local_query" in arguments or "year_return" in arguments:
+            if scope_query is not None:
+                if not preset or "local_query" in arguments or "year_return" in arguments:
+                    raise HTTPException(422, "Use one preset and the observed holdings filter.")
+                data = await call("query_strategy_data", {
+                    "query": scope_query.model_dump(mode="json"), "limit": ANALYSIS_SCOPE_PAGE_SIZE,
+                })
+                chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
+                if not data["total"]:
+                    raise ClarificationNeeded("没有持仓符合筛选条件，未生成分析确认卡。" if chinese else
+                                              "No holdings match the filter. No analysis preview was prepared.")
+                try:
+                    symbols = analysis_scope_symbols(data)
+                except ValueError as exc:
+                    raise ClarificationNeeded("无法确定完整的分析标的，请缩小持仓筛选范围。" if chinese else
+                                              "Unable to verify all matching instruments. Narrow the holdings filter.") from exc
+                if symbol and symbols != [symbol]:
+                    raise ClarificationNeeded("所选预设需要单只股票，请将筛选范围缩小到该股票。" if chinese else
+                                              "Select a filter that matches only the stock required by this preset.")
+                arguments.update(local_query=scope_query.model_dump(mode="json"), scope_symbols=symbols)
+                research.update(local_data_count=len(symbols), scope_summary=analysis_scope_summary(scope_query, data, chinese))
+            elif "local_query" in arguments or "year_return" in arguments:
                 if kind != "custom_query" or view == "backtest" or (arguments.get("year_return") is True and not symbol):
                     raise HTTPException(422, "Use a strategy Custom Query and choose a stock for a rolling-year return.")
                 if "year_return" in arguments and type(arguments["year_return"]) is not bool:
@@ -1511,7 +1582,7 @@ def register_mobile_chat(server, session_claims):
                     data = await call("query_strategy_data", {"query": query.model_dump(), "limit": 1})
                     research["local_data_count"] = data["total"]
                 research["year_return"] = arguments.get("year_return", False)
-            data = {key: value for key, value in arguments.items() if key not in {"local_query", "year_return"}}
+            data = {key: value for key, value in arguments.items() if key not in {"local_query", "year_return", "scope_symbols"}}
             return ({**data, **research, "preset": chosen["label"]} if preset else {**data, **research}), arguments
         if action == BACKTEST:
             allowed = {"market", "symbols", "trade_date", "parameter_overrides"}
@@ -1686,7 +1757,10 @@ def register_mobile_chat(server, session_claims):
                         shared_reads[key] = await call_tool(session, name, arguments, emit=emit)
                     return shared_reads[key]
 
-                listed = await session.list_tools()
+                try:
+                    listed = await session.list_tools()
+                except Exception as exc:
+                    raise MCPServiceError("Could not list MCP tools.") from exc
                 tools = [
                     {"name": tool.name, "description": tool.description, "schema": tool.input_schema}
                     for tool in listed.tools if tool.name in allowed
@@ -1803,6 +1877,7 @@ def register_mobile_chat(server, session_claims):
                 last_scheduled_task = message.last_scheduled_task or _view_schedule_task(message.last_scheduled_market)
                 observations = []
                 observed_calls = []
+                observed_scopes = []
 
                 for remaining in range(iterations, 0, -1):
                     observed_lookup = instrument_evidence.lookup()
@@ -1880,6 +1955,17 @@ def register_mobile_chat(server, session_claims):
                                            "Should I show the data first or prepare the action for confirmation?")
                         action = confirmed_actions[0]
                         arguments = action.arguments.copy()
+                        scope_query = None
+                        if action.name == ANALYSIS and arguments.get("preset"):
+                            matching_scopes = [query for query in observed_scopes if query.view == arguments.get("view")]
+                            if len(matching_scopes) == 1:
+                                scope_query = matching_scopes[0]
+                            elif action.use_previous_query or matching_scopes:
+                                if remaining > 1 and not matching_scopes:
+                                    observations.append({"error": "Run one filtered holdings query for this view before preparing a scoped preset."})
+                                    continue
+                                return clarify("请明确要用于内置分析的一组持仓筛选条件。" if chinese else
+                                               "Specify one holdings filter to use for this preset.")
                         if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
                             data, _ = await preview(call, action.name, arguments, role, owner, message=message)
                             return {"results": [{"tool": "cron_preview", "data": data}]}
@@ -1887,6 +1973,7 @@ def register_mobile_chat(server, session_claims):
                             data, arguments = await preview(
                                 call, action.name, arguments, role, owner, message=message,
                                 observed_lookup=observed_lookup, observed_instrument_ambiguous=instrument_evidence.ambiguous,
+                                scope_query=scope_query,
                             )
                         except ClarificationNeeded as exc:
                             return clarify(str(exc))
@@ -1924,6 +2011,15 @@ def register_mobile_chat(server, session_claims):
                                 continue
                             for output in result["results"]:
                                 observations.append(planner_observation(output))
+                                if action.name == "query_strategy_data":
+                                    query = StrategyQuery.model_validate(action.arguments["query"])
+                                    try:
+                                        scope = validate_analysis_scope_query(query, query.view)
+                                    except ValueError:
+                                        pass
+                                    else:
+                                        if scope not in observed_scopes:
+                                            observed_scopes.append(scope)
                         instrument_evidence.merge_round(round_evidence)
                         if not made_read:
                             observations.append({"error": "These reads were already attempted. Use their observations, "
@@ -1954,9 +2050,29 @@ def register_mobile_chat(server, session_claims):
                                   "This request reached the planning limit. Narrow the scope or specify the result you need.")}
         except HTTPException:
             raise
+        except LLMOutputLimitError:
+            limit = llm_settings["max_output_tokens"]
+            LOG.warning("Mobile chat planning reached the output limit of %s tokens.", limit)
+            raise HTTPException(
+                502,
+                f"模型达到单轮规划的输出上限（{limit} token），未能生成完整计划。请缩小请求范围后重试。"
+                if chinese else f"The model hit the {limit}-token output limit before completing the plan. Narrow the request and try again.",
+            ) from None
+        except (LLMResponseError, OpenAIError) as exc:
+            LOG.warning("Mobile chat model request failed: %s", type(exc).__name__)
+            raise HTTPException(
+                502, "模型服务未返回完整的规划结果。请稍后重试。" if chinese else
+                "The model service did not return a complete plan. Try again shortly.",
+            ) from None
+        except MCPServiceError as exc:
+            LOG.warning("Mobile chat MCP request failed: %s (%s)", exc, type(exc.__cause__).__name__)
+            raise HTTPException(
+                502, "MCP 服务暂时无法完成这次请求。请稍后重试。" if chinese else
+                "The MCP service could not complete this request. Try again shortly.",
+            ) from None
         except Exception as exc:
             LOG.warning("Mobile chat request failed: %s", type(exc).__name__)
-            raise HTTPException(502, "The assistant could not process this message. Check the model and MCP service configuration.") from None
+            raise HTTPException(502, "The assistant could not process this message. Try again shortly.") from None
 
     @server.post(PREFIX + "/cancel")
     async def cancel(request: Request, confirmation: Confirmation):

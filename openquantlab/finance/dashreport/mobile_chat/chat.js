@@ -1017,10 +1017,13 @@
       if (preview.parameter_overrides) details(parent, "Run-only overrides", preview.parameter_overrides);
       node("p", "Returns, drawdown, and trade charts will appear when the backtest finishes.", parent);
     } else if (isAnalysis) {
+      const count = preview.local_data_count;
+      const countLabel = preview.scope_summary ? (count === 1 ? "matching instrument" : "matching instruments") : "matching records";
       const rows = [
         ["View", preview.view], ["Type", preview.kind === "stock_analysis" ? "Stock analysis" : "Custom query"],
         ["Symbols", preview.symbol], ["Preset", preview.preset], ["Custom question", preview.prompt],
-        ["Strategy data", preview.local_data_count == null ? null : `${preview.local_data_count} matching records`],
+        ["Filter scope", preview.scope_summary],
+        ["Strategy data", count == null ? null : `${count} ${countLabel}`],
         ["Price history", preview.year_return ? "Adjusted rolling-year return" : null],
         ["Run ID", preview.run_id],
       ].filter(([, value]) => value);

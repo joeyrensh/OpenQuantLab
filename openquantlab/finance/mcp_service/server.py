@@ -35,7 +35,8 @@ from finance.mcp_service.schemas.strategy_reads import (
 )
 from finance.utility.fileinfo import FileInfo
 from finance.utility.strategy_query import (
-    StrategyQuery, StrategyTable, StrategyView, execute_strategy_query, query_field_catalog,
+    ANALYSIS_SCOPE_PAGE_SIZE, StrategyQuery, StrategyTable, StrategyView, analysis_scope_symbols,
+    execute_strategy_query, query_field_catalog, validate_analysis_scope_query,
 )
 from finance.utility.task_stream import (
     ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
@@ -564,11 +565,14 @@ def list_analysis_presets() -> dict[str, Any]:
 def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                     symbol: str | None = None, prompt: str | None = None,
                     preset: str | None = None, run_id: str | None = None,
-                    local_query: StrategyQuery | None = None, year_return: bool = False) -> dict[str, Any]:
+                    local_query: StrategyQuery | None = None, year_return: bool = False,
+                    scope_symbols: list[str] | None = None) -> dict[str, Any]:
     """SUPERADMIN. Run the exact Dash AI Analysis or Custom Query backend asynchronously.
     A supplied symbol may be a company name or bare code. It is resolved using the market's latest daily data.
     For page holdings questions, name the holdings in your prompt. For backtest context, pass run_id.
     Custom Query can include a validated local_query or a selected stock's adjusted rolling-year return.
+    To restrict a strategy preset to confirmed holdings, supply the filtered local_query and its
+    complete, distinct canonical scope_symbols. The server rejects changed membership.
     """
     identity = admin()
     context = None
@@ -599,6 +603,23 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
     if year_return and not selected:
         raise ValueError("Choose one stock for the rolling-year price return.")
 
+    scoped_result = None
+    if scope_symbols is not None:
+        if kind != "custom_query" or view == "backtest" or not preset or local_query is None:
+            raise ValueError("A filtered scope requires a strategy analysis preset and a holdings query.")
+        if not scope_symbols or len(scope_symbols) != len(set(scope_symbols)):
+            raise ValueError("Specify the complete list of distinct confirmed symbols.")
+        local_query = validate_analysis_scope_query(local_query, view)
+        scoped_result = execute_strategy_query(
+            local_query, tables=ops.TABLES, get_dashboard=ops.dashboard, limit=ANALYSIS_SCOPE_PAGE_SIZE,
+        )
+        verified_symbols = analysis_scope_symbols(scoped_result)
+        if set(scope_symbols) != set(verified_symbols):
+            raise ValueError("The filtered holdings changed. Prepare a new confirmation.")
+        if selected and [selected] != verified_symbols:
+            raise ValueError("A selected-symbol preset requires one matching symbol in the confirmed holdings.")
+        scope_symbols = verified_symbols
+
     def execute(job_id, progress, text_delta, reasoning_delta):
         from finance.utility.llm_client import get_llm_settings, load_llm_prompt, request_llm
 
@@ -617,7 +638,9 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
 
             if local_query or year_return:
                 analysis_context = {"year_return": year_return}
-                if local_query:
+                if scoped_result is not None:
+                    analysis_context.update(strategy_query=scoped_result, scope_symbols=scope_symbols)
+                elif local_query:
                     progress("Loading verified strategy query results…")
                     analysis_context["strategy_query"] = execute_strategy_query(
                         local_query, tables=ops.TABLES, get_dashboard=ops.dashboard, limit=25,

@@ -108,6 +108,45 @@ class StrategyQuery(QueryModel):
     steps: list[QueryStep] = Field(min_length=1, max_length=8)
 
 
+ANALYSIS_SCOPE_PAGE_SIZE = 200
+
+
+def validate_analysis_scope_query(query: StrategyQuery, view: StrategyView) -> StrategyQuery:
+    """Accept only a narrowing query over the analysis page's holdings."""
+    source, *steps = query.steps
+    if (
+        query.view != view or not isinstance(source, TableStep) or source.table != "detail"
+        or source.view not in (None, view)
+        or not all(isinstance(step, (FilterStep, DateMonthStep, RecentTradeDaysStep, SortStep, TopStep))
+                   for step in steps)
+        or not any(isinstance(step, (FilterStep, DateMonthStep, RecentTradeDaysStep, TopStep)) for step in steps)
+    ):
+        raise ValueError("The analysis scope must be a filtered holdings query from the same strategy page.")
+    return validate_query_fields(query, query_field_catalog())
+
+
+def analysis_scope_symbols(result: dict) -> list[str]:
+    """Return distinct canonical symbols from the entire verified holdings result."""
+    from finance.utility.fileinfo import CN_SYMBOL, US_SYMBOL
+
+    rows = result.get("rows") or []
+    total = result.get("total")
+    if type(total) is int and total > ANALYSIS_SCOPE_PAGE_SIZE:
+        raise ValueError(f"Refine the analysis filter to at most {ANALYSIS_SCOPE_PAGE_SIZE} holdings rows.")
+    if total == 0:
+        raise ValueError("No holdings match the analysis filter.")
+    if result.get("offset") != 0 or result.get("next_offset") is not None or not rows or len(rows) != total:
+        raise ValueError("The complete holdings result is required to prepare the analysis.")
+    view = result.get("view")
+    if view not in ("cn", "cn_dynamic", "us", "us_dynamic"):
+        raise ValueError("A strategy page is required for a filtered holdings analysis.")
+    pattern = CN_SYMBOL if view in ("cn", "cn_dynamic") else US_SYMBOL
+    symbols = [row.get("SYMBOL") for row in rows]
+    if any(not isinstance(symbol, str) or not pattern.fullmatch(symbol) for symbol in symbols):
+        raise ValueError("The holdings result contains an invalid symbol.")
+    return list(dict.fromkeys(symbols))
+
+
 @lru_cache(maxsize=1)
 def query_field_catalog():
     from finance.dashreport.data_loader import ReportDataLoader

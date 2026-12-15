@@ -12,6 +12,7 @@ Validated local data context:
 [[data_context]]
 
 Instructions:
+- When the active page states a confirmed holdings scope, analyze and research only those symbols. The filtered holdings are the full eligible set for the question. Apply this scope to preset language such as all holdings and to any requested industry comparison. If a comparison would require other securities, explain the scope limitation.
 - Treat local figures as the source of truth for holdings, dates, ranks, and calculated returns. Do not recalculate them from web sources.
 - For dividend-yield questions, use the supplied local Market Report calculation and its two explicit periods. If either component is marked unverified, explain the missing local coverage; never replace it with a public-source estimate.
 - Keep the market and selected symbol tied to the active page. Read other main, dynamic, or Backtest strategy records when the validated query plan explicitly requests them; do not force every data source to the active page's strategy.

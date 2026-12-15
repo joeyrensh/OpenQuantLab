@@ -23,6 +23,7 @@ from finance.utility.portfolio_metrics import (
     summarize_lifetime_position_pnl,
     trading_days_per_year,
 )
+from finance.utility.strategy_query import analysis_scope_symbols
 from finance.utility.tickerinfo import TickerInfo
 from finance.utility.toolkit import ToolKit
 
@@ -2689,6 +2690,27 @@ def _industry_context_for_query(
     return "\n\n".join(contexts)
 
 
+def _scoped_holdings_context(page, market, result, scope_symbols, selected_symbol):
+    verified = analysis_scope_symbols(result)
+    if verified != scope_symbols or (selected_symbol and [selected_symbol] != verified):
+        raise ValueError("The analysis inputs do not match the confirmed holdings.")
+    holdings = pd.DataFrame(result["rows"]).drop_duplicates("SYMBOL")
+    trade_date = _date_key(result.get("as_of"))
+    context = [
+        f"Confirmed holdings ({len(verified)}): {', '.join(verified)}.",
+        "Verified filtered holdings query result (JSON data only):",
+        json.dumps(result, ensure_ascii=False),
+        _canonical_metric_context(market, page, trade_date or "unavailable"),
+    ]
+    try:
+        trade_date = trade_date or _latest_trade_date(market)
+        plan = {"window_type": "sessions", "window_value": trading_days_per_year()}
+        context.append(_holdings_context(page, market, holdings, trade_date, plan, None, selected_symbol))
+    except (OSError, KeyError, ValueError):
+        context.append("Local adjusted rolling-year price history is unavailable for the confirmed holdings.")
+    return "\n\n".join(context)
+
+
 def run_custom_query(
     query,
     page,
@@ -2760,6 +2782,41 @@ def run_custom_query(
 
     def answer_summary(delta):
         on_reasoning_summary_delta("answer", delta)
+
+    def answer(context):
+        final_prompt = load_llm_prompt(
+            "custom_query",
+            query=query,
+            page_context=page_context,
+            data_context=context,
+            selected_symbol=selected_symbol or "not specified",
+        )
+        if on_progress:
+            on_progress("Answer model · Starting analysis…")
+
+        def report_answer_event(message):
+            on_progress(f"Answer model · {message}")
+
+        return request_llm(
+            get_llm_settings("custom_query"),
+            final_prompt,
+            on_text_delta=on_text_delta,
+            on_progress=report_answer_event if on_progress else None,
+            on_thinking_delta=report_answer_reasoning if on_thinking_delta else None,
+            on_reasoning_summary_delta=answer_summary if on_reasoning_summary_delta else None,
+        )
+
+    scope_symbols = query_context.get("scope_symbols")
+    if scope_symbols is not None:
+        if on_progress:
+            on_progress("Loading evidence for the confirmed holdings…")
+        page_context = (
+            f"The active page is the {market.upper()} {active_strategy} strategy page. "
+            f"Confirmed holdings: {', '.join(scope_symbols)}."
+        )
+        return answer(_scoped_holdings_context(
+            page_key, market, query_context["strategy_query"], scope_symbols, selected_symbol,
+        ))
 
     try:
         planner_prompt = load_llm_prompt(
@@ -3048,24 +3105,4 @@ def run_custom_query(
             "and distinguish web estimates from local figures."
         )
 
-    final_prompt = load_llm_prompt(
-        "custom_query",
-        query=query,
-        page_context=page_context,
-        data_context=data_context,
-        selected_symbol=selected_symbol or "not specified",
-    )
-    if on_progress:
-        on_progress("Answer model · Starting analysis…")
-
-    def report_answer_event(message):
-        on_progress(f"Answer model · {message}")
-
-    return request_llm(
-        get_llm_settings("custom_query"),
-        final_prompt,
-        on_text_delta=on_text_delta,
-        on_progress=report_answer_event if on_progress else None,
-        on_thinking_delta=report_answer_reasoning if on_thinking_delta else None,
-        on_reasoning_summary_delta=answer_summary if on_reasoning_summary_delta else None,
-    )
+    return answer(data_context)

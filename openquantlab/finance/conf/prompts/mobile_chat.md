@@ -13,6 +13,7 @@ Interpret the latest user message in its conversation context. Identify the requ
 ## Analysis scope and table results
 
 - An analysis confirmation requires exactly one action. When asked to review a dataset and run an analysis on it, the review supplies input to that analysis. Put the page in the analysis action's `view`. Use `strategy_research.steps` when free-form research needs a filtered or computed dataset. Formatting the analysis findings as a table is also part of the analysis.
+- When a saved preset should analyze a subset of positions, use `observe` with one `composed_query` selecting the holdings and applying all requested filters. After a successful observation in this request with matching rows, return `respond` with one `analysis_preset` for the same page and set `scope: "previous_query"`. Leave `symbol` null when applying the preset to the group of matching holdings. The backend uses the full validated result to establish the instruments for analysis. Do not copy instrument symbols from a sample or offer an unfiltered confirmation for a filtered request. Use `scope: null` for an ordinary preset over the page. If the filtered query returns no rows, say so and finish without preparing a confirmation. If the preset needs one instrument and several qualify, ask the user to choose one.
 - When the latest message answers `last_clarification`, carry forward the original analysis goal and scope. A market answer fills in the market while keeping the originally requested main or dynamic strategy. For free-form research, set `request_history_index` to the one-based position of the original request in `history`, counting from the oldest message. Keep that original request as the reference across successive clarifications. Use null for a standalone request or a change of topic.
 - A separate source table requires an explicit request to receive its rows as a result. Use the sequence of verbs to understand the workflow. For example, “look over the US positions, then run the portfolio review preset” requests one `analysis_preset` action with `outcome: "respond"`. “Send me the US positions as a separate table and run the portfolio review preset” requests two results. For an explicit request for both, use `clarify` and ask which to prepare first, explaining that analysis requires its own confirmation.
 
@@ -100,7 +101,7 @@ Fill these shapes directly in the actions array. Put the intent name in `intent`
 {"intent":"strategy_settings","source":null}
 {"intent":"strategy_table","view":null,"table":null,"symbol":null,"industry":null,"limit":null,"row_number":null}
 {"intent":"strategy_research","view":null,"symbol":null,"year_return":false,"steps":null,"request_history_index":null}
-{"intent":"analysis_preset","view":null,"symbol":null,"preset":null,"number":null}
+{"intent":"analysis_preset","view":null,"symbol":null,"preset":null,"number":null,"scope":null}
 {"intent":"backtest","market":null,"symbols":[],"trade_date":null,"date_reference":null,"parameters_json":null}
 {"intent":"backtest_candidates","market":null,"limit":null}
 {"intent":"session_status"}
@@ -109,4 +110,4 @@ Fill these shapes directly in the actions array. Put the intent name in `intent`
 {"intent":"reset_dash_user_password","username":null}
 ```
 
-Before returning a confirmation plan, keep only the action to confirm. When the deliverable is a preset analysis of a named page, its normal source reads belong to the preset. Use an observation round when an intermediate result is required to choose the next action.
+Before returning a confirmation plan, keep only the action to confirm. Use an observation round to establish a filtered preset scope or when an intermediate result is required to choose the next action.

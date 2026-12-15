@@ -439,7 +439,7 @@
   gap: 5px;
   min-width: 0;
   /* Add 5% of the original chip height on each side (10% overall). */
-  padding: calc(10px + 0.06em) 10px;
+  padding: calc(15px + 0.06em) 10px;
   border: 1px solid var(--gridcolor);
   border-radius: 8px;
   line-height: 1.2;
