@@ -11,6 +11,7 @@
   let lastStrategyView = null;
   let lastScheduledTask = null;
   let lastInstrument = null;
+  let lastInstrumentAmbiguous = false;
   let lastBacktestId = null;
   const running = new Map();
   const scheduledStreams = new Map();
@@ -179,6 +180,7 @@
     lastStrategyView = null;
     lastScheduledTask = null;
     lastInstrument = null;
+    lastInstrumentAmbiguous = false;
     lastBacktestId = null;
     for (const field of messages.querySelectorAll('.account-form input[type="password"]')) field.value = "";
     login.hidden = false;
@@ -303,6 +305,12 @@
         if (data.scope === "market" && data.held_count != null) labels.push(`${data.held_count} held`);
         if (data.holdings_available === false) labels.push("Holdings data unavailable");
         if (data.as_of) labels.push(`Strategy ${data.as_of}`);
+        for (const {field, dates} of data.trade_date_windows || []) {
+          if (!dates.length) continue;
+          const range = dates.length <= 5 ? dates.join(", ")
+            : `${dates.at(-1)} to ${dates[0]} (${dates.length} sessions)`;
+          labels.push(`${field}: ${range}`);
+        }
         if (data.ranking_view && data.ranking_view !== data.view && data.ranking_as_of) {
           labels.push(`${viewLabels[data.ranking_view]} ranking ${data.ranking_as_of}`);
         }
@@ -355,6 +363,12 @@
     if (tool === "query_strategy_data") {
       const parent = card(`${viewLabels[data.view]} · ${title || "Data query"}`, false, container);
       showPagedTable(parent, tool, data, pagination);
+      return;
+    }
+    if (tool === "get_trade_date") {
+      const market = data.market === "cn" ? "A-share" : "US";
+      const parent = card(`${market} trading date`, false, container);
+      node("p", `${data.trade_date} · ${data.offset ? `T−${data.offset}` : "T"} as of ${data.as_of}`, parent);
       return;
     }
     if (tool === "chart_error") {
@@ -1115,12 +1129,19 @@
     }
   });
 
+  const sendButton = composer.querySelector("button");
+  question.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
+        event.isComposing || event.keyCode === 229 || !matchMedia("(any-pointer: fine)").matches) return;
+    event.preventDefault();
+    if (!event.repeat && !sendButton.disabled) composer.requestSubmit(sendButton);
+  });
+
   composer.addEventListener("submit", async event => {
     event.preventDefault();
     const text = question.value.trim();
-    if (!text) return;
-    const submit = composer.querySelector("button");
-    submit.disabled = true;
+    if (!text || sendButton.disabled) return;
+    sendButton.disabled = true;
     question.value = "";
     card(text, true);
     const progress = card("Working…");
@@ -1156,6 +1177,7 @@
         last_clarification: lastClarification,
         last_scheduled_task: lastScheduledTask,
         last_instrument: lastInstrument, last_backtest_id: lastBacktestId,
+        last_instrument_ambiguous: lastInstrumentAmbiguous || undefined,
       };
       const response = await streamMessage(body, (type, data) => {
         if (type === "chart") {
@@ -1172,7 +1194,6 @@
       history.push(text);
       if (history.length > 6) history.shift();
       lastClarification = response.clarification ? response.reply : null;
-      if (!lastClarification) lastInstrument = null;
       for (const output of response.results || []) rememberResult(output);
       const scheduledWatches = (response.scheduled_watches || []).filter(
         ({task}) => Object.hasOwn(cronLabels, task)
@@ -1182,10 +1203,20 @@
       if (scheduledTaskResults.size) {
         lastScheduledTask = scheduledTaskResults.size === 1 ? [...scheduledTaskResults][0] : null;
       }
-      const lookups = (response.results || []).filter(output => output.tool === "search_instruments");
-      if (lookups.length === 1) {
-        const {market, rows, total} = lookups[0].data;
-        if (total === 1 && rows?.length === 1 && rows[0].SYMBOL) lastInstrument = {market, symbol: rows[0].SYMBOL};
+      if (Object.hasOwn(response, "instrument_lookup_ambiguous") || !lastClarification) {
+        lastInstrumentAmbiguous = response.instrument_lookup_ambiguous === true;
+      }
+      if (lastInstrumentAmbiguous) {
+        lastInstrument = null;
+      } else if (Object.hasOwn(response, "instrument_lookup")) {
+        lastInstrument = response.instrument_lookup;
+      } else {
+        if (!lastClarification) lastInstrument = null;
+        const lookups = (response.results || []).filter(output => output.tool === "search_instruments");
+        if (lookups.length === 1) {
+          const {market, rows, total} = lookups[0].data;
+          if (total === 1 && rows?.length === 1 && rows[0].SYMBOL) lastInstrument = {market, symbol: rows[0].SYMBOL};
+        }
       }
       if (response.selection) {
         heading.textContent = "Select an instrument to continue.";
@@ -1225,7 +1256,7 @@
       heading.textContent = error.message;
       finishActivity("Request ended before completion.");
     } finally {
-      submit.disabled = false;
+      sendButton.disabled = false;
       composer.scrollIntoView({block: "end"});
     }
   });

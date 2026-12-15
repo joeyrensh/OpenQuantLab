@@ -6,7 +6,7 @@ import asyncio
 from contextlib import AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import hashlib
 import hmac
 import json
@@ -16,6 +16,7 @@ import re
 import subprocess
 from threading import Lock
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
@@ -30,6 +31,7 @@ from finance import FINANCE_ROOT
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryOutput, IndustryFilter, InstrumentKind, InstrumentSearchOutput, Market,
     Offset, PageSize, QueryPipeline, SearchTerm, StrategyTableOutput, SymbolFilter,
+    TradeDateOffset, TradeDateOutput,
 )
 from finance.utility.fileinfo import FileInfo
 from finance.utility.strategy_query import (
@@ -198,6 +200,30 @@ def get_dashboard(view: Literal["cn", "us", "cn_dynamic", "us_dynamic"]) -> dict
 
 
 @public_tool()
+def get_trade_date(market: Market, offset: TradeDateOffset = 0, as_of: date | None = None) -> TradeDateOutput:
+    """Read the A-share (cn) or US (us) market trading date T−offset.
+
+    T is the latest trading session on or before as_of (YYYY-MM-DD).
+    When omitted, as_of is the calendar date in the market's local time zone.
+    Weekends and configured exchange holidays are skipped. Offset 0 returns T; offset 1 returns T−1.
+    """
+    from finance.utility.toolkit import ToolKit
+
+    timezone, lookup = {
+        "cn": ("Asia/Shanghai", ToolKit.get_cn_latest_trade_date),
+        "us": ("America/New_York", ToolKit.get_us_latest_trade_date),
+    }[market]
+    cutoff = as_of or datetime.now(ZoneInfo(timezone)).date()
+    try:
+        compact_date = lookup(offset, as_of=cutoff)
+    except (OSError, ValueError) as exc:
+        message = str(exc) if isinstance(exc, ValueError) else f"The {market.upper()} holiday calendar is unavailable."
+        raise ToolError(message) from None
+    return TradeDateOutput(market=market, offset=offset, as_of=cutoff,
+                           trade_date=datetime.strptime(compact_date, "%Y%m%d").date())
+
+
+@public_tool()
 def query_table(view: StrategyView, table: StrategyTable = "detail",
                 symbol: SymbolFilter | None = None, industry: IndustryFilter | None = None,
                 offset: Offset = 0, limit: PageSize = 50) -> StrategyTableOutput:
@@ -223,6 +249,7 @@ def query_strategy_data(query: QueryPipeline, offset: Offset = 0,
     Industry scope market returns all mapped equities; holdings restricts to the selected strategy.
     For industries with the most dynamic holdings, start with detail, group_count by IND with distinct SYMBOL,
     then sort the generated COUNT descending. Use the field catalog in list_views for field IDs.
+    Use recent_trade_days on a date field to match the latest N sessions through the source strategy snapshot.
     Top N and counts run on unpaginated data. Use next_offset for the next page of the final result.
     """
     try:

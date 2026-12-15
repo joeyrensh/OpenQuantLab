@@ -1,6 +1,8 @@
 """Typed, read-only queries over strategy tables and the mapped equity universe."""
 
 import re
+from datetime import date
+from decimal import Decimal
 from functools import lru_cache
 from html import unescape
 from typing import Literal
@@ -10,6 +12,17 @@ from pydantic import BaseModel, ConfigDict, Field
 StrategyView = Literal["cn", "us", "cn_dynamic", "us_dynamic"]
 StrategyTable = Literal["category", "detail", "detail_short", "cn_etf"]
 PRESENTATION_FIELDS = {"DAILY RETURN", "PROFIT TREND"}
+MAX_TRADE_DATE_OFFSET = 365
+DATE_FIELDS = {
+    "OPEN DATE": "Position opening date (YYYY-MM-DD). Supports recent_trade_days, date_month, and date comparisons.",
+    "CLOSE DATE": "Position closing date (YYYY-MM-DD). Supports recent_trade_days, date_month, and date comparisons.",
+}
+RATIO_FIELDS = {
+    "MAX DD": "Maximum drawdown (最大回撤), stored as a signed ratio of zero or less",
+    "PNL RATIO": "Strategy profit or loss rate (策略盈亏比率)",
+    "WIN RATE": "Winning trades divided by all trades (胜率), from 0 to 1",
+    "TOTAL PNL RATIO": "Total strategy profit or loss rate (总盈亏比率)",
+}
 
 
 class QueryModel(BaseModel):
@@ -33,11 +46,34 @@ class IndustryMembersStep(QueryModel):
     scope: Literal["market", "holdings"]
 
 
+class RatioValue(QueryModel):
+    amount: float = Field(strict=True, allow_inf_nan=False, description="Threshold as written in the specified unit.")
+    unit: Literal["percent", "ratio"] = Field(
+        description="Use percent for a percentage amount and ratio for a decimal fraction."
+    )
+
+
 class FilterStep(QueryModel):
     op: Literal["filter"]
     field: str
     operator: Literal["eq", "ne", "gt", "gte", "lt", "lte", "contains", "in"]
-    value: str | int | float | bool | list[str | int | float] | ResultReference
+    value: str | int | float | bool | RatioValue | list[str | int | float | RatioValue] | ResultReference = Field(
+        description="Use a value with explicit amount and unit for a ratio field, or a reference to an earlier ratio."
+    )
+
+
+class DateMonthStep(QueryModel):
+    op: Literal["date_month"]
+    field: str = Field(description="Date column from the table, such as OPEN DATE or CLOSE DATE.")
+    month: int = Field(ge=1, le=12, description="Calendar month number.")
+    year: int | None = Field(ge=1, le=9999, description="Calendar year when specified. Null matches this month in all years.")
+
+
+class RecentTradeDaysStep(QueryModel):
+    op: Literal["recent_trade_days"]
+    field: str = Field(description="Date column from the table, such as OPEN DATE or CLOSE DATE.")
+    days: int = Field(ge=1, le=MAX_TRADE_DATE_OFFSET + 1,
+                      description="Number of market trading sessions ending at the strategy snapshot.")
 
 
 class SortStep(QueryModel):
@@ -61,7 +97,10 @@ class GroupCountStep(QueryModel):
     distinct: str | None
 
 
-QueryStep = TableStep | IndustryMembersStep | FilterStep | SortStep | TopStep | CountStep | GroupCountStep
+QueryStep = (
+    TableStep | IndustryMembersStep | FilterStep | DateMonthStep | RecentTradeDaysStep | SortStep
+    | TopStep | CountStep | GroupCountStep
+)
 
 
 class StrategyQuery(QueryModel):
@@ -74,6 +113,9 @@ def query_field_catalog():
     from finance.dashreport.data_loader import ReportDataLoader
 
     descriptions = {
+        **DATE_FIELDS,
+        **{name: f"{description}. Values are decimal ratios; use percent or ratio units for literal filters."
+           for name, description in RATIO_FIELDS.items()},
         "IDX": "Existing zero-based display rank on this strategy table",
         "IND": "Industry name",
         "SYMBOL": "Canonical stock or ETF symbol",
@@ -89,7 +131,6 @@ def query_field_catalog():
         "PE": "Price-to-earnings ratio",
         "HELD": "Whether this security is held by the referenced strategy",
         "PNL": "Strategy profit or loss amount for the position",
-        "PNL RATIO": "Strategy profit or loss ratio",
         "PROFIT": "Industry strategy profit or loss amount",
         "COUNT": "Number of rows from a count step, after prior filters and limits",
     }
@@ -124,8 +165,51 @@ class UnknownQueryField(ValueError):
         return query.model_copy(update={"steps": steps})
 
 
-def validate_query_fields(query, catalog):
-    """Resolve field names against the schema in scope at each pipeline step."""
+class InvalidDateFilter(ValueError):
+    """The planned date predicate does not match the column or date format."""
+
+
+class InvalidRatioFilter(ValueError):
+    """The planned filter uses a missing or incompatible ratio unit."""
+
+
+def _normalize_ratio_filter(step, *, require_ratio_units):
+    ratio_field = step.field in RATIO_FIELDS
+    if ratio_field and step.operator == "contains":
+        raise InvalidRatioFilter(f"Use a numeric comparison for {step.field}.")
+    if isinstance(step.value, ResultReference):
+        return step
+
+    values = step.value if isinstance(step.value, list) else [step.value]
+    normalized = []
+    for value in values:
+        if isinstance(value, RatioValue):
+            if not ratio_field:
+                raise InvalidRatioFilter(f"{step.field} does not take percent or ratio filter units.")
+            amount = float(Decimal(str(value.amount)).scaleb(-2)) if value.unit == "percent" else value.amount
+            normalized.append(amount)
+        else:
+            if ratio_field and require_ratio_units:
+                raise InvalidRatioFilter(
+                    f"Provide an amount and a unit of percent or ratio for {step.field}. Keep the user's original scale."
+                )
+            normalized.append(value)
+    return step.model_copy(update={"value": normalized if isinstance(step.value, list) else normalized[0]})
+
+
+def _iso_day(value):
+    if isinstance(value, str):
+        try:
+            day = date.fromisoformat(value)
+            if day.isoformat() == value:
+                return day
+        except ValueError:
+            pass
+    raise InvalidDateFilter("Use a full calendar date in YYYY-MM-DD format for a date comparison.")
+
+
+def validate_query_fields(query, catalog, *, require_ratio_units=False):
+    """Resolve field names and normalize ratio thresholds against the current dataset."""
     def key(value):
         return re.sub(r"[\s_]+", " ", value.strip().upper())
 
@@ -143,10 +227,23 @@ def validate_query_fields(query, catalog):
     sources = []
     source = None
     for index, step in enumerate(query.steps, 1):
-        if isinstance(step, (FilterStep, SortStep, GroupCountStep)):
+        if isinstance(step, (FilterStep, DateMonthStep, RecentTradeDaysStep, SortStep, GroupCountStep)):
             if source is None:
                 raise ValueError(f"Query step {index}: Start from a strategy table or industry membership.")
             step = step.model_copy(update={"field": resolve(step.field, source, "field")})
+            if isinstance(step, (DateMonthStep, RecentTradeDaysStep)) and step.field not in DATE_FIELDS:
+                raise InvalidDateFilter(f"Query step {index}: {step.op} requires a date field such as OPEN DATE or CLOSE DATE.")
+            if isinstance(step, FilterStep):
+                step = _normalize_ratio_filter(step, require_ratio_units=require_ratio_units)
+            if isinstance(step, FilterStep) and step.field in DATE_FIELDS:
+                if step.operator == "contains":
+                    raise InvalidDateFilter(
+                        f"Query step {index}: use date_month, recent_trade_days, or a full-date comparison to filter {step.field}."
+                    )
+                if not isinstance(step.value, ResultReference):
+                    values = step.value if isinstance(step.value, list) else [step.value]
+                    for value in values:
+                        _iso_day(value)
             if isinstance(step, GroupCountStep) and step.distinct is not None:
                 step = step.model_copy(update={"distinct": resolve(step.distinct, source, "distinct")})
         attribute = "industry" if isinstance(step, IndustryMembersStep) else "value"
@@ -155,6 +252,9 @@ def validate_query_fields(query, catalog):
             if not 1 <= reference.step < index:
                 raise ValueError(f"Query step {index}: A reference must point to an earlier step (starting at 1).")
             field = resolve(reference.field, sources[reference.step - 1], attribute)
+            if (require_ratio_units and isinstance(step, FilterStep)
+                    and step.field in RATIO_FIELDS and field not in RATIO_FIELDS):
+                raise InvalidRatioFilter(f"Use an earlier ratio field as a reference for {step.field}.")
             step = step.model_copy(update={attribute: reference.model_copy(update={"field": field})})
         if isinstance(step, TableStep):
             source = (step.table, catalog[step.table])
@@ -190,11 +290,24 @@ def _result_value(value, frames):
     return frame[value.field].dropna().unique().tolist()
 
 
+def _calendar_dates(column):
+    import pandas as pd
+
+    return pd.to_datetime(column, format="%Y-%m-%d", errors="coerce")
+
+
 def _filter(frame, step, value):
     import pandas as pd
 
     column = frame[step.field]
     op = step.operator
+    is_date = step.field in DATE_FIELDS
+    if is_date:
+        column = _calendar_dates(column)
+        if isinstance(value, list):
+            value = [pd.Timestamp(_iso_day(item)) for item in value]
+        else:
+            value = pd.Timestamp(_iso_day(value))
     if op == "contains":
         if not isinstance(value, str):
             raise ValueError("Contains needs one text value.")
@@ -208,7 +321,7 @@ def _filter(frame, step, value):
             if len(value) != 1:
                 raise ValueError("A comparison needs one value. Select one row first, or use in.")
             value = value[0]
-        if op in ("gt", "gte", "lt", "lte") or type(value) in (int, float):
+        if not is_date and (op in ("gt", "gte", "lt", "lte") or type(value) in (int, float)):
             column = pd.to_numeric(column, errors="coerce")
             value = pd.to_numeric(value, errors="coerce")
             if pd.isna(value):
@@ -280,6 +393,10 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
         raise ValueError("The page size must be between 1 and 200.")
     query = validate_query_fields(query, query_field_catalog())
 
+    @lru_cache(maxsize=None)
+    def snapshot_date(view):
+        return get_dashboard(view)["as_of"]
+
     def load_table(view, table):
         if table not in tables[view]:
             raise ValueError(f"Table {table!r} is unavailable on {view}.")
@@ -319,10 +436,30 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
                 if not frames:
                     raise ValueError("Start from a strategy table or an industry membership dataset.")
                 frame = frames[-1]
-                if isinstance(step, (FilterStep, SortStep)) and step.field not in frame:
+                if isinstance(step, (FilterStep, DateMonthStep, RecentTradeDaysStep, SortStep)) and step.field not in frame:
                     raise ValueError(f"Column {step.field!r} is unavailable. Choose from {', '.join(frame.columns)}.")
                 if isinstance(step, FilterStep):
                     frame = _filter(frame, step, _result_value(step.value, frames))
+                elif isinstance(step, DateMonthStep):
+                    dates = _calendar_dates(frame[step.field]).dt
+                    mask = dates.month.eq(step.month)
+                    if step.year is not None:
+                        mask &= dates.year.eq(step.year)
+                    frame = frame.loc[mask.fillna(False)]
+                elif isinstance(step, RecentTradeDaysStep):
+                    from finance.utility.toolkit import ToolKit
+
+                    source = metadata.get("holdings_view") or metadata.get("source_view", query.view)
+                    as_of = snapshot_date(source)
+                    if not as_of:
+                        raise ValueError("No dated strategy snapshot is available for this trading-session filter.")
+                    market = source.split("_", 1)[0]
+                    dates = ToolKit.get_recent_trade_dates(market, _iso_day(as_of), step.days)
+                    frame = frame.loc[_calendar_dates(frame[step.field]).isin(pd.to_datetime(dates))]
+                    metadata.setdefault("trade_date_windows", []).append({
+                        "field": step.field, "market": market, "as_of": as_of,
+                        "dates": [day.isoformat() for day in dates],
+                    })
                 elif isinstance(step, SortStep):
                     values = frame[step.field]
                     numeric = pd.to_numeric(values, errors="coerce")
@@ -350,12 +487,12 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
     total = len(frame)
     if metadata.get("holdings_available") and "HELD" in frame:
         metadata["held_count"] = int(frame["HELD"].sum())
-    strategy_date = get_dashboard(metadata.get("source_view", query.view))["as_of"]
+    strategy_date = snapshot_date(metadata.get("source_view", query.view))
     holdings_view = metadata.get("holdings_view")
-    holdings_date = get_dashboard(holdings_view)["as_of"] if holdings_view and holdings_view != query.view else strategy_date
+    holdings_date = snapshot_date(holdings_view) if holdings_view and holdings_view != query.view else strategy_date
     if metadata.get("ranking_view"):
         ranking_view = metadata["ranking_view"]
-        metadata["ranking_as_of"] = strategy_date if ranking_view == query.view else get_dashboard(ranking_view)["as_of"]
+        metadata["ranking_as_of"] = strategy_date if ranking_view == query.view else snapshot_date(ranking_view)
     return {
         "view": query.view, "as_of": strategy_date, "holdings_as_of": holdings_date,
         "total": total, "offset": offset, "next_offset": offset + limit if offset + limit < total else None,

@@ -1,14 +1,18 @@
 """Wire contracts shared by the MCP read tools and the Strategy Assistant."""
 
+from datetime import date
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 
-from finance.utility.strategy_query import StrategyQuery, StrategyTable, StrategyView
+from finance.utility.strategy_query import MAX_TRADE_DATE_OFFSET, StrategyQuery, StrategyTable, StrategyView
 
 
 Market = Literal["cn", "us"]
 InstrumentKind = Literal["any", "etf"]
+TradeDateOffset = Annotated[int, Field(
+    ge=0, le=MAX_TRADE_DATE_OFFSET, description="Trading sessions before T. Zero selects T.",
+)]
 Offset = Annotated[int, Field(ge=0, description="Zero-based row offset. Use next_offset from the preceding page.")]
 PageSize = Annotated[int, Field(ge=1, le=200, description="Maximum rows in this response. Does not limit the calculation.")]
 SymbolFilter = Annotated[str, Field(description="Exact canonical Dash symbol, such as SZ000858 or ETF513130.")]
@@ -67,6 +71,20 @@ class StrategyTableOutput(PageOutput):
     )
 
 
+class TradeDateOutput(BaseModel):
+    market: Market
+    offset: TradeDateOffset
+    as_of: date = Field(description="Calendar date used as the lookup cutoff.")
+    trade_date: date = Field(description="Market trading date in YYYY-MM-DD format.")
+
+
+class TradeDateWindow(BaseModel):
+    field: str
+    market: Market
+    as_of: date
+    dates: list[date] = Field(description="The selected trading sessions, newest first.")
+
+
 class ComposedQueryOutput(PageOutput):
     view: StrategyView
     as_of: str | None = Field(description="Date of the strategy snapshot.")
@@ -86,6 +104,7 @@ class ComposedQueryOutput(PageOutput):
     industry_ranks: dict[str, int] | None = Field(default=None, description="One-based original page rank by industry.")
     ranking_view: StrategyView | None = None
     ranking_as_of: str | None = None
+    trade_date_windows: list[TradeDateWindow] | None = None
 
 
 class InstrumentMatch(BaseModel):

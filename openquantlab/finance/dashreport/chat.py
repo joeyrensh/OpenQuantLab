@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from hashlib import sha256
 import json
@@ -29,12 +29,13 @@ from finance.dashreport.pages.cron_manager import CronManager
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryInput, ComposedQueryOutput, InstrumentKind, InstrumentSearchInput,
     InstrumentSearchOutput, Market, PageSize, StrategyTableInput, StrategyTableOutput,
+    TradeDateOffset, TradeDateOutput,
 )
 from finance.mcp_service.scheduled_runs import ScheduledTask
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, CN_SYMBOL, FileInfo
 from finance.utility.llm_client import configure_structured_output, get_llm_settings, request_llm
 from finance.utility.strategy_query import (
-    QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
+    InvalidDateFilter, InvalidRatioFilter, QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
     query_field_catalog, validate_query_fields,
 )
 from finance.utility.task_stream import (
@@ -51,7 +52,7 @@ for shared_style in ("base.css", "ai_markdown.css"):
     CHAT_ASSETS[shared_style] = ASSETS.parent / "assets" / shared_style
 MATHJAX_ASSETS = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/"
 READ = {
-    "get_dashboard", "query_table", "get_chart", "get_settings", "list_views",
+    "get_dashboard", "query_table", "get_chart", "get_settings", "list_views", "get_trade_date",
     "list_backtest_candidates", "get_backtest", "watch_backtest", "search_instruments", "query_strategy_data",
 }
 BACKTEST = "submit_backtest"
@@ -74,13 +75,15 @@ PAGINATED_OUTPUTS = {
     "query_strategy_data": ComposedQueryOutput,
     "search_instruments": InstrumentSearchOutput,
 }
+OUTPUT_CONTRACTS = {**PAGINATED_OUTPUTS, "get_trade_date": TradeDateOutput}
 DEFAULT_AGENT_ITERATIONS = 4
 MAX_AGENT_ITERATIONS = 8
 OBSERVATION_FIELDS = {
     "get_dashboard": ("view", "as_of", "currency", "latest", "previous"),
+    "get_trade_date": ("market", "offset", "as_of", "trade_date"),
     "query_table": ("view", "table", "title", "as_of", "total", "offset", "next_offset", "rows"),
     "query_strategy_data": ("view", "table", "as_of", "market_as_of", "holdings_as_of", "scope",
-                            "currency", "total", "offset", "next_offset", "rows"),
+                            "currency", "trade_date_windows", "total", "offset", "next_offset", "rows"),
     "search_instruments": ("market", "query", "kind", "as_of", "total", "offset", "next_offset", "rows"),
     "list_backtest_candidates": ("market", "source", "total", "symbols"),
     "get_settings": ("source", "parameters"),
@@ -107,6 +110,7 @@ class ChatMessage(BaseModel):
     theme: Literal["light", "dark"] = "light"
     strategy_view: StrategyView | None = None
     last_instrument: InstrumentLookup | None = None
+    last_instrument_ambiguous: bool = False
     last_scheduled_task: ScheduledTask | None = None
     last_scheduled_market: Market | None = None
     last_backtest_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
@@ -161,6 +165,16 @@ class StrategyTableIntent(BaseModel):
     symbol: str | None
     industry: str | None
     limit: int | None
+    row_number: int | None = Field(
+        ge=1, description="Select one specific row by its 1-based position in the filtered table's existing order. Null for lists or pagination."
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def fill_legacy_selection(cls, data):
+        if isinstance(data, dict) and data.get("intent") == "strategy_table" and "row_number" not in data:
+            return {**data, "row_number": None}
+        return data
 
 
 class StrategyPageIntent(BaseModel):
@@ -254,6 +268,14 @@ class BacktestCandidatesIntent(BaseModel):
     limit: int | None
 
 
+class TradeDateIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Literal["trade_date"]
+    market: Market | None
+    offset: TradeDateOffset
+    as_of: date | None
+
+
 class StrategySettingsIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
     intent: Literal["strategy_settings"]
@@ -277,7 +299,7 @@ class ModelPlan(BaseModel):
     reply: str
     actions: list[
         StrategySettingsIntent | IndustryRankIntent | StrategyChartsIntent | StrategyTableIntent
-        | ComposedQueryIntent | InstrumentSearchIntent
+        | ComposedQueryIntent | InstrumentSearchIntent | TradeDateIntent
         | StrategyResearchIntent | AnalysisPresetIntent | BacktestIntent | BacktestCandidatesIntent | SessionIntent
         | ScheduleReadIntent | ScheduledStatusIntent | ScheduleChangeIntent | AccountManagementIntent | Action
     ]
@@ -316,6 +338,62 @@ class PlannedCall:
     result_tool: str | None = None
     result_target: str | None = None
     unavailable: str | None = None
+    row_number: int | None = None
+
+
+@dataclass
+class InstrumentEvidence:
+    matches: set[tuple[Market, str]] = field(default_factory=set)
+    multiple: bool = False
+
+    @property
+    def ambiguous(self):
+        return self.multiple or len(self.matches) > 1
+
+    def lookup(self):
+        if not self.ambiguous and self.matches:
+            market, symbol = next(iter(self.matches))
+            return InstrumentLookup(market=market, symbol=symbol)
+        return None
+
+    def merge_round(self, evidence):
+        # A later, narrower read can resolve a broad page. Distinct resolved
+        # instruments still count separately across the request.
+        if evidence.matches or evidence.multiple:
+            self.matches.update(evidence.matches)
+            self.multiple = evidence.multiple
+
+    def add_result(self, action, data, lookup_turns):
+        if action.name == "search_instruments":
+            if not any(mentions(turn, data["query"], whole_symbol=True) for turn in lookup_turns):
+                return
+            market = data["market"]
+        elif action.name in {"query_table", "query_strategy_data"}:
+            view = data.get("source_view") or data["view"]
+            market = view.split("_", 1)[0]
+        else:
+            return
+
+        rows = data["rows"]
+        symbols = {row["SYMBOL"].strip().upper() for row in rows if isinstance(row.get("SYMBOL"), str)}
+        symbols = {symbol for symbol in symbols if 1 <= len(symbol) <= 16}
+        if market not in {"cn", "us"} or not symbols:
+            return
+        selected = action.row_number is not None and data["offset"] == action.row_number - 1 and len(rows) == 1
+        complete = data["offset"] == 0 and data["next_offset"] is None and data["total"] == len(rows)
+        filtered_symbol = action.arguments.get("symbol")
+        exact = action.name == "query_table" and isinstance(filtered_symbol, str) and symbols == {filtered_symbol.upper()}
+        if len(symbols) == 1 and (selected or complete or exact):
+            self.matches.add((market, next(iter(symbols))))
+        else:
+            self.multiple = True
+
+    def response_fields(self):
+        if self.ambiguous:
+            return {"instrument_lookup": None, "instrument_lookup_ambiguous": True}
+        if lookup := self.lookup():
+            return {"instrument_lookup": lookup.model_dump(), "instrument_lookup_ambiguous": False}
+        return {}
 
 
 class ClarificationNeeded(ValueError):
@@ -451,7 +529,7 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
         if result.is_error or not isinstance(result.structured_content, dict):
             message = next((item.text for item in result.content if item.type == "text"), "")
             raise HTTPException(422, message[:350] or "The MCP tool could not complete this request.")
-        if contract := PAGINATED_OUTPUTS.get(name):
+        if contract := OUTPUT_CONTRACTS.get(name):
             try:
                 contract.model_validate(result.structured_content)
             except ValidationError:
@@ -575,13 +653,15 @@ def planner_observation(output):
 
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
                last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
-               settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None):
+               settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None,
+               last_instrument_ambiguous=False, observed_instrument_ambiguous=False):
     context = {
         "tools": [tool for tool in tools if tool["name"] not in ACCOUNT_WRITE],
         "account_tools": [tool["name"] for tool in tools if tool["name"] in ACCOUNT_WRITE],
         "writable_paths": paths, "recent_jobs": recent_jobs, "schedule_settings": schedules,
         "analysis_presets": analysis_presets, "chart_catalog": chart_catalog, "last_strategy_view": strategy_view,
-        "last_instrument_lookup": last_instrument.model_dump() if last_instrument else None,
+        "last_instrument_lookup": last_instrument.model_dump() if last_instrument and not last_instrument_ambiguous else None,
+        "last_instrument_ambiguous": last_instrument_ambiguous,
         "last_backtest_id": last_backtest_id,
         "last_scheduled_task": last_scheduled_task,
         "pending_action": pending_action, "history": history, "message": text,
@@ -590,12 +670,13 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "remaining_iterations": remaining_iterations,
         "last_clarification": last_clarification,
         "observed_instrument_lookup": observed_lookup.model_dump() if observed_lookup else None,
+        "observed_instrument_ambiguous": observed_instrument_ambiguous,
     }
     instructions = CHAT_ROUTER_PROMPT.read_text(encoding="utf-8") + "\n"
     prompt = instructions + json.dumps(context, ensure_ascii=False)
     schema = ModelPlan.model_json_schema()
     typed_tools = {BACKTEST, "get_settings", "list_backtest_candidates", "query_table", "query_strategy_data", "search_instruments",
-                   "list_cron_tasks", "get_scheduled_strategy_status", SCHEDULED_LOG_WATCH}
+                   "list_cron_tasks", "get_scheduled_strategy_status", "get_trade_date", SCHEDULED_LOG_WATCH}
     legacy_tools = [tool["name"] for tool in tools if tool["name"] not in typed_tools | ACCOUNT_WRITE]
     if legacy_tools:
         schema["$defs"]["Action"]["properties"]["name"]["enum"] = legacy_tools
@@ -900,6 +981,13 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             calls.append(PlannedCall("list_backtest_candidates", {"market": intent.market, "limit": limit}))
             continue
 
+        if isinstance(intent, TradeDateIntent):
+            if not intent.market:
+                ask("要查询 A 股还是美股的交易日？", "Which market's trading date should I use, A-shares or US equities?")
+            arguments = intent.model_dump(mode="json", exclude={"intent"}, exclude_none=True)
+            calls.append(PlannedCall("get_trade_date", arguments))
+            continue
+
         if isinstance(intent, StrategySettingsIntent):
             calls.append(PlannedCall("get_settings", {"source": intent.source or "active"}))
             continue
@@ -1025,6 +1113,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
 
         view = selected_page(intent) if isinstance(intent, ComposedQueryIntent) else views.get(intent.view)
         if isinstance(intent, StrategyTableIntent) and intent.table == "catalog":
+            if intent.row_number is not None:
+                ask("要从哪张表选择这一行？", "Which table should I select this row from?")
             calls.append(PlannedCall("list_views", {}, result_tool="table_catalog", result_target=intent.view))
             continue
         if not view and not (isinstance(intent, StrategyResearchIntent) and intent.symbol and intent.steps is None):
@@ -1041,15 +1131,17 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 fields = catalog.get("query_fields") or query_field_catalog()
                 try:
                     try:
-                        query = validate_query_fields(query, fields)
+                        query = validate_query_fields(query, fields, require_ratio_units=True)
                     except UnknownQueryField as exc:
                         field = await repair_field(text, query, exc)
                         if not isinstance(field, str) or field not in exc.fields:
                             raise
-                        query = validate_query_fields(exc.substitute(query, field), fields)
+                        query = validate_query_fields(exc.substitute(query, field), fields, require_ratio_units=True)
                 except UnknownQueryField:
                     ask("这张表没有可用的对应字段。你想按哪个指标筛选或排序？",
                         "This table has no matching field. Which metric should I use to filter or sort?")
+                except (InvalidDateFilter, InvalidRatioFilter):
+                    raise
                 except ValueError:
                     ask("目前无法连接这些查询步骤。你要先查询哪张表或哪类数据？",
                         "I couldn't connect these query steps. Which table or dataset should I start with?")
@@ -1090,16 +1182,23 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             calls.append(PlannedCall("list_views", {}, result_tool="table_catalog",
                                      result_target=intent.view, unavailable=intent.table))
             continue
+        row_number = intent.row_number if intent.limit in (None, 1) else None
+        if row_number is not None and intent.table == "all":
+            ask("要从哪张表选择这一行？", "Which table should I select this row from?")
         for table in view["tables"] if intent.table == "all" else [intent.table]:
             try:
                 parameters = HoldingsPageRequest(
                     tool="query_table", view=intent.view, table=table, symbol=intent.symbol,
-                    industry=intent.industry, limit=10 if intent.limit is None else intent.limit,
+                    industry=intent.industry,
+                    offset=row_number - 1 if row_number is not None else 0,
+                    limit=1 if row_number is not None else (10 if intent.limit is None else intent.limit),
                 )
             except ValidationError:
                 ask("请检查表格筛选参数，每页行数须在 1 到 200 之间。",
                     "Check the table filters. The page size must be between 1 and 200.")
-            calls.append(PlannedCall("query_table", parameters.model_dump(exclude={"tool", "offset"}, exclude_none=True)))
+            exclude = {"tool", "offset"} if row_number is None else {"tool"}
+            arguments = parameters.model_dump(exclude=exclude, exclude_none=True)
+            calls.append(PlannedCall("query_table", arguments, row_number=row_number))
     return calls
 
 
@@ -1178,7 +1277,8 @@ def register_mobile_chat(server, session_claims):
             "needs_review": not (reviewed or args),
         }, raw
 
-    async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None):
+    async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None,
+                      observed_instrument_ambiguous=False):
         if action in ACCOUNT_WRITE:
             return arguments, arguments
 
@@ -1203,7 +1303,7 @@ def register_mobile_chat(server, session_claims):
             elif arguments.get("run_id"):
                 raise HTTPException(422, "Supply a run ID only for backtest analysis.")
 
-            last = message.last_instrument
+            last = None if message.last_instrument_ambiguous else message.last_instrument
             if term == {"source": "last_backtest"}:
                 chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
 
@@ -1232,8 +1332,14 @@ def register_mobile_chat(server, session_claims):
                         f"This backtest contains several instruments ({choices}). Which should I analyze?")
                 term, market = symbols[0], result_market
             elif term in ({"source": "last_lookup"}, {"source": "observed_lookup"}):
+                ambiguous = message.last_instrument_ambiguous
                 if term["source"] == "observed_lookup":
                     last = observed_lookup
+                    ambiguous = observed_instrument_ambiguous
+                if ambiguous:
+                    raise ClarificationNeeded("上一步有多个候选标的，请指定要分析的股票名称或代码。"
+                                              if re.search(r"[\u3400-\u9fff]", message.text) else
+                                              "The previous query has multiple candidates. Which company or ticker should I analyze?")
                 if last is None:
                     raise ClarificationNeeded("上一步没有查到唯一标的，请指定公司名称或代码。"
                                               if re.search(r"[\u3400-\u9fff]", message.text) else
@@ -1515,7 +1621,11 @@ def register_mobile_chat(server, session_claims):
                     {"kind": job.kind, "id": job_id}
                     for job_id, job in jobs.items() if job.owner == owner and job.expires > monotonic()
                 ][-8:]
-                async def execute_reads(actions):
+                history = [item[:1500] for item in message.history]
+                lookup_turns = (text, *history) if message.last_clarification else (text,)
+                instrument_evidence = InstrumentEvidence()
+
+                async def execute_reads(actions, evidence):
                     outputs = []
                     watches = []
                     scheduled_watches = []
@@ -1564,6 +1674,7 @@ def register_mobile_chat(server, session_claims):
                                     outputs.append(chart)
                             continue
                         data = await call(action.name, arguments)
+                        evidence.add_result(action, data, lookup_turns)
                         if action.result_tool == "chart_catalog":
                             views = [view for view in data["views"] if view["view"] == action.result_target]
                             output = {"tool": "list_views", "data": {**data, "views": views}}
@@ -1576,7 +1687,7 @@ def register_mobile_chat(server, session_claims):
                             if action.name == "list_cron_tasks" and action.result_target:
                                 data = {**data, "jobs": [job for job in data["jobs"] if job["name"] == action.result_target]}
                             output = {"tool": action.name, "data": data}
-                        if paginated:
+                        if paginated and action.row_number is None:
                             output["pagination"] = arguments
                         outputs.append(output)
                     return {"results": outputs, "watches": watches, "scheduled_watches": scheduled_watches,
@@ -1585,7 +1696,8 @@ def register_mobile_chat(server, session_claims):
                 def clarify(reply):
                     fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
                                 "Specify the information, page, or action you want.")
-                    return {"reply": reply.strip()[:600] or fallback, "clarification": True}
+                    return {"reply": reply.strip()[:600] or fallback, "clarification": True,
+                            **instrument_evidence.response_fields()}
 
                 async def repair_field(text, query, error):
                     if emit:
@@ -1598,17 +1710,11 @@ def register_mobile_chat(server, session_claims):
                 if not backtest_in_conversation(owner, last_backtest_id):
                     last_backtest_id = None
                 last_scheduled_task = message.last_scheduled_task or _view_schedule_task(message.last_scheduled_market)
-                history = [item[:1500] for item in message.history]
-                lookup_turns = (text, *history) if message.last_clarification else (text,)
                 observations = []
                 observed_calls = []
-                observed_matches = set()
 
                 for remaining in range(iterations, 0, -1):
-                    observed_lookup = None
-                    if len(observed_matches) == 1:
-                        market, symbol = next(iter(observed_matches))
-                        observed_lookup = InstrumentLookup(market=market, symbol=symbol)
+                    observed_lookup = instrument_evidence.lookup()
                     if emit:
                         round_number = iterations - remaining + 1
                         stage = ("Planning the request…" if round_number == 1 else
@@ -1622,6 +1728,8 @@ def register_mobile_chat(server, session_claims):
                                 pending_action.name if pending_action else None, last_backtest_id, last_scheduled_task,
                                 settings=llm_settings, observations=observations[-8:], remaining_iterations=remaining,
                                 last_clarification=message.last_clarification, observed_lookup=observed_lookup,
+                                last_instrument_ambiguous=message.last_instrument_ambiguous,
+                                observed_instrument_ambiguous=instrument_evidence.ambiguous,
                             )
                     except (ValidationError, InvalidPlan):
                         LOG.warning("Strategy Assistant generated an invalid plan.")
@@ -1650,6 +1758,15 @@ def register_mobile_chat(server, session_claims):
                             last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
                             last_clarification=message.last_clarification,
                         )
+                    except (InvalidDateFilter, InvalidRatioFilter) as exc:
+                        if remaining > 1:
+                            observations.append({"error": str(exc)})
+                            continue
+                        if isinstance(exc, InvalidRatioFilter):
+                            return clarify("请明确筛选阈值及其单位（百分比或小数比例）。" if chinese else
+                                           "Specify the filter threshold and its unit, percent or decimal ratio.")
+                        return clarify("请确认要筛选的日期范围或月份。" if chinese else
+                                       "Which date range or calendar month should I use?")
                     except ClarificationNeeded as exc:
                         return clarify(str(exc))
                     if any(action.name in ADMIN_READ | ADMIN_WRITE and action.name not in allowed for action in actions):
@@ -1678,7 +1795,7 @@ def register_mobile_chat(server, session_claims):
                         try:
                             data, arguments = await preview(
                                 call, action.name, arguments, role, owner, message=message,
-                                observed_lookup=observed_lookup,
+                                observed_lookup=observed_lookup, observed_instrument_ambiguous=instrument_evidence.ambiguous,
                             )
                         except ClarificationNeeded as exc:
                             return clarify(str(exc))
@@ -1692,7 +1809,8 @@ def register_mobile_chat(server, session_claims):
                         if len(pending) >= 256 and owner not in pending:
                             raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
                         item = pending[owner] = Pending(uuid4().hex, action.name, arguments, now + 300, data, message.theme)
-                        return {"reply": plan.reply[:600], "confirmation": {"id": item.id, "tool": action.name, **data}}
+                        return {"reply": plan.reply[:600], "confirmation": {"id": item.id, "tool": action.name, **data},
+                                **instrument_evidence.response_fields()}
 
                     if plan.outcome == "observe":
                         if not actions or any(action.name not in OBSERVATION_FIELDS for action in actions):
@@ -1700,13 +1818,14 @@ def register_mobile_chat(server, session_claims):
                                                           "Choose respond for a chart, catalog, or live watch."})
                             continue
                         made_read = False
+                        round_evidence = InstrumentEvidence()
                         for action in actions:
                             if action in observed_calls:
                                 continue
                             made_read = True
                             observed_calls.append(action)
                             try:
-                                result = await execute_reads([action])
+                                result = await execute_reads([action], round_evidence)
                             except HTTPException as exc:
                                 if exc.status_code != 422:
                                     raise
@@ -1714,20 +1833,15 @@ def register_mobile_chat(server, session_claims):
                                 continue
                             for output in result["results"]:
                                 observations.append(planner_observation(output))
-                                if output["tool"] == "search_instruments":
-                                    data = output["data"]
-                                    if (data["total"] == len(data["rows"]) == 1 and any(
-                                        mentions(turn, data["query"], whole_symbol=True) for turn in lookup_turns
-                                    )):
-                                        symbol = data["rows"][0]["SYMBOL"].upper()
-                                        if 1 <= len(symbol) <= 16:
-                                            observed_matches.add((data["market"], symbol))
+                        instrument_evidence.merge_round(round_evidence)
                         if not made_read:
                             observations.append({"error": "These reads were already attempted. Use their observations, "
                                                           "choose a different read, or ask the user what is missing."})
                         continue
 
-                    result = await execute_reads(actions)
+                    round_evidence = InstrumentEvidence()
+                    result = await execute_reads(actions, round_evidence)
+                    instrument_evidence.merge_round(round_evidence)
                     reply = plan.reply[:600]
                     outputs = result["results"]
                     summarized = any("data" in item for item in observations)
@@ -1742,7 +1856,8 @@ def register_mobile_chat(server, session_claims):
                                       "unconfirmed": "The log does not confirm completion.",
                                       "unavailable": "The execution log is unavailable."}
                         reply = labels[state["status"]]
-                    return {"reply": reply, **result, "has_observations": summarized}
+                    return {"reply": reply, **result, "has_observations": summarized,
+                            **instrument_evidence.response_fields()}
 
                 return {"reply": ("本次查询已达到规划轮数上限。请缩小范围或指定最需要的结果。" if chinese else
                                   "This request reached the planning limit. Narrow the scope or specify the result you need.")}

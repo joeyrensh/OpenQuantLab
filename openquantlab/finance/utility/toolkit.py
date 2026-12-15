@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import re
 from base64 import b64encode
 from io import BytesIO
@@ -86,15 +86,37 @@ class ToolKit:
             # print("今日非美国交易日")
             return False
 
+    @staticmethod
+    def get_recent_trade_dates(market: str, as_of: date, count: int) -> list[date]:
+        """Return trading sessions newest first, starting on or before as_of."""
+        directory = {"cn": "cnstockinfo", "us": "usstockinfo"}[market]
+        with (FINANCE_ROOT / directory / "marketclosed.config").open(encoding="utf-8") as calendar:
+            closed = {date.fromisoformat(line.split(",", 1)[0].strip()) for line in calendar if line.strip()}
+        if not closed or not min(closed).year <= as_of.year <= max(closed).year:
+            raise ValueError(f"The {market.upper()} holiday calendar does not cover {as_of.year}.")
+
+        sessions = []
+        earliest_year = min(closed).year
+        day = as_of
+        while len(sessions) < count and day.year >= earliest_year:
+            if day.weekday() < 5 and day not in closed:
+                sessions.append(day)
+            day -= timedelta(days=1)
+        if len(sessions) != count:
+            raise ValueError(f"The {market.upper()} holiday calendar has insufficient history for this offset.")
+        return sessions
+
     """ 获取美股最新交易日期 """
 
     @staticmethod
-    def get_us_latest_trade_date(offset) -> str | None:
+    def get_us_latest_trade_date(offset, *, as_of: date | None = None) -> str | None:
         """
         utc_us = datetime.fromisoformat('2021-01-18 01:00:00')
         美股休市日，https://www.nyse.com/markets/hours-calendars
         marketclosed.config 是2021和2022两年的美股法定休市配置文件
         """
+        if as_of is not None:
+            return ToolKit.get_recent_trade_dates("us", as_of, offset + 1)[-1].strftime("%Y%m%d")
         if offset == 0:
             trade_date = str(datetime.now() - timedelta(hours=12))[0:10].replace(
                 "-", ""
@@ -211,7 +233,9 @@ class ToolKit:
     """ 获取A股最新交易日期 """
 
     @staticmethod
-    def get_cn_latest_trade_date(offset) -> str | None:
+    def get_cn_latest_trade_date(offset, *, as_of: date | None = None) -> str | None:
+        if as_of is not None:
+            return ToolKit.get_recent_trade_dates("cn", as_of, offset + 1)[-1].strftime("%Y%m%d")
         if offset == 0:
             trade_date = str(datetime.now())[0:10].replace("-", "")
             print("trade date: ", trade_date)
