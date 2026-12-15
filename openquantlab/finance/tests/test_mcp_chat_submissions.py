@@ -12,9 +12,12 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
+import pandas as pd
 from starlette.testclient import TestClient
 
+from finance.dashreport.data_loader import ReportDataLoader
 from finance.mcp_service.chat_submissions import ChatSubmissions, RejectedSubmission
+from finance.utility import custom_query
 
 
 SUBMISSION = "a" * 32
@@ -185,6 +188,63 @@ class TestMCPChatSubmissionRPC(unittest.TestCase):
         for result in (invalid_account, invalid_id):
             self.assertTrue(result["isError"])
             self.assertNotIn(secret, str(result))
+
+    def test_scoped_custom_query_uses_verified_holdings_and_rejects_changed_membership(self):
+        holdings = pd.DataFrame({
+            "SYMBOL": ["SH600000", "SZ000001", "SH600519"],
+            "PNL RATIO": [0.5, -0.1, 0.5001],
+        })
+        query = {"view": "cn_dynamic", "steps": [
+            {"op": "table", "table": "detail", "view": None},
+            {"op": "filter", "field": "PNL RATIO", "operator": "lte",
+             "value": {"amount": 50, "unit": "percent"}},
+        ]}
+        prompt = "分析这些持仓中是否有低估和成长价值股。"
+        request = {"submission_id": SUBMISSION, "action": "submit_analysis", "arguments": {
+            "view": "cn_dynamic", "kind": "custom_query", "prompt": prompt, "local_query": query,
+            "scope_symbols": ["SZ000001", "SH600000"],
+        }}
+        completed = []
+
+        def run_job(_kind, _owner, operation, *, stream_output):
+            self.assertTrue(stream_output)
+            completed.append(operation("b" * 32, lambda _: None, lambda _: None, lambda *_: None))
+            return {"job_id": "b" * 32, "status": "queued"}
+
+        with (
+            TestClient(self.mcp.app, base_url="http://127.0.0.1") as client,
+            patch.object(ReportDataLoader, "load", return_value={"detail": {"df": holdings}}) as load,
+            patch.object(self.mcp.ops, "dashboard", return_value={"as_of": "2026-12-14"}),
+            patch.object(self.mcp.JOBS, "start", side_effect=run_job) as start,
+            patch.object(custom_query, "_holdings_context", return_value="Verified local price history.") as history,
+            patch.object(custom_query, "get_llm_settings", return_value={}),
+            patch.object(custom_query, "load_llm_prompt", return_value="Scoped prompt.") as template,
+            patch.object(custom_query, "request_llm", return_value="Scoped answer.") as model,
+        ):
+            denied = self.rpc(client, "member", "submit_chat_confirmation", request)
+            self.assertTrue(denied["isError"])
+            start.assert_not_called()
+            accepted = self.rpc(client, "admin", "submit_chat_confirmation", request)["structuredContent"]
+            self.assertEqual(accepted["status"], "accepted")
+            self.assertEqual(self.rpc(client, "admin", "submit_chat_confirmation", request)["structuredContent"], accepted)
+            start.assert_called_once()
+            load.assert_called_once()
+            model.assert_called_once()
+            template.assert_called_once()
+            self.assertEqual(template.call_args.args, ("custom_query",))
+            self.assertEqual(template.call_args.kwargs["query"], prompt)
+            data = template.call_args.kwargs["data_context"]
+            self.assertIn("Confirmed holdings (2): SH600000, SZ000001", data)
+            self.assertNotIn("SH600519", data)
+            self.assertEqual(history.call_args.args[2]["SYMBOL"].tolist(), ["SH600000", "SZ000001"])
+            self.assertEqual([row["SYMBOL"] for row in completed[0]["local_data"]["rows"]], ["SH600000", "SZ000001"])
+
+            holdings.loc[1, "PNL RATIO"] = 0.6
+            changed = {**request, "submission_id": "c" * 32}
+            rejected = self.rpc(client, "admin", "submit_chat_confirmation", changed)["structuredContent"]
+            self.assertEqual(rejected["status"], "rejected")
+            self.assertIn("The filtered holdings changed.", rejected["error"])
+            start.assert_called_once()
 
 
 if __name__ == "__main__":

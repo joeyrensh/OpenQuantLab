@@ -26,6 +26,8 @@ QUERY = {
 }
 CONVERSATION = "c" * 32
 BACKTEST_RUN = "b" * 32
+FILTERED_RESEARCH = "分析A股动态持仓，其中持仓收益不超过50%的股票中，是否有低估和成长价值股"
+RETURN_LIMIT = {"op": "filter", "field": "PNL RATIO", "operator": "lte", "value": {"amount": 50, "unit": "percent"}}
 
 
 def plan(*actions, outcome="respond", reply="", **fields):
@@ -140,6 +142,54 @@ class ConversationContextTest(TestCase):
         self.assertIn(initial, prompt)
         self.assertIn("美股", prompt)
         self.assertEqual(result["confirmation"]["view"], "us_dynamic")
+
+    def test_invalid_research_pipeline_replans_before_asking_the_user(self):
+        self.matched_symbol = "SH600519"
+        action = research("cn_dynamic")
+        self.planner.side_effect = [
+            plan(action | {"steps": [RETURN_LIMIT]}),
+            plan(action | {"steps": [QUERY["steps"][0], RETURN_LIMIT]}),
+        ]
+        confirmation = self.message(FILTERED_RESEARCH)["confirmation"]
+        self.assertIn("Start from a strategy table", self.planner.call_args.kwargs["observations"][-1]["error"])
+        self.assertEqual(confirmation["prompt"], FILTERED_RESEARCH)
+        self.assertEqual(confirmation["scope_summary"], "PNL RATIO ≤ 50%")
+        self.assertEqual(confirmation["local_data_count"], 1)
+
+    def test_repeating_the_original_question_does_not_duplicate_the_custom_query(self):
+        self.matched_symbol = "SH600519"
+        self.planner.return_value = plan(outcome="clarify", reply="请确认筛选范围。")
+        self.assertTrue(self.message(FILTERED_RESEARCH)["clarification"])
+
+        async def complete_request(_emit, _round, *args, **kwargs):
+            action = research("cn_dynamic") | {"steps": [QUERY["steps"][0], RETURN_LIMIT]}
+            return plan(action, clarification_id=kwargs["pending_clarification"]["id"])
+
+        self.planner.side_effect = complete_request
+        confirmation = self.message(FILTERED_RESEARCH)["confirmation"]
+        self.assertEqual(confirmation["prompt"], FILTERED_RESEARCH)
+        self.assertEqual(confirmation["scope_summary"], "PNL RATIO ≤ 50%")
+
+    def test_research_after_a_read_keeps_its_scope_without_selecting_a_preset(self):
+        self.matched_symbol = "SH600519"
+        query = QUERY | {"view": "cn_dynamic", "page_reference": "A股动态",
+                         "steps": [QUERY["steps"][0], RETURN_LIMIT]}
+
+        async def plan_from_context(_emit, round_number, *args, **kwargs):
+            if round_number == 1:
+                return plan(query, outcome="observe")
+            reference = kwargs["filtered_results"][0]["id"]
+            if round_number == 2:
+                return plan(preset("result_ref", result_ref=reference) | {"view": "cn_dynamic"})
+            self.assertIn("No preset was requested", kwargs["observations"][-1]["error"])
+            return plan(research("cn_dynamic") | {"result_ref": reference})
+
+        self.planner.side_effect = plan_from_context
+        confirmation = self.message(FILTERED_RESEARCH)["confirmation"]
+        self.assertNotIn("preset", confirmation)
+        self.assertEqual(confirmation["prompt"], FILTERED_RESEARCH)
+        self.assertEqual(confirmation["scope_summary"], "PNL RATIO ≤ 50%")
+        self.assertEqual(confirmation["local_data_count"], 1)
 
     def test_research_with_no_market_cannot_invent_a_default_market(self):
         initial = "给动态组合做个估值研判，找找有没有被低估、值得继续看的股票"

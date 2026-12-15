@@ -631,8 +631,8 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
     A supplied symbol may be a company name or bare code. It is resolved using the market's latest daily data.
     For page holdings questions, name the holdings in your prompt. For backtest context, pass run_id.
     Custom Query can include a validated local_query or a selected stock's adjusted rolling-year return.
-    To restrict a strategy preset to confirmed holdings, supply the filtered local_query and its
-    complete, distinct canonical scope_symbols. The server rejects changed membership.
+    To restrict a Custom Query or preset to confirmed holdings, supply the filtered local_query and
+    its complete, distinct canonical scope_symbols. The server rejects changed membership.
     """
     identity = admin()
     context = None
@@ -665,8 +665,8 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
 
     scoped_result = None
     if scope_symbols is not None:
-        if kind != "custom_query" or view == "backtest" or not preset or local_query is None:
-            raise ValueError("A filtered scope requires a strategy analysis preset and a holdings query.")
+        if kind != "custom_query" or view == "backtest" or local_query is None:
+            raise ValueError("A filtered scope requires a strategy-page Custom Query and a holdings query.")
         if not scope_symbols or len(scope_symbols) != len(set(scope_symbols)):
             raise ValueError("Specify the complete list of distinct confirmed symbols.")
         local_query = validate_analysis_scope_query(local_query, view)
@@ -677,7 +677,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         if set(scope_symbols) != set(verified_symbols):
             raise ValueError("The filtered holdings changed. Prepare a new confirmation.")
         if selected and [selected] != verified_symbols:
-            raise ValueError("A selected-symbol preset requires one matching symbol in the confirmed holdings.")
+            raise ValueError("A selected-symbol analysis requires one matching symbol in the confirmed holdings.")
         scope_symbols = verified_symbols
 
     def execute(job_id, progress, text_delta, reasoning_delta):

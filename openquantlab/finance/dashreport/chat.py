@@ -43,7 +43,7 @@ from finance.utility.llm_client import (
     LLMOutputLimitError, LLMResponseError, configure_structured_output, get_llm_settings, request_llm,
 )
 from finance.utility.strategy_query import (
-    ANALYSIS_SCOPE_PAGE_SIZE, analysis_scope_symbols, validate_analysis_scope_query,
+    ANALYSIS_SCOPE_PAGE_SIZE, RATIO_FIELDS, analysis_scope_symbols, validate_analysis_scope_query,
     InvalidDateFilter, InvalidRatioFilter, QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
     query_field_catalog, validate_query_fields,
 )
@@ -243,6 +243,11 @@ class StrategyResearchIntent(BaseModel):
     symbol: str | InstrumentReference | None
     year_return: bool
     steps: list[QueryStep] | None
+    result_ref: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$",
+        description="Verified filtered holdings result ID. Use it instead of steps to reuse a prior result.",
+    )
+
     @model_validator(mode="before")
     @classmethod
     def ignore_legacy_history_index(cls, data):
@@ -447,6 +452,10 @@ class InvalidPlan(ValueError):
 
 class InvalidPresetSelector(ValueError):
     """The model did not identify one entry in the current preset catalog."""
+
+
+class InvalidQueryPlan(ValueError):
+    """The planner must correct a query pipeline or analysis scope."""
 
 
 class MCPServiceError(RuntimeError):
@@ -765,6 +774,8 @@ def analysis_scope_summary(query, result, chinese):
                 value = step["value"]
                 if isinstance(value, dict) and "amount" in value:
                     value = f"{value['amount']:g}{'%' if value['unit'] == 'percent' else ''}"
+                elif step["field"] in RATIO_FIELDS and type(value) in (int, float):
+                    value = f"{value * 100:g}%"
                 elif isinstance(value, list):
                     value = ", ".join(str(item) for item in value)
                 labels.append(f"{step['field']} {operators[step['operator']]} {value}")
@@ -1220,6 +1231,11 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if role != "admin":
                 raise HTTPException(403, "Only super admins can run AI research.")
             presets = (await call("list_analysis_presets"))["presets"]
+            request = "\n".join(continuation.turns(text)) if continuation else text
+            if not explicit_preset_request(request, presets):
+                raise InvalidQueryPlan(
+                    "No preset was requested. Use strategy_research and keep the analysis goal and holdings filter."
+                )
             preset = None
             if intent.preset:
                 name = normalize("NFKC", intent.preset).strip().casefold()
@@ -1362,12 +1378,20 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                     calls.append(chart)
             continue
 
+        filtered_research = None
+        if isinstance(intent, StrategyResearchIntent) and intent.result_ref:
+            filtered_research = (filtered_results or {}).get(intent.result_ref)
+            if not filtered_research or intent.view not in (None, filtered_research.query.view):
+                raise InvalidQueryPlan("Choose an exact filtered_results ID from the requested strategy page.")
+            if intent.steps is not None or intent.year_return:
+                raise InvalidQueryPlan("Use either result_ref or local steps and rolling-year options for this analysis.")
+            intent = intent.model_copy(update={"view": filtered_research.query.view})
         if isinstance(intent, ComposedQueryIntent):
             view = selected_page(intent)
         else:
             check_view(intent.view)
             view = views.get(intent.view)
-        if isinstance(intent, StrategyResearchIntent) and not intent.symbol:
+        if isinstance(intent, StrategyResearchIntent) and not intent.symbol and filtered_research is None:
             source_turns = continuation.turns(text) if continuation else (text,)
             source = "\n".join(source_turns)
             if not dimensions(source, MARKET_ALIASES) and not (
@@ -1412,9 +1436,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                         "This table has no matching field. Which metric should I use to filter or sort?")
                 except (InvalidDateFilter, InvalidRatioFilter):
                     raise
-                except ValueError:
-                    ask("目前无法连接这些查询步骤。你要先查询哪张表或哪类数据？",
-                        "I couldn't connect these query steps. Which table or dataset should I start with?")
+                except ValueError as exc:
+                    raise InvalidQueryPlan(str(exc)) from exc
             if isinstance(intent, ComposedQueryIntent):
                 try:
                     parameters = ComposedPageRequest(
@@ -1428,7 +1451,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 ask("要计算哪只股票的近一年涨幅？", "Which stock should I use for the rolling-year return?")
             research_prompt = text
             if continuation:
-                research_prompt = "\n".join(continuation.turns(text))
+                research_prompt = "\n".join(dict.fromkeys(continuation.turns(text)))
                 if len(research_prompt) > 8000:
                     ask("请把分析目标和补充条件简要合并到一条消息里。",
                         "Summarize the analysis request and additional details in one message.")
@@ -1441,7 +1464,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 arguments["local_query"] = query.model_dump()
             if intent.year_return:
                 arguments["year_return"] = True
-            calls.append(PlannedCall(ANALYSIS, arguments))
+            calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope="result_ref" if filtered_research else None,
+                                     result_ref=intent.result_ref))
             continue
         if intent.table is None:
             ask("要看哪张表？例如持仓明细、减仓明细或行业明细。",
@@ -1673,37 +1697,13 @@ def register_mobile_chat(server, session_claims):
                         else "Enter a stock symbol for this analysis preset."
                     )
             research = {}
-            if preset and scope_result is None:
-                chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
-                research["scope_summary"] = ("预设默认范围" if chinese else "Default preset scope")
-            if scope_result is not None:
-                if not preset or "local_query" in arguments or "year_return" in arguments:
-                    raise HTTPException(422, "Use one preset and the observed holdings filter.")
-                scope_query = scope_result.query
-                data = await call("query_strategy_data", {
-                    "query": scope_query.model_dump(mode="json"), "limit": ANALYSIS_SCOPE_PAGE_SIZE,
-                })
-                chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
-                if not data["total"]:
-                    raise ClarificationNeeded("没有持仓符合筛选条件，未生成分析确认卡。" if chinese else
-                                              "No holdings match the filter. No analysis preview was prepared.")
-                try:
-                    symbols = analysis_scope_symbols(data)
-                except ValueError as exc:
-                    raise ClarificationNeeded("无法确定完整的分析标的，请缩小持仓筛选范围。" if chinese else
-                                              "Unable to verify all matching instruments. Narrow the holdings filter.") from exc
-                as_of = data.get("holdings_as_of") or data.get("as_of")
-                current_sample = tuple(row["SYMBOL"] for row in data["rows"][:len(scope_result.sample_symbols)])
-                if (as_of != scope_result.as_of or data["total"] != scope_result.total
-                        or current_sample != scope_result.sample_symbols):
-                    raise ClarificationNeeded("这组持仓筛选结果已更新。请重新查询后再分析。" if chinese else
-                                              "The filtered holdings have changed. Query them again before analyzing.")
-                if symbol and symbols != [symbol]:
-                    raise ClarificationNeeded("所选预设需要单只股票，请将筛选范围缩小到该股票。" if chinese else
-                                              "Select a filter that matches only the stock required by this preset.")
-                arguments.update(local_query=scope_query.model_dump(mode="json"), scope_symbols=symbols)
-                research.update(local_data_count=len(symbols), scope_summary=analysis_scope_summary(scope_query, data, chinese))
-            elif "local_query" in arguments or "year_return" in arguments:
+            chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
+            scope_query = scope_result.query if scope_result is not None else None
+            query = None
+            if scope_result is not None and (kind != "custom_query" or "local_query" in arguments
+                                             or "year_return" in arguments):
+                raise HTTPException(422, "Use only the observed holdings filter for this analysis.")
+            if "local_query" in arguments or "year_return" in arguments:
                 if kind != "custom_query" or view == "backtest" or (arguments.get("year_return") is True and not symbol):
                     raise HTTPException(422, "Use a strategy Custom Query and choose a stock for a rolling-year return.")
                 if "year_return" in arguments and type(arguments["year_return"]) is not bool:
@@ -1713,9 +1713,39 @@ def register_mobile_chat(server, session_claims):
                         query = StrategyQuery.model_validate(arguments["local_query"])
                     except ValidationError:
                         raise HTTPException(422, "Invalid local query for the AI summary.") from None
-                    data = await call("query_strategy_data", {"query": query.model_dump(), "limit": 1})
-                    research["local_data_count"] = data["total"]
+                    if not arguments.get("year_return"):
+                        with suppress(ValueError):
+                            scope_query = validate_analysis_scope_query(query, view)
                 research["year_return"] = arguments.get("year_return", False)
+            if preset and scope_query is None:
+                research["scope_summary"] = ("预设默认范围" if chinese else "Default preset scope")
+            if scope_query is not None:
+                data = await call("query_strategy_data", {
+                    "query": scope_query.model_dump(mode="json"), "limit": ANALYSIS_SCOPE_PAGE_SIZE,
+                })
+                if not data["total"]:
+                    raise ClarificationNeeded("没有持仓符合筛选条件，未生成分析确认卡。" if chinese else
+                                              "No holdings match the filter. No analysis preview was prepared.")
+                try:
+                    symbols = analysis_scope_symbols(data)
+                except ValueError as exc:
+                    raise ClarificationNeeded("无法确定完整的分析标的，请缩小持仓筛选范围。" if chinese else
+                                              "Unable to verify all matching instruments. Narrow the holdings filter.") from exc
+                if scope_result is not None:
+                    as_of = data.get("holdings_as_of") or data.get("as_of")
+                    current_sample = tuple(row["SYMBOL"] for row in data["rows"][:len(scope_result.sample_symbols)])
+                    if (as_of != scope_result.as_of or data["total"] != scope_result.total
+                            or current_sample != scope_result.sample_symbols):
+                        raise ClarificationNeeded("这组持仓筛选结果已更新。请重新查询后再分析。" if chinese else
+                                                  "The filtered holdings have changed. Query them again before analyzing.")
+                if symbol and symbols != [symbol]:
+                    raise ClarificationNeeded("所选分析需要单只股票，请将筛选范围缩小到该股票。" if chinese else
+                                              "Select a filter that matches only the stock requested for this analysis.")
+                arguments.update(local_query=scope_query.model_dump(mode="json"), scope_symbols=symbols)
+                research.update(local_data_count=len(symbols), scope_summary=analysis_scope_summary(scope_query, data, chinese))
+            elif query is not None:
+                data = await call("query_strategy_data", {"query": query.model_dump(), "limit": 1})
+                research["local_data_count"] = data["total"]
             data = {key: value for key, value in arguments.items() if key not in {"local_query", "year_return", "scope_symbols"}}
             return ({**data, **research, "preset": chosen["label"]} if preset else {**data, **research}), arguments
         if action == BACKTEST:
@@ -2165,6 +2195,12 @@ def register_mobile_chat(server, session_claims):
                             continue
                         return clarify("请确认要执行的分析预设名称或编号。" if chinese else
                                        "Confirm the name or number of the analysis preset.")
+                    except InvalidQueryPlan as exc:
+                        if remaining > 1:
+                            observations.append({"error": str(exc)})
+                            continue
+                        return clarify("请确认要分析的数据来源和筛选范围。" if chinese else
+                                       "Which dataset and filters should I use for this analysis?")
                     except (InvalidDateFilter, InvalidRatioFilter) as exc:
                         if remaining > 1:
                             observations.append({"error": str(exc)})
@@ -2198,7 +2234,7 @@ def register_mobile_chat(server, session_claims):
                         action = confirmed_actions[0]
                         arguments = action.arguments.copy()
                         scope_result = None
-                        if action.name == ANALYSIS and arguments.get("preset"):
+                        if action.name == ANALYSIS:
                             if action.analysis_scope == "result_ref":
                                 scope_result = conversation.results.get(action.result_ref)
                                 if not scope_result or scope_result.query.view != arguments.get("view"):
@@ -2210,9 +2246,19 @@ def register_mobile_chat(server, session_claims):
                                         continue
                                     return clarify("请指定当前策略页面的一组有效持仓筛选结果。" if chinese else
                                                    "Choose a valid filtered holdings result for this strategy page.")
-                            elif action.analysis_scope != "whole_page" or action.result_ref is not None:
+                            elif arguments.get("preset") and (action.analysis_scope != "whole_page" or action.result_ref is not None):
                                 return clarify("要分析整页持仓，还是某次查询筛选出的标的？" if chinese else
                                                "Analyze the full page or the instruments from a specific filtered query?")
+                            elif (arguments.get("prompt") and not arguments.get("symbol") and not arguments.get("local_query")
+                                  and any(observation.get("result_ref") for observation in observations)):
+                                if remaining > 1:
+                                    observations.append({
+                                        "error": "Keep the observed holdings filter. Set strategy_research.result_ref "
+                                                 "to its exact ID or supply the complete local steps.",
+                                    })
+                                    continue
+                                return clarify("请选择要分析的持仓筛选结果。" if chinese else
+                                               "Which filtered holdings should I analyze?")
                         if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
                             data, _ = await preview(call, action.name, arguments, role, owner, message=message)
                             return {"results": [{"tool": "cron_preview", "data": data}]}
