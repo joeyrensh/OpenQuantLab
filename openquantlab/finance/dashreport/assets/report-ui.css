@@ -286,32 +286,48 @@
   white-space: nowrap;
 }
 
-#page-content .kpi-card:has(.kpi-clock) {
-  grid-template-columns: max-content minmax(0, 1fr);
-  row-gap: 0.45rem;
+/* Date cards with a market clock share the same two rows at every width. */
+#page-content .kpi-card:has(> .kpi-clock) {
+  grid-template:
+    "label clock" auto
+    "date status" auto / max-content minmax(0, 1fr);
+  gap: .4rem .5rem;
+  white-space: normal;
 }
 
-#page-content .kpi-card:has(.kpi-clock) .kpi-pct {
-  grid-row: 2;
+#page-content .kpi-card:has(> .kpi-clock) > .kpi-label {
+  grid-area: label;
+}
+
+#page-content .kpi-card:has(> .kpi-clock) > .kpi-date {
+  grid-area: date;
+  justify-self: start;
+}
+
+#page-content .kpi-card:has(> .kpi-clock) > .kpi-pct {
+  grid-area: status;
+  color: var(--ui-muted-color);
+  font-family: var(--font-family) !important;
+  font-size: var(--table-count-size);
+  font-weight: 500;
+  line-height: 1.2;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
 }
 
 #page-content .kpi-clock {
   --kpi-clock-accent: #208329;
-  grid-column: 1 / -1;
-  grid-row: 3;
-  justify-self: start;
+  grid-area: clock;
+  justify-self: end;
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
   column-gap: 0.4rem;
   max-inline-size: 100%;
-  padding: 0.2rem 0.55rem;
-  border: 1px solid var(--gridcolor);
-  border-radius: 999px;
-  background-color: var(--background-color);
-  color: var(--text-color);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted-color);
   font-family: var(--font-family-number);
   font-size: 0.95rem;
   font-variant-numeric: tabular-nums;
@@ -1522,47 +1538,34 @@
   }
 
   #page-content .kpi-card:has(.kpi-date) {
+    padding: 8px 12px;
+  }
+
+  #page-content .kpi-card:has(.kpi-date):not(:has(> .kpi-clock)) {
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     grid-template-rows: auto;
     column-gap: 12px;
-    padding: 8px 12px;
     white-space: nowrap;
   }
 
-  #page-content .kpi-card:has(.kpi-date) .kpi-label {
+  #page-content .kpi-card:has(.kpi-date):not(:has(> .kpi-clock)) .kpi-label {
     grid-column: 1;
     grid-row: 1;
     justify-self: start;
   }
 
-  #page-content .kpi-card:has(.kpi-date) .kpi-value {
+  #page-content .kpi-card:has(.kpi-date):not(:has(> .kpi-clock)) .kpi-value {
     grid-column: 2;
     grid-row: 1;
     justify-self: center;
   }
 
-  #page-content .kpi-card:has(.kpi-date) .kpi-pct {
+  #page-content .kpi-card:has(.kpi-date):not(:has(> .kpi-clock)) .kpi-pct {
     grid-column: 3;
     grid-row: 1;
     justify-self: end;
     align-self: center;
     /* opacity: 0.62; */
-  }
-
-  #page-content .kpi-card:has(.kpi-clock) {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 3fr) minmax(0, 1fr);
-    column-gap: 0.4rem;
-  }
-
-  #page-content .kpi-card:has(.kpi-clock) :is(.kpi-label, .kpi-pct) {
-    grid-row: 1 / span 2;
-    align-self: center;
-  }
-
-  #page-content .kpi-clock {
-    grid-column: 2;
-    grid-row: 2;
-    justify-self: center;
   }
 
   #page-content .sub_page > .row > .six.columns + .six.columns {

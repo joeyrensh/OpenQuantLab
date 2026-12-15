@@ -891,6 +891,13 @@ legend {
   margin: 0 auto;
 }
 
+/* Cap plot text at a smaller size in the two-column strategy chart layout. */
+@media (width > 550px) {
+  #page-content .sub_page > .row > .six.columns .chart-container {
+    --plot-font-size: clamp(1.05rem, 2.5cqw, 1.2rem);
+  }
+}
+
 .chart-container .js-plotly-plot .plotly text{
   font-size: var(--plot-font-size) !important;
   font-weight: 300 !important;

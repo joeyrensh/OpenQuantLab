@@ -359,7 +359,47 @@
     updateButtons();
   }
 
+  function settingsRows(value, path, rows) {
+    if (value !== null && typeof value === "object") {
+      const entries = Object.entries(value);
+      if (entries.length) {
+        for (const [key, item] of entries) {
+          const parameter = Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key;
+          settingsRows(item, parameter, rows);
+        }
+        return;
+      }
+    }
+    rows.push([path, typeof value === "string" && value ? value : JSON.stringify(value)]);
+  }
+
+  function showSettings(data, container) {
+    const parent = card("Strategy settings", false, container);
+    if (data.source === "active" || data.source === "default") {
+      node("p", data.source === "active" ? "Active configuration" : "Default configuration", parent)
+        .className = "query-table-caption";
+    }
+    const entries = Object.entries(data.parameters || {});
+    if (!entries.length) node("p", "No settings parameters available.", parent);
+    for (const [name, parameters] of entries) {
+      const group = node("section", undefined, parent);
+      group.className = "settings-parameter-group";
+      const title = name.replaceAll("_", " ");
+      node("h3", title.charAt(0).toUpperCase() + title.slice(1), group);
+      const rows = [];
+      const nested = parameters !== null && typeof parameters === "object" &&
+        !Array.isArray(parameters) && Object.keys(parameters).length > 0;
+      settingsRows(parameters, nested ? "" : name, rows);
+      table(group, ["Parameter", "Value"], rows);
+    }
+    details(parent, "Raw JSON", data);
+  }
+
   function showResult({tool, data, title, pagination}, container = messages) {
+    if (tool === "get_settings") {
+      showSettings(data, container);
+      return;
+    }
     if (tool === "query_strategy_data") {
       const parent = card(`${viewLabels[data.view]} · ${title || "Data query"}`, false, container);
       showPagedTable(parent, tool, data, pagination);
@@ -485,7 +525,7 @@
       else node("p", "This run would use the script defaults.", parent);
       return;
     }
-    const titles = {query_table: "Holdings", get_settings: "Strategy settings", list_cron_tasks: "Scheduled tasks",
+    const titles = {query_table: "Holdings", list_cron_tasks: "Scheduled tasks",
       list_views: "Strategy views", get_backtest: "Backtest data", get_job: "Task status",
       list_analysis_presets: "AI analysis presets", list_backtest_candidates: "Backtest candidates"};
     const heading = tool === "query_table" && data.title
@@ -1136,22 +1176,35 @@
   const graphemes = Intl.Segmenter && new Intl.Segmenter(undefined, {granularity: "grapheme"});
 
   function followMessages() {
-    // The composer is sticky. Compare with the old page bottom before accounting
-    // for new content, so an upward scroll pauses following until the user returns.
     const page = document.scrollingElement;
-    let bottom = page.scrollHeight - page.clientHeight;
+    const getBottom = () => Math.max(0, page.scrollHeight - page.clientHeight);
+    let bottom = getBottom();
+    let changingDisclosure = false;
+
     function align() {
+      // Use the previous bottom so a resize from a newly arrived result does
+      // not look like the user has scrolled away.
       const following = bottom - Math.max(0, page.scrollTop) <= 24;
-      bottom = page.scrollHeight - page.clientHeight;
-      if (following) page.scrollTop = bottom;
+      const next = getBottom();
+      if (next !== bottom && following && !changingDisclosure) page.scrollTop = next;
+      bottom = next;
     }
+
+    // A manually opened table or activity log should stay where it was opened.
+    messages.addEventListener("click", event => {
+      if (!event.target.closest("summary")) return;
+      changingDisclosure = true;
+      requestAnimationFrame(() => {
+        bottom = getBottom();
+        changingDisclosure = false;
+      });
+    });
+
+    // Jobs and chart frames can update the conversation after /messages ends.
     const observer = new ResizeObserver(align);
     observer.observe(messages);
     observer.observe(composer);
-    return () => {
-      observer.disconnect();
-      align();
-    };
+    window.addEventListener("resize", align, {passive: true});
   }
 
   function planningSummary(steps, round) {
@@ -1257,7 +1310,6 @@
     if (!text || sendButton.disabled) return;
     sendButton.disabled = true;
     question.value = "";
-    const stopFollowing = followMessages();
     card(text, true);
     const progress = card("Working…");
     const heading = progress.querySelector("h2");
@@ -1396,8 +1448,8 @@
     } finally {
       activeSummary?.finish();
       sendButton.disabled = false;
-      stopFollowing();
     }
   });
+  followMessages();
   start();
 })();

@@ -139,6 +139,14 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
 .query-table img { display: block; width: 6rem; height: 1.5rem; object-fit: contain; }
 .query-table details pre { max-width: 12rem; max-height: 6rem; margin: .3rem 0 0; overflow: auto; }
 .message .query-table-caption { margin: .4rem 0 0; color: var(--muted); font-size: var(--table-count-size); }
+.settings-parameter-group { margin: .75rem 0; }
+.settings-parameter-group h3 {
+  margin: 0 0 .2rem; font-size: .9rem; font-weight: 600; overflow-wrap: anywhere;
+}
+.settings-parameter-group table { table-layout: fixed; }
+.settings-parameter-group :is(td, th) { vertical-align: top; overflow-wrap: anywhere; }
+.settings-parameter-group th:first-child { width: 58%; }
+.settings-parameter-group td:last-child { white-space: pre-wrap; font-variant-numeric: tabular-nums; }
 .table-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .45rem; }
 .table-pagination button {
   min-height: 2.75rem;
