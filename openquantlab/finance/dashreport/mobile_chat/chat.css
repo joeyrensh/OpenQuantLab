@@ -260,6 +260,35 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   color: var(--muted);
 }
 .task-activity-scroll li + li { margin-top: .2rem; }
+:is(.chat-activity, .mcp-activity) { overflow: visible; }
+:is(.chat-activity, .mcp-activity) > summary {
+  display: flex;
+  align-items: center;
+  gap: .4em;
+  list-style: none;
+  cursor: pointer;
+}
+:is(.chat-activity, .mcp-activity) > summary::-webkit-details-marker { display: none; }
+:is(.chat-activity, .mcp-activity) > summary::before {
+  content: "";
+  flex: none;
+  width: .62em;
+  height: .62em;
+  background: currentColor;
+  clip-path: polygon(8% 0, 100% 50%, 8% 100%);
+}
+:is(.chat-activity, .mcp-activity)[open] > summary::before { transform: rotate(90deg); }
+.chat-activity > ul:empty { display: none; }
+.mcp-activity { margin: .35rem 0 .15rem 1.5rem; }
+.mcp-activity > summary { padding-block: .2em; color: var(--muted); font-size: .875rem; }
+.mcp-activity > summary > span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mcp-activity .mcp-failed { color: var(--text); font-weight: 600; }
+.mcp-activity .task-activity-scroll { margin-top: .35rem; background: var(--background); border-radius: .45rem; }
 .cron-log {
   margin: 0;
   color: var(--muted);
@@ -277,6 +306,7 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   margin: 0; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .planning-summary > summary { cursor: pointer; font-size: .85rem; font-weight: 600; }
+.planning-state { color: var(--muted); font-weight: 400; white-space: pre; display: inline-block; }
 .planning-summary-preview {
   display: flex;
   flex-direction: column-reverse;

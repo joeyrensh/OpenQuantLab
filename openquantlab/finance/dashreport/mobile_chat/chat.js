@@ -1129,6 +1129,117 @@
     }
   });
 
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const graphemes = Intl.Segmenter && new Intl.Segmenter(undefined, {granularity: "grapheme"});
+
+  function followMessages() {
+    // The composer is sticky. Compare with the old page bottom before accounting
+    // for new content, so an upward scroll pauses following until the user returns.
+    const page = document.scrollingElement;
+    let bottom = page.scrollHeight - page.clientHeight;
+    function align() {
+      const following = bottom - Math.max(0, page.scrollTop) <= 24;
+      bottom = page.scrollHeight - page.clientHeight;
+      if (following) page.scrollTop = bottom;
+    }
+    const observer = new ResizeObserver(align);
+    observer.observe(messages);
+    observer.observe(composer);
+    return () => {
+      observer.disconnect();
+      align();
+    };
+  }
+
+  function planningSummary(steps, round) {
+    const item = node("li", undefined, steps);
+    item.className = "task-reasoning";
+    const details = node("details", undefined, item);
+    details.className = "planning-summary";
+    const toggle = node("summary", `Round ${round} · Planning summary`, details);
+    const state = node("span", undefined, toggle);
+    state.className = "planning-state";
+    state.title = "Waiting for the full plan";
+    state.setAttribute("aria-hidden", "true");
+    const preview = node("span", undefined, toggle);
+    preview.className = "planning-summary-preview";
+    preview.setAttribute("aria-hidden", "true");
+    const tail = node("span", undefined, preview);
+    const full = node("p", undefined, details);
+    let frame, waiting;
+
+    function stopPreview() {
+      clearTimeout(waiting);
+      cancelAnimationFrame(frame);
+      state.textContent = "";
+    }
+
+    function finish() {
+      stopPreview();
+      tail.textContent = full.textContent;
+    }
+
+    function update(text) {
+      // SSE carries cumulative snapshots. Keep the expanded version current and
+      // interpolate only the unread suffix in the collapsed three-line preview.
+      stopPreview();
+      const prefix = tail.textContent;
+      full.textContent = text;
+      waiting = setTimeout(() => { state.textContent = " · Waiting…"; }, 350);
+      if (details.open || reducedMotion.matches || document.hidden || !text.startsWith(prefix) ||
+          text.length <= prefix.length + 1) {
+        tail.textContent = text;
+        return;
+      }
+      const suffix = text.slice(prefix.length);
+      const parts = graphemes ? Array.from(graphemes.segment(suffix), part => part.segment) : Array.from(suffix);
+      const start = performance.now();
+      const duration = Math.min(200, parts.length * 15);
+      function paint(now) {
+        const count = Math.max(1, Math.ceil(parts.length * (now - start) / duration));
+        tail.textContent = prefix + parts.slice(0, count).join("");
+        if (count < parts.length) frame = requestAnimationFrame(paint);
+      }
+      paint(start);
+    }
+    return {update, finish};
+  }
+
+  function mcpActivity(activity) {
+    const panel = node("details", undefined, activity);
+    panel.className = "mcp-activity";
+    panel.hidden = true;
+    const toggle = node("summary", undefined, panel);
+    const latest = node("span", undefined, toggle);
+    latest.setAttribute("aria-live", "polite");
+    const log = node("div", undefined, panel);
+    log.className = "task-activity-scroll";
+    log.tabIndex = 0;
+    log.setAttribute("role", "region");
+    log.setAttribute("aria-label", "MCP activity history");
+    const events = node("ul", undefined, log);
+    panel.addEventListener("toggle", () => {
+      if (panel.open) log.scrollTop = log.scrollHeight;
+    });
+
+    function update(message, phase) {
+      panel.hidden = false;
+      const follow = panel.open && log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
+      const entry = node("li", message, events);
+      if (phase === "failed") entry.className = "mcp-failed";
+      if (follow) log.scrollTop = log.scrollHeight;
+      toggle.title = message;
+      latest.textContent = message;
+      toggle.classList.toggle("mcp-failed", phase === "failed");
+      if (!reducedMotion.matches && !panel.open) {
+        // Move the disclosure and its label together, outside the text's ellipsis box.
+        toggle.animate?.([{transform: "translateY(.18em)", opacity: .8}, {transform: "none", opacity: 1}],
+          {duration: 140, easing: "ease-out"});
+      }
+    }
+    return {update, keepOpen: () => panel.open || toggle.classList.contains("mcp-failed")};
+  }
+
   const sendButton = composer.querySelector("button");
   question.addEventListener("keydown", event => {
     if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
@@ -1143,20 +1254,24 @@
     if (!text || sendButton.disabled) return;
     sendButton.disabled = true;
     question.value = "";
+    const stopFollowing = followMessages();
     card(text, true);
     const progress = card("Working…");
     const heading = progress.querySelector("h2");
     heading.setAttribute("role", "status");
     const activity = node("details", undefined, progress);
+    activity.className = "chat-activity";
     activity.hidden = true;
     activity.open = true;
     node("summary", "Activity", activity);
     const steps = node("ul", undefined, activity);
+    const mcp = mcpActivity(activity);
     const planningSummaries = new Map();
+    let activeSummary;
     function finishActivity(message) {
       node("li", message, steps);
       activity.hidden = false;
-      if (!planningSummaries.size) activity.open = false;
+      if (!planningSummaries.size && !mcp.keepOpen()) activity.open = false;
     }
     try {
       const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -1181,37 +1296,35 @@
         last_instrument_ambiguous: lastInstrumentAmbiguous || undefined,
       };
       const response = await streamMessage(body, (type, data) => {
+        if (type === "planning_summary") {
+          const {round, text} = data;
+          if (!Number.isInteger(round) || round < 1 || typeof text !== "string" || !text.trim()) return;
+          activity.hidden = false;
+          const summary = planningSummaries.get(round) || planningSummary(steps, round);
+          if (activeSummary !== summary) activeSummary?.finish();
+          planningSummaries.set(round, summary);
+          activeSummary = summary;
+          activeSummary.update(text);
+          return;
+        }
+        activeSummary?.finish();
+        activeSummary = null;
         if (type === "chart") {
           rememberResult(data);
           showResult(data);
           return;
         }
-        if (type === "planning_summary") {
-          const {round, text} = data;
-          if (!Number.isInteger(round) || round < 1 || typeof text !== "string" || !text.trim()) return;
-          activity.hidden = false;
-          let summary = planningSummaries.get(round);
-          if (!summary) {
-            const item = node("li", undefined, steps);
-            item.className = "task-reasoning";
-            const details = node("details", undefined, item);
-            details.className = "planning-summary";
-            const toggle = node("summary", `Round ${round} · Planning summary`, details);
-            const preview = node("span", undefined, toggle);
-            preview.className = "planning-summary-preview";
-            preview.setAttribute("aria-hidden", "true");
-            summary = {preview: node("span", undefined, preview), full: node("p", undefined, details)};
-            planningSummaries.set(round, summary);
-          }
-          summary.preview.textContent = text;
-          summary.full.textContent = text;
-          return;
-        }
         const description = type === "tool" ? toolMessage(data) : data.message;
         if (!description) return;
         activity.hidden = false;
+        // The connection notice arrives as a stage, before the first tool event.
+        if (type === "tool" || (type === "stage" && description.includes("MCP"))) {
+          mcp.update(description, data.phase);
+          heading.textContent = "Working…";
+          return;
+        }
         node("li", description, steps);
-        heading.textContent = type === "tool" ? "Waiting for MCP…" : description;
+        heading.textContent = description;
       });
       history.push(text);
       if (history.length > 6) history.shift();
@@ -1278,8 +1391,9 @@
       heading.textContent = error.message;
       finishActivity("Request ended before completion.");
     } finally {
+      activeSummary?.finish();
       sendButton.disabled = false;
-      composer.scrollIntoView({block: "end"});
+      stopFollowing();
     }
   });
   start();
