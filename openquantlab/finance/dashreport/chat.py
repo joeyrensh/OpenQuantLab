@@ -78,6 +78,7 @@ PAGINATED_OUTPUTS = {
 OUTPUT_CONTRACTS = {**PAGINATED_OUTPUTS, "get_trade_date": TradeDateOutput}
 DEFAULT_AGENT_ITERATIONS = 4
 MAX_AGENT_ITERATIONS = 8
+PUBLIC_SUMMARY_LIMIT = 600
 OBSERVATION_FIELDS = {
     "get_dashboard": ("view", "as_of", "currency", "latest", "previous"),
     "get_trade_date": ("market", "offset", "as_of", "trade_date"),
@@ -295,6 +296,10 @@ class AccountManagementIntent(BaseModel):
 
 class ModelPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    public_summary: str = Field(
+        max_length=PUBLIC_SUMMARY_LIMIT,
+        description="First JSON field. A short user-facing overview of the data and next steps for this round.",
+    )
     outcome: Literal["respond", "observe", "clarify"]
     reply: str
     actions: list[
@@ -306,9 +311,9 @@ class ModelPlan(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def fill_legacy_outcome(cls, data):
-        if isinstance(data, dict) and "outcome" not in data:
-            return {"outcome": "respond", **data}
+    def fill_legacy_fields(cls, data):
+        if isinstance(data, dict):
+            return {"public_summary": "", "outcome": "respond", **data}
         return data
 
 
@@ -589,12 +594,51 @@ def setting_paths(parameters, sections):
     return list(visit({key: parameters[key] for key in sections if key in parameters}))
 
 
-def request_plan(settings, prompt, plan_type, *, schema=None):
+class PublicSummaryStream:
+    """Read only the first JSON field's text while the model generates the plan."""
+
+    field_start = re.compile(r'\A\s*(?:```(?:json)?\s*)?\{\s*"public_summary"\s*:\s*"')
+    string_content = re.compile(r'(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')
+    source_limit = 12 * PUBLIC_SUMMARY_LIMIT + 512
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.source = ""
+        self.text = ""
+        self.finished = False
+
+    def publish(self, text):
+        # Ignore an unmatched surrogate until its second half arrives.
+        text = text.encode("utf-8", errors="ignore").decode("utf-8")[:PUBLIC_SUMMARY_LIMIT]
+        if text and text != self.text:
+            self.text = text
+            self.emit(text)
+
+    def feed(self, delta):
+        if self.finished:
+            return
+        self.source += delta[:self.source_limit - len(self.source)]
+        self.finished = len(self.source) == self.source_limit
+        if prefix := self.field_start.match(self.source):
+            fragment = self.string_content.match(self.source, prefix.end())
+            # The matcher omits a partial escape at the end of a chunk.
+            self.publish(json.loads('"' + fragment[0] + '"'))
+            self.finished |= self.source[fragment.end():fragment.end() + 1] == '"'
+        if self.finished:
+            self.source = ""
+
+
+def request_plan(settings, prompt, plan_type, *, schema=None, on_public_summary=None):
     configured, _ = configure_structured_output(settings, schema or plan_type.model_json_schema())
-    answer = request_llm(configured, prompt).strip()
+    summary = PublicSummaryStream(on_public_summary) if on_public_summary else None
+    callbacks = {"on_text_delta": summary.feed} if summary else {}
+    answer = request_llm(configured, prompt, **callbacks).strip()
     if answer.startswith("```"):
         answer = answer.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    return plan_type.model_validate_json(answer)
+    plan = plan_type.model_validate_json(answer)
+    if summary:
+        summary.publish(plan.public_summary)
+    return plan
 
 
 def agent_iteration_limit(settings):
@@ -654,7 +698,7 @@ def planner_observation(output):
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
                last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
                settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None,
-               last_instrument_ambiguous=False, observed_instrument_ambiguous=False):
+               last_instrument_ambiguous=False, observed_instrument_ambiguous=False, on_public_summary=None):
     context = {
         "tools": [tool for tool in tools if tool["name"] not in ACCOUNT_WRITE],
         "account_tools": [tool["name"] for tool in tools if tool["name"] in ACCOUNT_WRITE],
@@ -681,7 +725,9 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     if legacy_tools:
         schema["$defs"]["Action"]["properties"]["name"]["enum"] = legacy_tools
     llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
-    plan = request_plan(llm_settings, prompt, ModelPlan, schema=schema)
+    plan = request_plan(
+        llm_settings, prompt, ModelPlan, schema=schema, on_public_summary=on_public_summary,
+    )
     if len(plan.actions) > 4:
         raise InvalidPlan("Too many actions")
     if plan.outcome == "clarify" or (plan.outcome == "observe" and remaining_iterations <= 1):
@@ -715,6 +761,51 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
 
     supply_plan_evidence(plan, context, llm_settings)
     return plan
+
+
+async def run_plan_round(emit, round_number, *args, **kwargs):
+    if emit is None:
+        return await asyncio.to_thread(build_plan, *args, **kwargs)
+
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+    summary = ""
+    sent = ""
+    closed = False
+
+    def update(text):
+        nonlocal summary
+        if not closed and text != summary:
+            summary = text
+            changed.set()
+
+    def publish(text):
+        if not closed:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(update, text)
+
+    async def flush():
+        nonlocal sent
+        if summary != sent:
+            sent = summary
+            await emit("planning_summary", {"round": round_number, "text": sent})
+
+    planner = asyncio.create_task(asyncio.to_thread(
+        build_plan, *args, **kwargs, on_public_summary=publish,
+    ))
+    planner.add_done_callback(lambda _: changed.set())
+    try:
+        while not planner.done():
+            await changed.wait()
+            changed.clear()
+            await flush()
+            if not planner.done():
+                await asyncio.wait({planner}, timeout=0.15)
+        await flush()
+        return await planner
+    finally:
+        closed = True
+        planner.cancel()
 
 
 def supply_plan_evidence(plan, context, settings):
@@ -1715,15 +1806,15 @@ def register_mobile_chat(server, session_claims):
 
                 for remaining in range(iterations, 0, -1):
                     observed_lookup = instrument_evidence.lookup()
+                    round_number = iterations - remaining + 1
                     if emit:
-                        round_number = iterations - remaining + 1
                         stage = ("Planning the request…" if round_number == 1 else
                                  f"Reviewing data · round {round_number} of {iterations}…")
                         await emit("stage", {"message": stage})
                     try:
                         async with planner_slots:
-                            plan = await asyncio.to_thread(
-                                build_plan, message.text, history, tools, paths, recent, schedules, analysis_presets,
+                            plan = await run_plan_round(
+                                emit, round_number, message.text, history, tools, paths, recent, schedules, analysis_presets,
                                 catalog, message.strategy_view, message.last_instrument,
                                 pending_action.name if pending_action else None, last_backtest_id, last_scheduled_task,
                                 settings=llm_settings, observations=observations[-8:], remaining_iterations=remaining,

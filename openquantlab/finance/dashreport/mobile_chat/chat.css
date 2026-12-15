@@ -273,7 +273,20 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   border-inline-start: 2px solid var(--line);
 }
 .task-reasoning h3 { margin: 0 0 .2rem; font-size: .85rem; }
-.task-reasoning p { margin: 0; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-reasoning :is(p, .planning-summary-preview) {
+  margin: 0; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.planning-summary > summary { cursor: pointer; font-size: .85rem; font-weight: 600; }
+.planning-summary-preview {
+  display: flex;
+  flex-direction: column-reverse;
+  max-block-size: 4.05em;
+  line-height: 1.35;
+  overflow: hidden;
+  font-weight: 400;
+}
+.planning-summary-preview > span { flex: none; }
+.planning-summary[open] .planning-summary-preview { display: none; }
 
 .message li, .task-id { overflow-wrap: anywhere; }
 
@@ -290,6 +303,6 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   .query-table td:first-child { z-index: 1; }
   .query-table th:first-child { z-index: 3; }
 
-  .task-activity-scroll ul, .task-reasoning p { font-size: .8rem; }
-  .task-reasoning h3 { font-size: .8125rem; }
+  .task-activity-scroll ul, .task-reasoning :is(p, .planning-summary-preview) { font-size: .8rem; }
+  .task-reasoning h3, .planning-summary > summary { font-size: .8125rem; }
 }

@@ -1152,10 +1152,11 @@
     activity.open = true;
     node("summary", "Activity", activity);
     const steps = node("ul", undefined, activity);
+    const planningSummaries = new Map();
     function finishActivity(message) {
       node("li", message, steps);
       activity.hidden = false;
-      activity.open = false;
+      if (!planningSummaries.size) activity.open = false;
     }
     try {
       const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -1183,6 +1184,27 @@
         if (type === "chart") {
           rememberResult(data);
           showResult(data);
+          return;
+        }
+        if (type === "planning_summary") {
+          const {round, text} = data;
+          if (!Number.isInteger(round) || round < 1 || typeof text !== "string" || !text.trim()) return;
+          activity.hidden = false;
+          let summary = planningSummaries.get(round);
+          if (!summary) {
+            const item = node("li", undefined, steps);
+            item.className = "task-reasoning";
+            const details = node("details", undefined, item);
+            details.className = "planning-summary";
+            const toggle = node("summary", `Round ${round} · Planning summary`, details);
+            const preview = node("span", undefined, toggle);
+            preview.className = "planning-summary-preview";
+            preview.setAttribute("aria-hidden", "true");
+            summary = {preview: node("span", undefined, preview), full: node("p", undefined, details)};
+            planningSummaries.set(round, summary);
+          }
+          summary.preview.textContent = text;
+          summary.full.textContent = text;
           return;
         }
         const description = type === "tool" ? toolMessage(data) : data.message;
