@@ -16,6 +16,7 @@ except ImportError:
 
 
 PREFIX = "/dash-financial-report/chat"
+DASHBOARD = "/dash-financial-report/a-share"
 ASSETS = Path(__file__).resolve().parents[1] / "mobile_chat"
 ACTIVE_JOB = "a" * 32
 COMPLETED_JOB = "b" * 32
@@ -38,6 +39,8 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         self.jobs = {}
         self.submissions = []
         self.previews = {}
+        self.filter_owners = {}
+        self.required_filter = None
         self.messages = []
         self.confirm_calls = []
         self.confirmed_job = None
@@ -69,6 +72,8 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         conversation_id = parse_qs(url.query).get("conversation_id", [None])[0]
         if path == PREFIX:
             route.fulfill(content_type="text/html", body=(ASSETS / "index.html").read_text())
+        elif path == DASHBOARD:
+            route.fulfill(content_type="text/html", body=f'<a href="{PREFIX}">Strategy Assistant</a>')
         elif path == PREFIX + "/static/chat.js":
             route.fulfill(content_type="application/javascript", body=(ASSETS / "chat.js").read_text())
         elif path.startswith(PREFIX + "/static/"):
@@ -111,9 +116,16 @@ class TestChatRecoveryBrowser(unittest.TestCase):
             if self.session is None:
                 route.fulfill(status=401, json={"detail": "Sign in to continue."})
             else:
-                if preview := self.reply.get("confirmation"):
-                    self.previews[body["conversation_id"]] = preview
-                route.fulfill(json=self.reply)
+                owner = body["conversation_id"]
+                if self.required_filter and self.filter_owners.get(self.required_filter) != owner:
+                    route.fulfill(json={"reply": "Which holdings should I analyze?", "clarification": True})
+                else:
+                    for result in self.reply.get("results", []):
+                        if reference := result.get("result_ref"):
+                            self.filter_owners[reference] = owner
+                    if preview := self.reply.get("confirmation"):
+                        self.previews[owner] = preview
+                    route.fulfill(json=self.reply)
         elif path == PREFIX + "/confirm":
             body = route.request.post_data_json
             self.confirm_calls.append(body)
@@ -139,6 +151,14 @@ class TestChatRecoveryBrowser(unittest.TestCase):
     def open_chat(self):
         self.page.goto("http://127.0.0.1:8123" + PREFIX)
         expect(self.page.locator("#chat")).to_be_visible(timeout=2000)
+
+    def open_dashboard(self):
+        self.page.get_by_role("link", name="Dashboard", exact=True).click()
+        expect(self.page).to_have_url("http://127.0.0.1:8123" + DASHBOARD)
+
+    def return_to_chat(self):
+        self.page.get_by_role("link", name="Strategy Assistant", exact=True).click()
+        expect(self.page.locator("#chat")).to_be_visible()
 
     def send(self, prompt, page=None):
         page = page or self.page
@@ -236,6 +256,108 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         expect(second.locator("#chat")).to_be_visible()
         expect(second.get_by_text(COMPLETED_JOB, exact=True)).to_have_count(0)
         expect(second.get_by_role("heading", name="Review AI analysis")).to_have_count(0)
+
+    def test_dashboard_return_restores_filtered_holdings_task_and_confirmation(self):
+        query = "筛选美股动态持仓最近10个交易日开仓的股票"
+        filter_scope = "OPEN DATE · 最近 10 个交易日"
+        reference = "d" * 32
+        self.reply = {"confirmation": {
+            "id": SUBMISSION, "tool": "submit_backtest", "market": "us",
+            "symbols": ["INTC"], "trade_date": "2026-12-14",
+        }}
+        self.confirmed_job = (COMPLETED_JOB, {
+            "kind": "backtest", "status": "done", "market": "us",
+            "symbols": ["INTC"], "date": "2026-12-14",
+        })
+        self.open_chat()
+        self.send("执行美股英特尔回测")
+        self.page.get_by_role("button", name="Confirm", exact=True).click()
+        expect(self.page.get_by_text(COMPLETED_JOB, exact=True)).to_be_visible()
+        conversation_id = self.messages[0]["conversation_id"]
+
+        self.reply = {"results": [{
+            "tool": "query_strategy_data", "result_ref": reference,
+            "data": {"view": "us_dynamic", "rows": [{"SYMBOL": "NVDA"}], "total": 1},
+        }]}
+        self.send(query)
+        expect(self.page.get_by_role("cell", name="NVDA", exact=True)).to_be_visible()
+        self.open_dashboard()
+        self.return_to_chat()
+        expect(self.page.get_by_text(query, exact=True)).to_be_visible()
+        expect(self.page.get_by_role("cell", name="NVDA", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("cell", name="INTC", exact=True)).to_be_visible()
+
+        self.required_filter = reference
+        self.analysis_preview(view="us_dynamic", kind="custom_query", scope_summary=filter_scope, local_data_count=1)
+        self.send("对这些股票执行内置分析第一项")
+        expect(self.page.get_by_role("cell", name=filter_scope, exact=True)).to_be_visible()
+        self.assertEqual(conversation_id, self.messages[-1]["conversation_id"])
+        self.assertEqual(COMPLETED_JOB, self.messages[-1]["last_backtest_id"])
+
+        self.open_dashboard()
+        self.return_to_chat()
+        expect(self.page.get_by_role("cell", name=filter_scope, exact=True)).to_be_visible()
+        expect(self.page.get_by_role("button", name="Confirm", exact=True)).to_have_count(1)
+        expect(self.page.get_by_role("cell", name="INTC", exact=True)).to_be_visible()
+        self.assertEqual(3, len(self.messages))
+        self.assertEqual([{"id": SUBMISSION, "conversation_id": conversation_id}], self.confirm_calls)
+
+    def test_dashboard_return_resumes_storage_created_before_tab_names(self):
+        self.open_chat()
+        self.send("查看当前持仓")
+        expect(self.page.get_by_text(self.reply["reply"], exact=True)).to_be_visible()
+        conversation_id = self.messages[0]["conversation_id"]
+
+        self.open_dashboard()
+        self.page.evaluate("""() => {
+            const key = 'openquant_chat_conversation';
+            const snapshot = JSON.parse(sessionStorage.getItem(key));
+            delete snapshot.tabName;
+            sessionStorage.setItem(key, JSON.stringify(snapshot));
+            window.name = '';
+        }""")
+        self.return_to_chat()
+        expect(self.page.get_by_text("查看当前持仓", exact=True)).to_be_visible()
+        snapshot = self.page.evaluate("JSON.parse(sessionStorage.getItem('openquant_chat_conversation'))")
+        self.assertEqual(conversation_id, snapshot["conversationId"])
+        self.assertEqual(self.page.evaluate("window.name"), snapshot["tabName"])
+        self.assertEqual(1, len(self.messages))
+
+    def test_popup_from_dashboard_does_not_resume_the_source_tabs_conversation(self):
+        self.context.add_init_script(
+            "window.initialChatSnapshot = sessionStorage.getItem('openquant_chat_conversation')"
+        )
+        self.open_chat()
+        query = "查询美股持仓"
+        self.send(query)
+        expect(self.page.get_by_text(self.reply["reply"], exact=True)).to_be_visible()
+        conversation_id = self.messages[0]["conversation_id"]
+        self.jobs[COMPLETED_JOB] = {
+            "kind": "analysis", "status": "done", "conversation_id": conversation_id,
+            "result": {"analysis": "Prior completed analysis."},
+        }
+        self.open_dashboard()
+        self.page.wait_for_function("""id => !navigator.locks || navigator.locks.query().then(
+            ({held}) => !held.some(lock => lock.name === `openquant-chat:${id}`)
+        )""", arg=conversation_id)
+
+        with self.page.expect_popup() as popup:
+            self.page.evaluate("path => window.open(path, '_blank')", PREFIX)
+        second = popup.value
+        expect(second.locator("#chat")).to_be_visible()
+        self.assertEqual(conversation_id, second.evaluate("JSON.parse(window.initialChatSnapshot).conversationId"))
+        expect(second.get_by_text(query, exact=True)).to_have_count(0)
+        expect(second.get_by_text("Prior completed analysis.", exact=True)).to_have_count(0)
+        self.reply = {"reply": "Which holdings should I analyze?", "clarification": True}
+        self.send("对这些股票执行内置分析第一项", second)
+        expect(second.get_by_text(self.reply["reply"], exact=True)).to_be_visible()
+        self.assertNotEqual(conversation_id, self.messages[-1]["conversation_id"])
+        self.assertEqual([], self.messages[-1]["history"])
+
+        self.return_to_chat()
+        expect(self.page.get_by_text(query, exact=True)).to_be_visible()
+        expect(self.page.get_by_text("Prior completed analysis.", exact=True)).to_be_visible()
+        self.assertEqual([], self.confirm_calls)
 
     def test_opened_tab_does_not_inherit_conversation_history_or_references(self):
         self.reply = {"reply": "Previous symbol found.", "instrument_lookup": {"market": "us", "symbol": "INTC"}}

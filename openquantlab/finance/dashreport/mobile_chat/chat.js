@@ -29,6 +29,7 @@
   let identity = null;
   let sessionController = new AbortController();
   let conversationId = newConversationId();
+  const tabName = window.name || (window.name = `openquant-chat:${newConversationId()}`);
   let releaseConversation;
   const chartFrames = new WeakMap();
   const narrowChartViewport = matchMedia("(max-width: 550px)");
@@ -149,7 +150,7 @@
     if (!identity) return;
     try {
       const snapshot = {
-        identity, conversationId, history, lastClarification, lastStrategyView, lastScheduledTask,
+        identity, tabName, conversationId, history, lastClarification, lastStrategyView, lastScheduledTask,
         lastInstrument, lastInstrumentAmbiguous, turns: transcript.slice(-transcriptLimit),
       };
       let data = JSON.stringify(snapshot);
@@ -182,13 +183,20 @@
   }
 
   window.addEventListener("pagehide", () => releaseConversation?.());
+  window.addEventListener("pageshow", event => {
+    // The cached document may predate a newer Chat visit in this tab.
+    if (event.persisted) window.location.reload();
+  });
 
   async function resumeConversation(signal) {
     const stored = storedConversation();
-    // Some browsers copy sessionStorage when opening or duplicating a tab.
+    // A new tab can receive a copy of sessionStorage from its opener.
     const reload = performance.getEntriesByType("navigation")[0]?.type === "reload";
-    const candidate = reload && stored?.identity === identity && typeof stored.conversationId === "string" &&
-      conversationIdPattern.test(stored.conversationId) ? stored.conversationId : null;
+    const belongsToTab = stored?.tabName === tabName ||
+      (stored?.tabName == null && (reload || !window.opener));
+    const candidate = belongsToTab && stored?.identity === identity &&
+      typeof stored.conversationId === "string" && conversationIdPattern.test(stored.conversationId)
+      ? stored.conversationId : null;
     const resumed = candidate && await claimConversation(candidate, signal);
     if (signal.aborted) return false;
     if (resumed) {
