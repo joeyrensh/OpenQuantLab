@@ -2703,13 +2703,15 @@ def register_mobile_chat(server, session_claims):
                                 reply = ""
                         return clarify(reply, plan.clarification)
                     if continuation and plan.outcome == "respond":
-                        unsafe_preset = any(isinstance(action, AnalysisPresetIntent) for action in plan.actions) and (
+                        has_preset = any(isinstance(action, AnalysisPresetIntent) for action in plan.actions)
+                        explicit_preset = has_preset and explicit_preset_request(text, analysis_presets)
+                        unsafe_preset = has_preset and not explicit_preset and (
                             (pending_analysis and isinstance(pending_analysis.action, StrategyResearchIntent))
                             or not explicit_preset_request(continuation.request, analysis_presets)
                         )
                         switched_goal = pending_analysis and plan.actions and not any(
                             isinstance(action, type(pending_analysis.action)) for action in plan.actions
-                        )
+                        ) and not explicit_preset
                         if unsafe_preset or switched_goal:
                             if remaining > 1:
                                 goal = pending_analysis.action.intent if pending_analysis else "strategy_research"

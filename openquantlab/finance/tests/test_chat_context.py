@@ -246,6 +246,40 @@ class ConversationContextTest(TestCase):
         self.assertNotIn("preset", confirmation)
         self.assertIn(initial, confirmation["prompt"])
 
+    def test_explicit_preset_can_complete_pending_research_clarification(self):
+        names = list(NAMED_HOLDINGS.values())
+        self.planner.return_value = plan(*[
+            {"intent": "instrument_search", "market": "cn", "query": name, "kind": None, "limit": None}
+            for name in names
+        ])
+        self.message("查询" + "、".join(names) + "的A股代码",
+                     conversation_id=CONVERSATION, tab_scoped=True)
+
+        self.planner.return_value = plan(
+            outcome="clarify", reply="请确认要分析的股票组和分析方式。",
+            clarification={"missing": "scope", "strategy": None, "action": research()},
+        )
+        self.message("所以我可以对两组股票执行分析，是吗",
+                     conversation_id=CONVERSATION, tab_scoped=True)
+
+        async def select_preset(_emit, _round, *args, **kwargs):
+            return plan(
+                preset("instruments", number=1, instrument_set_ref=kwargs["instrument_set"]["id"])
+                | {"view": "cn", "preset": None},
+                clarification_id=kwargs["pending_clarification"]["id"],
+            )
+
+        self.planner.side_effect = select_preset
+        planner_calls = self.planner.await_count
+        with patch.object(chat, "resolve_analysis_list", return_value=("cn", list(NAMED_HOLDINGS))):
+            result = self.message("对第2组执行内置分析第一项",
+                                  conversation_id=CONVERSATION, tab_scoped=True)
+
+        self.assertIn("confirmation", result)
+        self.assertEqual(self.planner.await_count - planner_calls, 1)
+        self.assertEqual(result["confirmation"]["preset"], PRESET["label"])
+        self.assertEqual(result["confirmation"]["symbols"], list(NAMED_HOLDINGS))
+
     def test_market_alias_supplies_view_for_original_dynamic_portfolio_goal(self):
         initial = "看看动态组合里有没有估值偏低、值得研究的标的"
         self.planner.side_effect = [plan(outcome="clarify", reply="请补充市场。"), plan(research())]
