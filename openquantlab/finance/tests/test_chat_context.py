@@ -372,6 +372,19 @@ class ConversationContextTest(TestCase):
         self.planner.assert_awaited_once()
         self.whole_page.assert_not_called()
 
+    def test_prior_named_group_can_be_selected_without_repeating_its_size(self):
+        names = list(NAMED_HOLDINGS.values())
+        earlier = "请分析以下A股：" + "、".join(names)
+        self.planner.return_value = plan(
+            preset("instruments", number=1) | {"view": "cn", "preset": None, "symbols": names},
+        )
+        with patch.object(chat, "resolve_analysis_list", return_value=("cn", list(NAMED_HOLDINGS))):
+            card = self.message("对第1组进行内置第一项分析", history=[earlier])["confirmation"]
+
+        self.assertEqual(card["preset"], PRESET["label"])
+        self.assertEqual(card["symbols"], list(NAMED_HOLDINGS))
+        self.assertEqual(card["symbol_count"], len(names))
+
     def test_referenced_stocks_cannot_be_pieced_together_or_expanded(self):
         names = list(NAMED_HOLDINGS.values())
         self.planner.return_value = plan(research("cn") | {"symbols": names, "year_return": True})

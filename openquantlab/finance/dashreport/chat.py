@@ -1351,6 +1351,17 @@ def referenced_list_count(text):
     return int(match.group(1) or match.group(2)) if match else None
 
 
+def references_prior_instrument_list(text):
+    return bool(re.search(
+        r"第\s*[一二三四五六七八九十百\d]+\s*组"
+        r"|(?:上述|以上|上面|前述|刚才|之前|先前|这些|这组|这批|这几|这两|这三|这四|该组|此组|它们)"
+        r".{0,12}(?:股票|标的|证券|公司|名单|列表|组合|组)"
+        r"|\b(?:the\s+)?(?:above|previous|preceding|first|second|third|\d+(?:st|nd|rd|th))"
+        r"\s+(?:stocks|instruments|tickers|list|group)\b",
+        normalize("NFKC", text), re.IGNORECASE,
+    ))
+
+
 def resolve_analysis_list(terms, market):
     if market:
         return market, FileInfo.resolve_analysis_symbols(market, terms)
@@ -1422,8 +1433,10 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             return intent.view or instrument_set.market, list(instrument_set.symbols), instrument_set.industry_source
         turns = continuation.turns(text) if continuation else (text,)
         if not all(any(mentions(turn, term, whole_symbol=True) for turn in turns) for term in intent.symbols):
-            if count != len(intent.symbols):
+            if count is not None and count != len(intent.symbols):
                 raise InvalidQueryPlan("Quote each instrument separately from the user's request, or use the verified instrument_set ID.")
+            if count is None and not references_prior_instrument_list(text):
+                raise InvalidQueryPlan("Refer to the prior named list or use its verified instrument_set ID.")
             if instrument_set and len(instrument_set.symbols) == count:
                 try:
                     proposed = await asyncio.to_thread(FileInfo.resolve_analysis_symbols, instrument_set.market, intent.symbols)
