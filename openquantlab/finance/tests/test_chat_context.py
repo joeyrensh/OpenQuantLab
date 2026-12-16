@@ -320,6 +320,63 @@ class ConversationContextTest(TestCase):
         self.assertEqual(card["view"], "cn")
         self.whole_page.assert_not_called()
 
+    def test_referenced_five_stocks_keep_the_list_and_analysis_goal(self):
+        stocks = {"SH600600": "青岛啤酒", "SH601888": "中国中免", "SZ000568": "泸州老窖",
+                  "SH600309": "万华化学", "SH688169": "石头科技"}
+        names = list(stocks.values())
+        question = "对比上述5只股票，结合基本面和近1年走势，选出最佳投资价值股"
+        earlier = "A股名单为" + "、".join(names)
+        self.planner.return_value = plan(research() | {"symbols": names, "year_return": True})
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=(stocks, "20261215")):
+            card = self.message(question, history=[earlier])["confirmation"]
+
+        self.assertEqual(card["view"], "cn")
+        self.assertEqual(card["symbols"], list(stocks))
+        self.assertEqual(card["symbol_count"], 5)
+        self.assertEqual(card["prompt"], question)
+        self.assertTrue(card["year_return"])
+        self.planner.assert_awaited_once()
+        self.whole_page.assert_not_called()
+
+    def test_referenced_stocks_cannot_be_pieced_together_or_expanded(self):
+        names = list(NAMED_HOLDINGS.values())
+        self.planner.return_value = plan(research("cn") | {"symbols": names, "year_return": True})
+        for question, history in (
+            ("对比上述3只股票的近1年走势", [names[0], "、".join(names[1:])]),
+            ("对比上述2只股票的近1年走势", ["、".join(names)]),
+            ("分析平安银行的基本面", ["、".join(names)]),
+        ):
+            with self.subTest(question=question):
+                result = self.message(question, history=history)
+                self.assertTrue(result["clarification"])
+                self.assertNotIn("confirmation", result)
+
+    def test_names_expanded_from_previous_lookup_match_the_verified_codes(self):
+        names = list(NAMED_HOLDINGS.values())
+        self.planner.return_value = plan(*[
+            {"intent": "instrument_search", "market": "cn", "query": term, "kind": None, "limit": None}
+            for term in names
+        ])
+        self.message("查询" + "、".join(names) + "的A股代码", conversation_id=CONVERSATION, tab_scoped=True)
+        self.planner.return_value = plan(research() | {"symbols": names, "year_return": True})
+        question = "对比上述3只股票的基本面和近1年走势"
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=(NAMED_HOLDINGS, "20261215")):
+            card = self.message(question, conversation_id=CONVERSATION, tab_scoped=True)["confirmation"]
+        self.assertEqual(card["symbols"], list(NAMED_HOLDINGS))
+        self.assertTrue(card["year_return"])
+
+    def test_referenced_holdings_use_verified_scope_for_rolling_year_research(self):
+        first = "查询美股动态持仓第一只"
+        self.planner.return_value = plan(QUERY)
+        result = self.message(first, conversation_id=CONVERSATION, tab_scoped=True)
+        ref = result["results"][0]["result_ref"]
+        self.planner.return_value = plan(research("us_dynamic") | {"result_ref": ref, "year_return": True})
+        question = "分析上述标的的基本面和近1年走势"
+        card = self.message(question, conversation_id=CONVERSATION, tab_scoped=True)["confirmation"]
+        self.assertEqual(card["prompt"], question)
+        self.assertEqual(card["local_data_count"], 1)
+        self.whole_page.assert_not_called()
+
     def test_named_preset_binds_a_direct_list(self):
         terms = list(NAMED_HOLDINGS.values())
         self.planner.return_value = plan(preset("instruments") | {"view": "cn", "symbols": terms})

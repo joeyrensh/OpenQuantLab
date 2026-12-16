@@ -1342,6 +1342,15 @@ def _view_schedule_task(view):
     return STRATEGY_TASK_BY_MARKET.get(view.split("_", 1)[0]) if view else None
 
 
+def referenced_list_count(text):
+    match = re.search(
+        r"(?:上述|以上|上面|前述|刚才)的?\s*(\d{1,3})\s*[只支个]\s*(?:股票|标的|证券)"
+        r"|\b(?:the above|the preceding)\s+(\d{1,3})\s+(?:stocks|instruments|tickers)\b",
+        normalize("NFKC", text), re.IGNORECASE,
+    )
+    return int(match.group(1) or match.group(2)) if match else None
+
+
 def resolve_analysis_list(terms, market):
     if market:
         return market, FileInfo.resolve_analysis_symbols(market, terms)
@@ -1396,25 +1405,44 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             ask("计划中的市场与当前请求不一致。请确认 A 股或美股。",
                 "The planned market conflicts with the request. Confirm A-shares or US equities.")
 
-    def analysis_instruments(intent):
+    async def analysis_instruments(intent):
         """Ground literal terms in the request or resolve a server-owned lookup list."""
         if not (intent.symbols or intent.instrument_set_ref):
-            return intent.view, None
+            return intent.view, None, None
         if intent.symbol or intent.result_ref or (intent.symbols and intent.instrument_set_ref):
             raise InvalidQueryPlan("Choose only one analysis scope: an instrument list, one symbol, or filtered holdings.")
+        count = referenced_list_count(text)
         if intent.instrument_set_ref:
             if not instrument_set or intent.instrument_set_ref != instrument_set.id:
                 raise InvalidQueryPlan("This instrument list is unavailable. Use the active instrument_set ID or ask for the names or codes.")
+            if count is not None and len(instrument_set.symbols) != count:
+                raise InvalidQueryPlan("The verified list has a different number of instruments than the user requested.")
             if intent.view and intent.view.split("_", 1)[0] != instrument_set.market:
                 raise InvalidQueryPlan("Keep the market of the verified instrument list.")
-            return intent.view or instrument_set.market, list(instrument_set.symbols)
+            return intent.view or instrument_set.market, list(instrument_set.symbols), instrument_set.industry_source
         turns = continuation.turns(text) if continuation else (text,)
-        if any(not any(mentions(turn, term, whole_symbol=True) for turn in turns) for term in intent.symbols):
-            raise InvalidQueryPlan("Quote each instrument separately from the user's request, or use the verified instrument_set ID.")
+        if not all(any(mentions(turn, term, whole_symbol=True) for turn in turns) for term in intent.symbols):
+            if count != len(intent.symbols):
+                raise InvalidQueryPlan("Quote each instrument separately from the user's request, or use the verified instrument_set ID.")
+            if instrument_set and len(instrument_set.symbols) == count:
+                try:
+                    proposed = await asyncio.to_thread(FileInfo.resolve_analysis_symbols, instrument_set.market, intent.symbols)
+                except ValueError:
+                    proposed = []
+                if set(proposed) == set(instrument_set.symbols):
+                    if intent.view and intent.view.split("_", 1)[0] != instrument_set.market:
+                        raise InvalidQueryPlan("Keep the market of the verified instrument list.")
+                    return intent.view or instrument_set.market, list(instrument_set.symbols), instrument_set.industry_source
+            earlier = next((turn for turn in reversed(history) if all(
+                mentions(turn, term, whole_symbol=True) for term in intent.symbols
+            )), None)
+            if not earlier:
+                raise InvalidQueryPlan("Use a verified list or quote the entire referenced list from one earlier user message.")
+            turns = (*turns, earlier)
         markets = dimensions("\n".join(turns), MARKET_ALIASES)
         if len(markets) > 1:
             ask("请确认这组标的属于同一个市场。", "Confirm the single market for this instrument list.")
-        return intent.view or next(iter(markets), None), intent.symbols
+        return intent.view or next(iter(markets), None), intent.symbols, None
 
     def selected_page(intent):
         markets = dimensions(text, MARKET_ALIASES)
@@ -1653,7 +1681,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             selected = next(item for item in presets if item["value"] == preset)
             if intent.symbol and not selected.get("requires_symbol") and intent.scope != "result_ref":
                 raise InvalidQueryPlan("For a portfolio preset on a named stock, use the explicit instrument list scope.")
-            view, symbols = analysis_instruments(intent)
+            view, symbols, industry_source = await analysis_instruments(intent)
             result_ref = intent.result_ref
             if (intent.scope == "instruments") != bool(symbols):
                 raise InvalidQueryPlan("Use scope=instruments with the exact named list or its verified instrument_set ID.")
@@ -1674,7 +1702,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if symbols:
                 arguments["symbols"] = symbols
             calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=intent.scope, result_ref=result_ref,
-                                     industry_source=instrument_set.industry_source if intent.instrument_set_ref else None))
+                                     industry_source=industry_source))
             continue
 
         if isinstance(intent, InstrumentSearchIntent):
@@ -1784,9 +1812,9 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                     calls.append(chart)
             continue
 
-        filtered_research, symbols = None, None
+        filtered_research, symbols, industry_source = None, None, None
         if isinstance(intent, StrategyResearchIntent):
-            view_id, symbols = analysis_instruments(intent)
+            view_id, symbols, industry_source = await analysis_instruments(intent)
             if symbols and intent.steps is not None:
                 raise InvalidQueryPlan("Use the verified instrument list without holdings query steps.")
             if view_id != intent.view:
@@ -1795,8 +1823,11 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             filtered_research = (filtered_results or {}).get(intent.result_ref)
             if not filtered_research or intent.view not in (None, filtered_research.query.view):
                 raise InvalidQueryPlan("Choose an exact filtered_results ID from the requested strategy page.")
-            if intent.steps is not None or intent.year_return:
-                raise InvalidQueryPlan("Use either result_ref or local steps and rolling-year options for this analysis.")
+            if intent.steps is not None:
+                raise InvalidQueryPlan("Use either result_ref or local steps for this analysis.")
+            count = referenced_list_count(text)
+            if count is not None and filtered_research.total != count:
+                raise InvalidQueryPlan("The verified holdings result has a different number of rows than requested.")
             intent = intent.model_copy(update={"view": filtered_research.query.view})
         if isinstance(intent, ComposedQueryIntent):
             view = selected_page(intent)
@@ -1890,7 +1921,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             scope = "instruments" if symbols else "result_ref" if filtered_research else None
             calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=scope,
                                      result_ref=intent.result_ref,
-                                     industry_source=instrument_set.industry_source if intent.instrument_set_ref else None))
+                                     industry_source=industry_source))
             continue
         if intent.table is None:
             ask("要看哪张表？例如持仓明细、减仓明细或行业明细。",
@@ -2016,6 +2047,11 @@ def register_mobile_chat(server, session_claims):
                     market, symbols = await asyncio.to_thread(resolve_analysis_list, terms, market)
                 except ValueError as exc:
                     raise ClarificationNeeded(str(exc)) from None
+                count = referenced_list_count(message.text)
+                if count is not None and len(symbols) != count:
+                    raise ClarificationNeeded("核验后的标的数量和引用的名单不一致，请确认完整名单。"
+                                              if re.search(r"[\u3400-\u9fff]", message.text)
+                                              else "The verified instrument count differs from the referenced list.")
                 arguments["symbols"] = symbols
             if view == "backtest":
                 run_id = arguments.get("run_id")
