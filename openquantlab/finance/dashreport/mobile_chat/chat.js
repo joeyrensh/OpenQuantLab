@@ -475,6 +475,35 @@
     }
   }
 
+  function showIndustrySource(parent, data) {
+    if (!data) return;
+    const {industry, classification, as_of, complete} = data;
+    const labels = [
+      industry?.name, industry?.code, industry?.level ? `Level ${industry.level}` : null,
+      industry?.parent, classification, as_of ? `Constituents as of ${as_of}` : "Constituent date unavailable",
+      complete === false ? "Incomplete list" : null,
+    ].filter(Boolean);
+    const caption = node("p", labels.join(" · "), parent);
+    caption.className = "query-table-caption";
+    for (const entry of data.sources || [data]) {
+      const label = data.sources ? entry.industry?.name || "Source"
+        : entry.source === "online" ? "Online source" : "Local market mapping";
+      caption.append(" · ");
+      let url;
+      try {
+        url = new URL(entry.source_url);
+      } catch {}
+      if (url?.protocol === "https:" && !url.username && !url.password) {
+        const link = node("a", label, caption);
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+      } else {
+        caption.append(label);
+      }
+    }
+  }
+
   function showPagedTable(parent, tool, initial, pagination) {
     const source = ["search_instruments", "query_strategy_data"].includes(tool) ? node("p", undefined, parent) : null;
     if (source) source.className = "query-table-caption";
@@ -483,7 +512,9 @@
 
     function render() {
       content.replaceChildren();
-      if (tool === "search_instruments") {
+      if (tool === "get_industry_constituents") {
+        showIndustrySource(content, data);
+      } else if (tool === "search_instruments") {
         source.textContent = data.as_of ? `“${data.query}” · Market data as of ${data.as_of}`
           : "No local market data are available.";
         if (!data.as_of) return;
@@ -619,6 +650,12 @@
     if (tool === "search_instruments") {
       const market = data.market === "cn" ? "A-share" : "US";
       const parent = card(`${market} ${data.kind === "etf" ? "ETF" : "instrument"} matches`, false, container);
+      showPagedTable(parent, tool, data, pagination);
+      return;
+    }
+    if (tool === "get_industry_constituents") {
+      const market = data.market === "cn" ? "A-share" : "US";
+      const parent = card(`${market} industry constituents`, false, container);
       showPagedTable(parent, tool, data, pagination);
       return;
     }
@@ -1382,8 +1419,11 @@
     } else if (isBacktest) {
       table(parent, ["Backtest parameters", "Value"], [
         ["Market", preview.market === "us" ? "US" : "A-shares"],
-        ["Symbols", preview.symbols.join(", ")], ["Date", preview.trade_date],
+        ["Symbols", preview.symbols.join(", ")],
+        ...(preview.industry_source ? [["Instruments", preview.symbols.length]] : []),
+        ["Date", preview.trade_date],
       ]);
+      showIndustrySource(parent, preview.industry_source);
       if (preview.parameter_overrides) details(parent, "Run-only overrides", preview.parameter_overrides);
       node("p", "Returns, drawdown, and trade charts will appear when the backtest finishes.", parent);
     } else if (isAnalysis) {
@@ -1399,6 +1439,7 @@
         ["Run ID", preview.run_id],
       ].filter(([, value]) => value);
       table(parent, ["Analysis parameters", "Value"], rows);
+      showIndustrySource(parent, preview.industry_source);
     } else {
       editor = cronForm(preview, parent);
     }

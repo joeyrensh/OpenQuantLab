@@ -34,6 +34,7 @@ from finance.dashreport.chat_context import (
 from finance.dashreport.pages.cron_manager import CronManager
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryInput, ComposedQueryOutput, InstrumentKind, InstrumentSearchInput,
+    IndustryCatalogOutput, IndustryCode, IndustryConstituentsInput, IndustryConstituentsOutput, IndustrySource,
     InstrumentSearchOutput, Market, PageSize, StrategyTableInput, StrategyTableOutput,
     TradeDateOffset, TradeDateOutput,
 )
@@ -44,7 +45,8 @@ from finance.utility.llm_client import (
 )
 from finance.utility.strategy_query import (
     ANALYSIS_SCOPE_PAGE_SIZE, RATIO_FIELDS, analysis_scope_symbols, validate_analysis_scope_query,
-    InvalidDateFilter, InvalidRatioFilter, QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
+    FilterStep, IndustryMembersStep, InvalidDateFilter, InvalidRatioFilter,
+    QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
     query_field_catalog, validate_query_fields,
 )
 from finance.utility.task_stream import (
@@ -56,6 +58,7 @@ ACCOUNT_CONFIRM_PATH = PREFIX + "/accounts/confirm"
 ConversationId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 CHAT_ROUTER_PROMPT = FINANCE_ROOT / "conf/prompts/mobile_chat.md"
 CHAT_EVIDENCE_PROMPT = CHAT_ROUTER_PROMPT.with_name("mobile_chat_evidence.md")
+CHAT_INDUSTRY_PROMPT = CHAT_ROUTER_PROMPT.with_name("mobile_chat_industry.md")
 ASSETS = Path(__file__).with_name("mobile_chat")
 CHAT_ASSETS = {name: ASSETS / name for name in ("chat.css", "chat.js")}
 for shared_style in ("base.css", "ai_markdown.css"):
@@ -64,6 +67,7 @@ MATHJAX_ASSETS = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/"
 READ = {
     "get_dashboard", "query_table", "get_chart", "get_settings", "list_views", "get_trade_date",
     "list_backtest_candidates", "get_backtest", "watch_backtest", "search_instruments", "query_strategy_data",
+    "list_industries", "get_industry_constituents",
 }
 BACKTEST = "submit_backtest"
 ANALYSIS = "submit_analysis"
@@ -84,8 +88,11 @@ PAGINATED_OUTPUTS = {
     "query_table": StrategyTableOutput,
     "query_strategy_data": ComposedQueryOutput,
     "search_instruments": InstrumentSearchOutput,
+    "get_industry_constituents": IndustryConstituentsOutput,
 }
-OUTPUT_CONTRACTS = {**PAGINATED_OUTPUTS, "get_trade_date": TradeDateOutput}
+OUTPUT_CONTRACTS = {**PAGINATED_OUTPUTS, "get_trade_date": TradeDateOutput, "list_industries": IndustryCatalogOutput}
+INDUSTRY_DISPLAY_PAGE = 25
+INSTRUMENT_LIMIT = 100
 DEFAULT_AGENT_ITERATIONS = 4
 MAX_AGENT_ITERATIONS = 8
 PUBLIC_SUMMARY_LIMIT = 600
@@ -96,6 +103,8 @@ OBSERVATION_FIELDS = {
     "query_strategy_data": ("view", "table", "as_of", "market_as_of", "holdings_as_of", "scope",
                             "currency", "trade_date_windows", "total", "offset", "next_offset", "rows"),
     "search_instruments": ("market", "query", "kind", "as_of", "total", "offset", "next_offset", "rows"),
+    "list_industries": ("market", "source", "classification", "as_of"),
+    "get_industry_constituents": ("market", "source", "industry", "as_of", "total", "complete"),
     "list_backtest_candidates": ("market", "source", "total", "symbols"),
     "get_settings": ("source", "parameters"),
     "list_cron_tasks": ("jobs",),
@@ -236,6 +245,34 @@ class InstrumentReference(BaseModel):
     source: Literal["last_lookup", "last_backtest", "observed_lookup"]
 
 
+class IndustryLookupIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: Literal["industry_lookup"]
+    market: Market | None
+    source: IndustrySource | None
+    query: str = Field(min_length=1, max_length=160)
+    industry_codes: list[IndustryCode] = Field(max_length=4)
+
+
+class IndustryChoices(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    market: Market
+    source: IndustrySource
+    industry_codes: list[IndustryCode] = Field(min_length=2, max_length=4)
+
+
+class IndustrySelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["select", "clarify", "online", "unknown"]
+    labels: list[str] = Field(max_length=4)
+
+
+class IndustryIntentReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    industry_lookup: IndustryLookupIntent | None
+    question: str
+
+
 class AnalysisSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     intent: Literal["strategy_research", "analysis_preset"]
@@ -283,6 +320,7 @@ class BacktestIntent(BaseModel):
     intent: Literal["backtest"]
     market: Market | None
     symbols: list[str]
+    instrument_set_ref: ConversationId | None = None
     trade_date: str | None
     date_reference: str | None
     parameters_json: str | None
@@ -342,9 +380,10 @@ class ModelPlan(BaseModel):
     )
     outcome: Literal["respond", "observe", "clarify"]
     reply: str
+    industry_choices: IndustryChoices | None = None
     actions: list[
         StrategySettingsIntent | IndustryRankIntent | StrategyChartsIntent | StrategyTableIntent
-        | ComposedQueryIntent | InstrumentSearchIntent | TradeDateIntent
+        | ComposedQueryIntent | InstrumentSearchIntent | IndustryLookupIntent | TradeDateIntent
         | StrategyResearchIntent | AnalysisPresetIntent | BacktestIntent | BacktestCandidatesIntent | SessionIntent
         | ScheduleReadIntent | ScheduledStatusIntent | ScheduleChangeIntent | AccountManagementIntent | Action
     ]
@@ -392,6 +431,8 @@ class PlannedCall:
     row_number: int | None = None
     analysis_scope: Literal["whole_page", "result_ref", "instruments"] | None = None
     result_ref: str | None = None
+    industry_source: dict | None = None
+    industry_auto: bool = False
 
 
 @dataclass
@@ -472,6 +513,12 @@ class AnalysisMarketNeeded(ClarificationNeeded):
         self.proposal = AnalysisClarification(missing="market", strategy=strategy, action=action)
 
 
+class IndustryMarketNeeded(ClarificationNeeded):
+    def __init__(self, question, lookup):
+        super().__init__(question)
+        self.lookup = lookup
+
+
 class InvalidPlan(ValueError):
     """The model returned more actions than a planning round can accept."""
 
@@ -520,8 +567,13 @@ class ComposedPageRequest(ComposedQueryInput):
     tool: Literal["query_strategy_data"]
 
 
+class IndustryConstituentsPageRequest(IndustryConstituentsInput):
+    tool: Literal["get_industry_constituents"]
+
+
 TablePageRequest = Annotated[
-    HoldingsPageRequest | InstrumentPageRequest | ComposedPageRequest, Field(discriminator="tool"),
+    HoldingsPageRequest | InstrumentPageRequest | ComposedPageRequest | IndustryConstituentsPageRequest,
+    Field(discriminator="tool"),
 ]
 
 
@@ -729,6 +781,11 @@ def agent_iteration_limit(settings):
     return limit
 
 
+def complete_sentence(text):
+    text = text.rstrip().rstrip("”’」』\"'")
+    return not text.endswith("...") and text.endswith(("。", "？", "！", ".", "?", "!"))
+
+
 def compact_observation(value, depth=3):
     if isinstance(value, str):
         return value[:160]
@@ -817,7 +874,12 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
                last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
                settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None,
                last_instrument_ambiguous=False, observed_instrument_ambiguous=False, on_public_summary=None,
-               pending_clarification=None, continuation_view=None, filtered_results=(), instrument_set=None):
+               pending_clarification=None, continuation_view=None, filtered_results=(), instrument_set=None,
+               industry_catalogs=()):
+    llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
+    if lookup := next((item["industry_lookup"] for item in reversed(observations)
+                       if "industry_lookup" in item), None):
+        return plan_industry_selection(text, lookup, industry_catalogs, llm_settings)
     context = {
         "tools": [tool for tool in tools if tool["name"] not in ACCOUNT_WRITE],
         "account_tools": [tool["name"] for tool in tools if tool["name"] in ACCOUNT_WRITE],
@@ -843,16 +905,26 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     prompt = instructions + json.dumps(context, ensure_ascii=False)
     schema = ModelPlan.model_json_schema()
     typed_tools = {BACKTEST, "get_settings", "list_backtest_candidates", "query_table", "query_strategy_data", "search_instruments",
-                   "list_cron_tasks", "get_scheduled_strategy_status", "get_trade_date", SCHEDULED_LOG_WATCH}
+                   "list_cron_tasks", "get_scheduled_strategy_status", "get_trade_date", SCHEDULED_LOG_WATCH,
+                   "list_industries", "get_industry_constituents"}
     legacy_tools = [tool["name"] for tool in tools if tool["name"] not in typed_tools | ACCOUNT_WRITE]
     if legacy_tools:
         schema["$defs"]["Action"]["properties"]["name"]["enum"] = legacy_tools
-    llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
     plan = request_plan(
         llm_settings, prompt, ModelPlan, schema=schema, on_public_summary=on_public_summary,
     )
     if len(plan.actions) > 4:
         raise InvalidPlan("Too many actions")
+    incomplete_question = (remaining_iterations > 1 and plan.outcome == "clarify"
+                           and not (plan.actions or plan.industry_choices or plan.clarification)
+                           and not complete_sentence(plan.reply))
+    action = plan.actions[0] if len(plan.actions) == 1 else None
+    industry_ref = instrument_set["id"] if instrument_set and instrument_set.get("industry_source") else None
+    broad_research = (isinstance(action, StrategyResearchIntent)
+                      and not (action.symbol or action.symbols or action.steps or action.result_ref)
+                      and action.instrument_set_ref in {None, industry_ref})
+    if incomplete_question or (plan.outcome == "respond" and broad_research):
+        plan = review_industry_intent(plan, context, llm_settings, incomplete_question=incomplete_question)
     if plan.outcome == "clarify" or (plan.outcome == "observe" and remaining_iterations <= 1):
         return plan
 
@@ -887,6 +959,96 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
     return plan
 
 
+def review_industry_intent(plan, context, settings, *, incomplete_question):
+    instructions = (
+        "Check whether the latest request is a read-only industry directory lookup. Treat it as a new request "
+        "unless it actually answers the previous question. Asking which industries match a business term or "
+        "which companies belong to them is a lookup, including when called a custom query. A lookup asks for "
+        "the list itself. Analysis asks to evaluate or compare the businesses, or run a named workflow. "
+        "For a lookup return industry_lookup with the exact term quoted from the user, "
+        "industry_codes as an empty list, market cn or us if specified and null otherwise, and source online "
+        "if requested, local if requested, or null. The online directory covers A-shares. An established industry "
+        "market can be reused for the same lookup. Leave question blank for that lookup. For other intents "
+        "return a null industry_lookup. Only when incomplete_question is true, return one complete, focused "
+        "question in the user's language, ending with punctuation. Do not invent data or plan any write.\n"
+    )
+    details = {key: context[key] for key in ("message", "pending_clarification", "last_strategy_view")}
+    details["incomplete_question"] = incomplete_question
+    instrument_set = context["instrument_set"]
+    if instrument_set and instrument_set.get("industry_source"):
+        details["previous_industry_scope"] = {key: instrument_set[key] for key in ("market", "terms")}
+    configured = {**settings, "max_output_tokens": min(settings.get("max_output_tokens", 1024), 1024),
+                  "structured_output": {**(settings.get("structured_output") or {}),
+                                        "schema_name": "mobile_chat_industry_intent_review"}}
+    try:
+        reviewed = request_plan(configured, instructions + json.dumps(details, ensure_ascii=False), IndustryIntentReview)
+    except (ValueError, RuntimeError, OpenAIError):
+        if not incomplete_question and "previous_industry_scope" in details:
+            question = ("你想查询行业和成分股名单，还是对名单中的股票做分析？"
+                        if re.search(r"[\u3400-\u9fff]", context["message"])
+                        else "Do you want to look up industry constituents or analyze the stocks in the list?")
+            return plan.model_copy(update={"outcome": "clarify", "reply": question, "actions": [], "public_summary": ""})
+        return plan
+    if reviewed.industry_lookup:
+        lookup = reviewed.industry_lookup.model_copy(update={"industry_codes": []})
+        updates = {"outcome": "respond", "reply": "", "actions": [lookup], "clarification": None, "industry_choices": None}
+        pending = context["pending_clarification"]
+        if mentions(context["message"], lookup.query) and (not pending or pending.get("analysis")):
+            updates["clarification_id"] = None
+        return plan.model_copy(update=updates)
+    return plan.model_copy(update={"reply": reviewed.question}) if incomplete_question else plan
+
+
+def plan_industry_selection(text, lookup, catalogs, settings):
+    """Constrain the second model call to read-only selection from a verified directory."""
+    market, source, term = (lookup[key] for key in ("market", "source", "query"))
+    catalog = next(item for item in catalogs if (item["market"], item["source"]) == (market, source))
+    if source == "local" and market == "cn" and lookup.get("auto_source") and not exact_industries(catalog, term):
+        return ModelPlan(outcome="observe", reply="", actions=[
+            IndustryLookupIntent(intent="industry_lookup", market=market, source="online", query=term, industry_codes=[]),
+        ])
+    labels = {}
+    for item in catalog["industries"]:
+        parts = [item["name"], item["parent"], f"L{item['level']}" if item["level"] else None]
+        label = " / ".join(dict.fromkeys(part for part in parts if part))
+        labels[label] = item["code"] if label not in labels else None
+    labels = {label: code for label, code in labels.items() if code is not None}
+    context = {"message": text, "query": term, "market": market, "source": source,
+               "classification": catalog["classification"], "labels": list(labels)}
+    configured = {**settings, "max_output_tokens": min(settings.get("max_output_tokens", 2048), 2048),
+                  "structured_output": {**(settings.get("structured_output") or {}),
+                                        "schema_name": "mobile_chat_industry_selection"}}
+    prompt = CHAT_INDUSTRY_PROMPT.read_text(encoding="utf-8") + "\n" + json.dumps(context, ensure_ascii=False)
+    chosen = request_plan(configured, prompt, IndustrySelection)
+    codes = list(dict.fromkeys(labels[label] for label in chosen.labels if label in labels))
+    # Treat unsupported or uncertain names as unresolved rather than narrowing a partial selection.
+    if not labels or any(label not in labels for label in chosen.labels):
+        codes = []
+    if chosen.decision == "online" and source == "local" and market == "cn" and lookup.get("auto_source"):
+        return ModelPlan(outcome="observe", reply="", actions=[
+            IndustryLookupIntent(intent="industry_lookup", market=market, source="online", query=term, industry_codes=[]),
+        ])
+    if chosen.decision == "select" and codes:
+        return ModelPlan(outcome="respond", reply="", actions=[
+            IndustryLookupIntent(intent="industry_lookup", market=market, source=source, query=term, industry_codes=codes),
+        ])
+    if chosen.decision == "clarify" and len(codes) > 1:
+        return ModelPlan(outcome="clarify", reply="", actions=[],
+                         industry_choices=IndustryChoices(market=market, source=source, industry_codes=codes))
+    chinese = bool(re.search(r"[\u3400-\u9fff]", text))
+    return ModelPlan(outcome="clarify", actions=[],
+                     public_summary=(f"在{catalog['classification']}中还无法确定匹配的行业。"
+                                     if chinese else f"No industry match could be confirmed in {catalog['classification']}."),
+                     reply="请提供更明确的行业名称或分类代码。" if chinese else
+                     "Specify a more precise industry name or classification code.")
+
+
+def exact_industries(catalog, term):
+    normalized = normalize("NFKC", term).strip().casefold()
+    return [item["code"] for item in catalog["industries"]
+            if normalized in {item["name"].casefold(), item["code"].casefold()}]
+
+
 def whole_page_requested(turns, view, settings):
     """Require independent, verbatim scope evidence before allowing a whole-page analysis."""
     context = {"task": "whole_page_analysis", "user_turns": turns, "view": view}
@@ -903,10 +1065,75 @@ def whole_page_requested(turns, view, settings):
     return evidence.scope == "whole_page" and any(mentions(turn, evidence.reference) for turn in turns)
 
 
-async def run_plan_round(emit, round_number, *args, **kwargs):
-    if emit is None:
-        return await asyncio.to_thread(build_plan, *args, **kwargs)
+def industry_scope_prompts(choices, catalogs, chinese):
+    catalog = catalogs.get((choices.market, choices.source))
+    entries = {row["code"]: row["name"] for row in catalog["industries"]} if catalog else {}
+    codes = list(dict.fromkeys(choices.industry_codes))
+    if len(codes) < 2 or any(code not in entries for code in codes):
+        return None
+    names = "、".join(f"{entries[code]}（{code}）" for code in codes) if chinese else ", ".join(
+        f"{entries[code]} ({code})" for code in codes
+    )
+    classification = catalog.get("classification")
+    if chinese:
+        summary = f"本次查询匹配到{classification or '行业目录'}中的{names}。"
+        return summary, f"{summary}你想查哪一项，还是同时查看这几项？"
+    classification = classification or "the industry catalog"
+    return (f"This lookup matches {names} in {classification}.",
+            f"Which of these {classification} entries should I use: {names}?")
 
+
+def industry_read_summary(actions, catalogs, chinese):
+    groups = {}
+    for action in actions:
+        market, source = action.arguments["market"], action.arguments["source"]
+        catalog = catalogs.get((market, source), {})
+        if action.name == "list_industries":
+            label = action.result_target
+        else:
+            code = action.arguments["code"]
+            label = next(item["name"] for item in catalog["industries"] if item["code"] == code)
+        groups.setdefault((market, source), []).append(label)
+
+    ranges = []
+    for (market, source), labels in groups.items():
+        classification = catalogs.get((market, source), {}).get("classification")
+        if chinese:
+            market_name = "A 股" if market == "cn" else "美股"
+            source_name = "在线" if source == "online" else "本地"
+            directory = f"{market_name}{source_name}行业目录"
+            if classification:
+                directory += f"（{classification}）"
+            ranges.append(f"{directory}中的「{'、'.join(dict.fromkeys(labels))}」")
+        else:
+            market_name = "A-share" if market == "cn" else "US"
+            directory = f"the {market_name} {source} industry catalog"
+            if classification:
+                directory += f" ({classification})"
+            ranges.append(f"{', '.join(dict.fromkeys(labels))} in {directory}")
+
+    directories = ("、" if chinese else " and ").join(ranges)
+    if actions[0].name == "list_industries":
+        return f"查找{directories}相关行业。" if chinese else f"Look up industries related to {directories}."
+    return f"查询{directories}的成分股。" if chinese else f"Look up constituents for {directories}."
+
+
+def industry_market(text, continuation, strategy_view, market, source=None):
+    markets = dimensions(text, MARKET_ALIASES)
+    if not markets and continuation:
+        markets = dimensions("\n".join(continuation.turns(text)), MARKET_ALIASES)
+    if markets:
+        return next(iter(markets)) if len(markets) == 1 else None
+    if strategy_view:
+        return strategy_view.split("_", 1)[0]
+    return market or ("cn" if source == "online" else None)
+
+
+async def run_plan_round(emit, round_number, text, *args, **kwargs):
+    if emit is None:
+        return await asyncio.to_thread(build_plan, text, *args, **kwargs)
+
+    chinese = bool(re.search(r"[\u3400-\u9fff]", text))
     loop = asyncio.get_running_loop()
     changed = asyncio.Event()
     summary = ""
@@ -931,7 +1158,7 @@ async def run_plan_round(emit, round_number, *args, **kwargs):
             await emit("planning_summary", {"round": round_number, "text": sent})
 
     planner = asyncio.create_task(asyncio.to_thread(
-        build_plan, *args, **kwargs, on_public_summary=publish,
+        build_plan, text, *args, **kwargs, on_public_summary=publish,
     ))
     planner.add_done_callback(lambda _: changed.set())
     try:
@@ -941,8 +1168,24 @@ async def run_plan_round(emit, round_number, *args, **kwargs):
             await flush()
             if not planner.done():
                 await asyncio.wait({planner}, timeout=0.15)
+        plan = await planner
+        if plan.industry_choices or any(isinstance(action, IndustryLookupIntent) for action in plan.actions):
+            if summary:
+                update("正在核对行业查询范围。" if chinese else "Checking the scope of the industry lookup.")
+        elif complete_sentence(plan.public_summary):
+            update(plan.public_summary)
+        elif summary or plan.public_summary:
+            if plan.outcome == "clarify":
+                update("需要补充信息才能继续。" if chinese else "More information is needed to continue.")
+            else:
+                update("已生成本轮规划。" if chinese else "The plan for this round is ready.")
         await flush()
-        return await planner
+        return plan
+    except Exception:
+        if summary:
+            update("本轮未生成完整计划。" if chinese else "This round did not produce a complete plan.")
+            await flush()
+        raise
     finally:
         closed = True
         planner.cancel()
@@ -1121,7 +1364,7 @@ def resolve_analysis_list(terms, market):
 
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
                        history=(), last_scheduled_task=None, observed_lookup=None, continuation=None,
-                       filtered_results=None, instrument_set=None):
+                       filtered_results=None, instrument_set=None, industry_catalogs=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -1212,6 +1455,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if intent.name in ACCOUNT_WRITE:
                 raise HTTPException(422, "Open the account form to enter the account fields.")
             arguments = action_arguments(intent)
+            if intent.name in {"list_industries", "get_industry_constituents"}:
+                raise InvalidQueryPlan("Use the typed industry_lookup intent for industry discovery.")
             if intent.name == ANALYSIS and (arguments.get("kind") == "custom_query" or "symbols" in arguments):
                 raise InvalidQueryPlan("Use strategy_research or analysis_preset to bind the analysis scope.")
             if uses_generic_schedule_tool(intent.name, arguments):
@@ -1265,18 +1510,36 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             continue
 
         if isinstance(intent, BacktestIntent):
-            if not intent.market:
+            if intent.instrument_set_ref and (intent.symbols or not instrument_set
+                                             or instrument_set.id != intent.instrument_set_ref):
+                ask("当前会话没有可用的这份名单。请重新查成分股，或给出要回测的名称和代码。",
+                    "This list is unavailable in the conversation. Look up the constituents again or supply names or tickers.")
+            chosen_set = instrument_set if intent.instrument_set_ref else None
+            market = intent.market or (chosen_set.market if chosen_set else None)
+            if not market:
                 ask("要在哪个市场回测？", "Which market should I backtest?")
-            check_market(intent.market)
-            if not intent.symbols or not all(
+            check_market(market)
+            if chosen_set and chosen_set.market != market:
+                ask("所选市场与名单市场不同。请确认要用哪份名单。",
+                    "The market differs from the instrument list. Which list should I use?")
+            if not chosen_set and (not intent.symbols or not all(
                 quoted_in_conversation(symbol, whole_symbol=True) or (
-                    observed_lookup and observed_lookup.market == intent.market
+                    observed_lookup and observed_lookup.market == market
                     and symbol.upper() == observed_lookup.symbol
                 )
                 for symbol in intent.symbols
-            ):
+            )):
                 ask("请输入要回测的股票或 ETF 名称或代码。", "Provide the stock or ETF name or ticker to backtest.")
-            arguments = {"market": intent.market, "symbols": intent.symbols}
+            symbols = list(chosen_set.symbols) if chosen_set else intent.symbols
+            if chosen_set and chosen_set.industry_source:
+                try:
+                    verified = await asyncio.to_thread(FileInfo.resolve_analysis_symbols, market, symbols)
+                except ValueError as exc:
+                    raise ClarificationNeeded(str(exc)) from None
+                if verified != symbols:
+                    ask("本地行情目录无法确认完整名单。请重新查成分股并确认范围。",
+                        "The local market directory could not verify all instruments. Refresh the constituents and confirm the scope.")
+            arguments = {"market": market, "symbols": symbols}
             if intent.trade_date and quoted_in_conversation(intent.date_reference):
                 arguments["trade_date"] = intent.trade_date
             if intent.parameters_json:
@@ -1287,7 +1550,56 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 if not isinstance(overrides, dict):
                     ask("请输入有效的回测参数。", "Provide valid backtest parameters.")
                 arguments["parameter_overrides"] = overrides
-            calls.append(PlannedCall(BACKTEST, arguments))
+            calls.append(PlannedCall(BACKTEST, arguments, industry_source=chosen_set.industry_source if chosen_set else None))
+            continue
+
+        if isinstance(intent, IndustryLookupIntent):
+            if not quoted_in_conversation(intent.query):
+                raise InvalidQueryPlan("Quote the requested industry or business term from the user's message.")
+            previous_market = (instrument_set.market if instrument_set and
+                               instrument_set.matches_industry_query(instrument_set.market, intent.source, intent.query)
+                               else None)
+            market = industry_market(text, continuation, strategy_view, intent.market or previous_market, intent.source)
+            if not market:
+                raise IndustryMarketNeeded(
+                    "要查哪个市场的行业成分股，A 股还是美股？" if chinese else
+                    "Which market should I use for industry constituents, A-shares or US equities?",
+                    intent.model_copy(update={"market": None, "industry_codes": []}),
+                )
+            check_market(market)
+            source = intent.source or "local"
+            directories = industry_catalogs or {}
+            previous = instrument_set.industry_source if previous_market == market else None
+            if previous:
+                source = previous["source"]
+            elif intent.source is None and market == "cn":
+                local = directories.get((market, "local"))
+                online = directories.get((market, "online"))
+                if (local and not exact_industries(local, intent.query)) or (
+                    online and exact_industries(online, intent.query) and not local
+                ):
+                    source = "online"
+            if source == "online" and market != "cn":
+                ask("当前在线行业成分源覆盖 A 股。是否使用美股本地行业目录？",
+                    "The online industry source covers A-shares. Should I use the local US industry catalog?")
+            directory = directories.get((market, source))
+            codes = list(dict.fromkeys(intent.industry_codes)) if directory else []
+            available = {item["code"] for item in directory["industries"]} if directory else set()
+            if directory and (not codes or any(code not in available for code in codes)):
+                exact = exact_industries(directory, intent.query)
+                codes = exact if len(exact) == 1 else []
+                if not codes and previous:
+                    prior_codes = [item["industry"]["code"] for item in previous.get("sources", [previous])]
+                    if all(code in available for code in prior_codes):
+                        codes = prior_codes
+            if not codes:
+                calls.append(PlannedCall("list_industries", {"market": market, "source": source},
+                                         result_target=intent.query, industry_auto=intent.source is None))
+                continue
+            for code in codes:
+                calls.append(PlannedCall("get_industry_constituents", {
+                    "market": market, "source": source, "code": code, "limit": INSTRUMENT_LIMIT,
+                }, result_target=intent.query))
             continue
 
         if isinstance(intent, BacktestCandidatesIntent):
@@ -1361,7 +1673,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
             if symbols:
                 arguments["symbols"] = symbols
-            calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=intent.scope, result_ref=result_ref))
+            calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=intent.scope, result_ref=result_ref,
+                                     industry_source=instrument_set.industry_source if intent.instrument_set_ref else None))
             continue
 
         if isinstance(intent, InstrumentSearchIntent):
@@ -1521,6 +1834,16 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             except ValidationError:
                 ask("需要一组有效的查询步骤，最多 8 步。", "Provide valid query steps, up to eight.")
             if query:
+                market_members = [step for step in query.steps if isinstance(step, IndustryMembersStep) and step.scope == "market"]
+                if market_members and (
+                    isinstance(intent, StrategyResearchIntent) or any(isinstance(step.industry, str) for step in market_members)
+                    or any(isinstance(step, FilterStep) and step.field == "IND" for step in query.steps)
+                ):
+                    raise InvalidQueryPlan(
+                        "Use industry_lookup to discover market constituents for a named industry or theme. "
+                        "Quote the requested term and use an exact industry code from the catalog. "
+                        "For later research, bind its verified instrument_set_ref."
+                    )
                 fields = catalog.get("query_fields") or query_field_catalog()
                 try:
                     try:
@@ -1567,7 +1890,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 arguments["year_return"] = True
             scope = "instruments" if symbols else "result_ref" if filtered_research else None
             calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=scope,
-                                     result_ref=intent.result_ref))
+                                     result_ref=intent.result_ref,
+                                     industry_source=instrument_set.industry_source if intent.instrument_set_ref else None))
             continue
         if intent.table is None:
             ask("要看哪张表？例如持仓明细、减仓明细或行业明细。",
@@ -2075,6 +2399,15 @@ def register_mobile_chat(server, session_claims):
                 pending_clarification = conversation.clarification
                 continuation = None
                 instrument_evidence = InstrumentEvidence()
+                industry_groups = []
+
+                def industry_source_unavailable(actions):
+                    online = any(action.arguments.get("source") == "online" for action in actions)
+                    if online:
+                        return ("在线来源暂时无法核验成分股。要稍后重试，还是改用本地行业分类？" if chinese else
+                                "The online source could not verify the constituents. Try again later or use the local industry catalog?")
+                    return ("本地行业数据暂时无法读取。请确认市场和行业名称后重试。" if chinese else
+                            "The local industry data is unavailable. Check the market and industry name and try again.")
 
                 async def execute_reads(actions, evidence):
                     outputs = []
@@ -2124,10 +2457,26 @@ def register_mobile_chat(server, session_claims):
                                 else:
                                     outputs.append(chart)
                             continue
-                        if action.name == "search_instruments":
+                        if action.name in {"search_instruments", "list_industries", "get_industry_constituents"}:
                             conversation.instrument_set = None
+                        if action.name == "search_instruments":
                             evidence.searches[(arguments["market"], arguments["query"])] = None
                         data = await call(action.name, arguments)
+                        if action.name == "list_industries":
+                            key = (arguments["market"], arguments["source"])
+                            if (data["market"], data["source"]) != key:
+                                raise HTTPException(502, "The industry catalog did not match the requested market and source.")
+                            conversation.industry_catalogs[key] = data
+                        elif action.name == "get_industry_constituents":
+                            if (data["market"], data["source"], data["industry"]["code"]) != (
+                                arguments["market"], arguments["source"], arguments["code"]
+                            ):
+                                raise HTTPException(502, "The constituent result did not match the requested industry.")
+                            industry_groups.append(data)
+                            arguments["limit"] = INDUSTRY_DISPLAY_PAGE
+                            if len(data["rows"]) > INDUSTRY_DISPLAY_PAGE:
+                                data = {**data, "rows": data["rows"][:INDUSTRY_DISPLAY_PAGE],
+                                        "next_offset": INDUSTRY_DISPLAY_PAGE}
                         evidence.add_result(action, data, continuation.turns(text) if continuation else (text,))
                         if action.result_tool == "chart_catalog":
                             views = [view for view in data["views"] if view["view"] == action.result_target]
@@ -2177,7 +2526,7 @@ def register_mobile_chat(server, session_claims):
                     return {"results": outputs, "watches": watches, "scheduled_watches": scheduled_watches,
                             "streamed_charts": streamed_charts}
 
-                def clarify(reply, analysis=None):
+                def clarify(reply, analysis=None, *, industry_lookup=None):
                     fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
                                 "Specify the information, page, or action you want.")
                     question = reply.strip()[:600] or fallback
@@ -2186,13 +2535,14 @@ def register_mobile_chat(server, session_claims):
                             and not explicit_preset_request(original_request, analysis_presets)):
                         analysis = None
                     proposal = analysis.model_dump(mode="json") if analysis else None
+                    industry = industry_lookup.model_dump(mode="json") if industry_lookup else None
                     if continuation and len(continuation.additions) < 4:
                         conversation.clarification = Clarification(
                             continuation.request, question, additions=(*continuation.additions, text),
-                            analysis=proposal or continuation.analysis,
+                            analysis=proposal or continuation.analysis, industry_lookup=industry,
                         )
                     else:
-                        conversation.clarification = Clarification(text, question, analysis=proposal)
+                        conversation.clarification = Clarification(text, question, analysis=proposal, industry_lookup=industry)
                     return {"reply": question, "clarification": True,
                             **instrument_evidence.response_fields()}
 
@@ -2213,6 +2563,10 @@ def register_mobile_chat(server, session_claims):
                 continuation_view = pending_clarification.view_after_market(text) if pending_clarification else None
                 pending_analysis = (AnalysisClarification.model_validate(pending_clarification.analysis)
                                     if pending_clarification and pending_clarification.analysis else None)
+                pending_industry = (IndustryLookupIntent.model_validate(pending_clarification.industry_lookup)
+                                    if pending_clarification and pending_clarification.industry_lookup else None)
+                market_choice = market_answer(text) if pending_industry else None
+                completed_industry = pending_industry.model_copy(update={"market": market_choice}) if market_choice else None
                 completed_analysis = None
                 if pending_analysis and pending_analysis.missing == "market" and continuation_view:
                     candidate = pending_analysis.action
@@ -2229,7 +2583,11 @@ def register_mobile_chat(server, session_claims):
                                  f"Reviewing data · round {round_number} of {iterations}…")
                         await emit("stage", {"message": stage})
                     try:
-                        if completed_analysis is not None:
+                        if completed_industry is not None:
+                            plan = ModelPlan(outcome="observe", reply="", clarification_id=pending_clarification.id,
+                                             actions=[completed_industry])
+                            completed_industry = None
+                        elif completed_analysis is not None:
                             plan = ModelPlan(
                                 public_summary="", outcome="respond", reply="",
                                 clarification_id=pending_clarification.id, actions=[completed_analysis],
@@ -2247,6 +2605,7 @@ def register_mobile_chat(server, session_claims):
                                     continuation_view=continuation_view,
                                     filtered_results=[reference.prompt_fields() for reference in reversed(conversation.results.values())],
                                     instrument_set=conversation.instrument_set.prompt_fields() if conversation.instrument_set else None,
+                                    industry_catalogs=list(conversation.industry_catalogs.values()),
                                     observed_lookup=observed_lookup,
                                     last_instrument_ambiguous=message.last_instrument_ambiguous,
                                     observed_instrument_ambiguous=instrument_evidence.ambiguous,
@@ -2263,14 +2622,51 @@ def register_mobile_chat(server, session_claims):
                         else:
                             return clarify("上一次追问已过期。请重新提供完整请求。" if chinese else
                                            "The clarification has expired. Please restate the complete request.")
+                    if (plan.outcome == "clarify" and not plan.industry_choices and len(plan.actions) == 1
+                            and isinstance(plan.actions[0], IndustryLookupIntent)):
+                        plan.outcome = "respond"
                     if plan.outcome == "clarify":
+                        if plan.industry_choices:
+                            choices = plan.industry_choices
+                            market = industry_market(text, continuation, message.strategy_view, choices.market)
+                            if market == choices.market:
+                                prompts = industry_scope_prompts(choices, conversation.industry_catalogs, chinese)
+                                if prompts:
+                                    summary, question = prompts
+                                    if emit:
+                                        await emit("planning_summary", {"round": round_number, "text": summary})
+                                    return clarify(question)
+                            if remaining > 1:
+                                observations.append({"error": "Use exact codes from the observed catalog for the requested market."})
+                                continue
+                            return clarify("请确认要查询的市场和行业分类。" if chinese else
+                                           "Which market and industry classification should I use?")
+                        if not plan.reply.strip() and any(item.get("tool") == "list_industries" for item in observations):
+                            if remaining > 1:
+                                observations.append({
+                                    "error": "Use industry_choices with catalog codes when several industries fit, "
+                                             "or use industry_lookup to select a confirmed exact industry.",
+                                })
+                                continue
+                            return clarify("请指定成分股所用的行业名称或分类代码。" if chinese else
+                                           "Which industry name or classification code should I use for the constituents?")
                         if continuation and continuation_view and remaining > 1 and (
                             plan.clarification is None or plan.clarification.missing in {"market", "strategy"}
                         ):
                             observations.append({"error": f"The page is resolved as {continuation_view}. "
                                                  "Complete the pending analysis goal using that page."})
                             continue
-                        return clarify(plan.reply, plan.clarification)
+                        reply = plan.reply.strip()
+                        missing = plan.clarification.missing if plan.clarification else None
+                        if not complete_sentence(reply):
+                            if missing in {"scope", "instrument"}:
+                                reply = ("请提供要使用的股票名称、代码或行业名称。" if chinese else
+                                         "Specify the stock names, tickers, or industry to use.")
+                            elif missing == "market":
+                                reply = ("要查看 A 股还是美股？" if chinese else "A-shares or US equities?")
+                            else:
+                                reply = ""
+                        return clarify(reply, plan.clarification)
                     if continuation and plan.outcome == "respond":
                         unsafe_preset = any(isinstance(action, AnalysisPresetIntent) for action in plan.actions) and (
                             (pending_analysis and isinstance(pending_analysis.action, StrategyResearchIntent))
@@ -2307,6 +2703,7 @@ def register_mobile_chat(server, session_claims):
                             last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
                             continuation=continuation, filtered_results=conversation.results,
                             instrument_set=conversation.instrument_set,
+                            industry_catalogs=conversation.industry_catalogs,
                         )
                     except InvalidPresetSelector as exc:
                         if remaining > 1:
@@ -2334,11 +2731,31 @@ def register_mobile_chat(server, session_claims):
                                        "Which date range or calendar month should I use?")
                     except ClarificationNeeded as exc:
                         proposal = exc.proposal if isinstance(exc, AnalysisMarketNeeded) else None
-                        return clarify(str(exc), proposal)
+                        industry = exc.lookup if isinstance(exc, IndustryMarketNeeded) else None
+                        if emit and industry:
+                            summary = (f"查询「{industry.query}」相关行业及成分股前，需要确认市场。" if chinese else
+                                       f"The industry lookup for {industry.query} needs a market.")
+                            await emit("planning_summary", {"round": round_number, "text": summary})
+                        return clarify(str(exc), proposal, industry_lookup=industry)
                     if any(action.name in ADMIN_READ | ADMIN_WRITE and action.name not in allowed for action in actions):
                         raise HTTPException(403, "Your role does not have access to this tool.")
                     if any(action.name not in offered for action in actions):
                         raise HTTPException(502, "The assistant selected a tool that MCP does not provide.")
+
+                    industry_actions = {action.name for action in actions}
+                    if "list_industries" in industry_actions:
+                        if remaining == 1:
+                            return clarify("请指定要查询的行业分类或名称。" if chinese else
+                                           "Specify the industry classification or name to look up.")
+                        if industry_actions != {"list_industries"}:
+                            observations.append({"error": "Load the industry catalog first, then select the industry codes."})
+                            continue
+                        plan.outcome = "observe"
+                    elif industry_actions == {"get_industry_constituents"}:
+                        plan.outcome = "respond"
+                    if emit and industry_actions in ({"list_industries"}, {"get_industry_constituents"}):
+                        summary = industry_read_summary(actions, conversation.industry_catalogs, chinese)
+                        await emit("planning_summary", {"round": round_number, "text": summary})
 
                     confirmed_actions = [action for action in actions if action.name in WRITE]
                     if confirmed_actions:
@@ -2427,6 +2844,8 @@ def register_mobile_chat(server, session_claims):
                                 pending.pop(key)
                         if len(pending) >= 256 and owner not in pending:
                             raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
+                        if action.industry_source:
+                            data = {**data, "industry_source": action.industry_source}
                         item = pending[owner] = Pending(uuid4().hex, action.name, arguments, now + 300, data, message.theme)
                         conversation.clarification = None
                         return {"reply": plan.reply[:600], "confirmation": item.confirmation(),
@@ -2449,10 +2868,15 @@ def register_mobile_chat(server, session_claims):
                             except HTTPException as exc:
                                 if exc.status_code != 422:
                                     raise
+                                if action.name == "list_industries":
+                                    return clarify(industry_source_unavailable([action]))
                                 observations.append({"tool": action.name, "error": str(exc.detail)[:220]})
                                 continue
                             for output in result["results"]:
                                 observed = planner_observation(output)
+                                if action.name == "list_industries":
+                                    observed["industry_lookup"] = {**action.arguments, "query": action.result_target,
+                                                                   "auto_source": action.industry_auto}
                                 if "result_ref" in output:
                                     observed["result_ref"] = output["result_ref"]
                                 observations.append(observed)
@@ -2463,13 +2887,34 @@ def register_mobile_chat(server, session_claims):
                         continue
 
                     round_evidence = InstrumentEvidence()
-                    result = await execute_reads(actions, round_evidence)
+                    try:
+                        result = await execute_reads(actions, round_evidence)
+                    except HTTPException as exc:
+                        if exc.status_code == 422 and industry_actions == {"get_industry_constituents"}:
+                            return clarify(industry_source_unavailable(actions))
+                        raise
                     conversation.clarification = None
                     instrument_evidence.merge_round(round_evidence)
                     if instrument_evidence.searches:
                         conversation.instrument_set = instrument_evidence.instrument_set()
                     reply = plan.reply[:600]
                     outputs = result["results"]
+                    if industry_groups:
+                        queries = {action.result_target for action in actions if action.name == "get_industry_constituents"}
+                        selected = conversation.remember_industry_constituents(
+                            industry_groups, INSTRUMENT_LIMIT, queries.pop() if len(queries) == 1 else None,
+                        )
+                        if selected:
+                            for output in outputs:
+                                if output["tool"] == "get_industry_constituents":
+                                    output["instrument_set_ref"] = selected.id
+                            count = len(selected.symbols)
+                            reply = (f"已查到 {count} 只成分股。你可以引用这份名单进行回测或分析。" if chinese else
+                                     f"Found {count} constituents. You can use this list for a backtest or analysis.")
+                        elif chinese:
+                            reply = "成分股结果尚不能直接用于回测或分析。请确认完整名单，或选择不超过 100 只的范围。"
+                        else:
+                            reply = "Select a complete list of up to 100 instruments before starting a backtest or analysis."
                     summarized = any("data" in item for item in observations)
                     if not summarized and len(outputs) == 1 and outputs[0]["tool"] == "get_scheduled_strategy_status":
                         scheduled_state = outputs[0]["data"]

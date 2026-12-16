@@ -76,10 +76,11 @@ class Clarification:
     id: str = field(default_factory=lambda: uuid4().hex)
     additions: tuple[str, ...] = ()
     analysis: dict | None = None
+    industry_lookup: dict | None = None
 
     def prompt_fields(self):
         return {"id": self.id, "request": self.request, "question": self.question,
-                "additions": self.additions, "analysis": self.analysis}
+                "additions": self.additions, "analysis": self.analysis, "industry_lookup": self.industry_lookup}
 
     def turns(self, answer):
         return (self.request, *self.additions, answer)
@@ -119,9 +120,17 @@ class InstrumentSet:
     symbols: tuple[str, ...]
     id: str = field(default_factory=lambda: uuid4().hex)
     observed_at: float = field(default_factory=monotonic)
+    industry_source: dict | None = None
+    industry_query: str | None = None
+
+    def matches_industry_query(self, market, source, query):
+        return (self.market == market and bool(self.industry_source and self.industry_query)
+                and source in {None, self.industry_source["source"]}
+                and _normalized(self.industry_query).strip() == _normalized(query).strip())
 
     def prompt_fields(self):
-        return {"id": self.id, "market": self.market, "terms": self.terms, "symbols": self.symbols}
+        return {"id": self.id, "market": self.market, "terms": self.terms, "symbols": self.symbols,
+                "industry_source": self.industry_source}
 
 
 @dataclass
@@ -129,7 +138,35 @@ class Conversation:
     clarification: Clarification | None = None
     results: dict[str, QueryResult] = field(default_factory=dict)
     instrument_set: InstrumentSet | None = None
+    industry_catalogs: dict[tuple[str, str], dict] = field(default_factory=dict)
     last_activity: float = field(default_factory=monotonic)
+
+    def remember_industry_constituents(self, groups, limit, query=None):
+        """Pin the union of complete constituent groups independently of display pagination."""
+        self.instrument_set = None
+        if not groups or any(
+            not group["complete"] or group["offset"] != 0 or group["next_offset"] is not None
+            or not group["total"] or group["total"] != len(group["rows"])
+            for group in groups
+        ):
+            return None
+        markets = {group["market"] for group in groups}
+        scopes = {(group["source"], group["classification"]) for group in groups}
+        symbols = tuple(dict.fromkeys(row["SYMBOL"] for group in groups for row in group["rows"]))
+        if len(markets) != 1 or len(scopes) != 1 or not 1 <= len(symbols) <= limit:
+            return None
+        terms = tuple(group["industry"]["name"] for group in groups)
+        sources = [
+            {key: group[key] for key in ("industry", "classification", "source", "source_url", "as_of")}
+            for group in groups
+        ]
+        source = sources[0]
+        if len(sources) > 1:
+            dates = {item["as_of"] for item in sources}
+            source = {**source, "industry": {"name": " / ".join(terms), "code": None, "parent": None, "level": None},
+                      "source_url": None, "as_of": dates.pop() if len(dates) == 1 else None, "sources": sources}
+        self.instrument_set = InstrumentSet(markets.pop(), terms, symbols, industry_source=source, industry_query=query)
+        return self.instrument_set
 
     def remember(self, query, data):
         if query.view != data.get("view") or data.get("offset") != 0:

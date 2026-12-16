@@ -10,6 +10,7 @@ from finance.utility.strategy_query import MAX_TRADE_DATE_OFFSET, StrategyQuery,
 
 Market = Literal["cn", "us"]
 InstrumentKind = Literal["any", "etf"]
+IndustrySource = Literal["local", "online"]
 TradeDateOffset = Annotated[int, Field(
     ge=0, le=MAX_TRADE_DATE_OFFSET, description="Trading sessions before T. Zero selects T.",
 )]
@@ -17,6 +18,8 @@ Offset = Annotated[int, Field(ge=0, description="Zero-based row offset. Use next
 PageSize = Annotated[int, Field(ge=1, le=200, description="Maximum rows in this response. Does not limit the calculation.")]
 SymbolFilter = Annotated[str, Field(description="Exact canonical Dash symbol, such as SZ000858 or ETF513130.")]
 IndustryFilter = Annotated[str, Field(description="Literal substring of a strategy table's industry name.")]
+IndustryCode = Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"\S"),
+                         Field(description="Exact code from list_industries for the same market and source.")]
 SearchTerm = Annotated[
     str,
     StringConstraints(min_length=1, max_length=160, pattern=r"\S"),
@@ -52,6 +55,13 @@ class InstrumentSearchInput(PageInput):
     query: SearchTerm
     kind: InstrumentKind = "any"
     limit: PageSize = 100
+
+
+class IndustryConstituentsInput(PageInput):
+    market: Market
+    source: IndustrySource
+    code: IndustryCode
+    limit: PageSize = 25
 
 
 class PageOutput(BaseModel):
@@ -117,4 +127,31 @@ class InstrumentSearchOutput(PageOutput):
     kind: InstrumentKind
     query: str
     as_of: str | None = Field(description="Trading date of this market's source file (ISO date), if available.")
+    rows: list[InstrumentMatch]
+
+
+class IndustryEntry(BaseModel):
+    code: IndustryCode
+    name: str
+    parent: str | None = None
+    level: int | None = None
+
+
+class IndustryCatalogOutput(BaseModel):
+    market: Market
+    source: IndustrySource
+    classification: str | None = None
+    as_of: str | None = Field(description="Date stated by the data source, if available.")
+    source_url: str | None
+    industries: list[IndustryEntry]
+
+
+class IndustryConstituentsOutput(PageOutput):
+    market: Market
+    source: IndustrySource
+    classification: str | None = None
+    industry: IndustryEntry
+    as_of: str | None = Field(description="Constituent list date stated by the data source, if available.")
+    source_url: str | None
+    complete: bool = Field(description="Whether the upstream constituent list was verified as complete. Independent of this page size.")
     rows: list[InstrumentMatch]

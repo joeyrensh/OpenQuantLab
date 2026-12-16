@@ -30,9 +30,10 @@ from starlette.responses import FileResponse, HTMLResponse, Response
 from finance import FINANCE_ROOT
 from finance.mcp_service.chat_submissions import ChatSubmissions, RejectedSubmission, canonical_json
 from finance.mcp_service.schemas.strategy_reads import (
-    ComposedQueryOutput, IndustryFilter, InstrumentKind, InstrumentSearchOutput, Market,
-    Offset, PageSize, QueryPipeline, SearchTerm, StrategyTableOutput, SymbolFilter,
-    TradeDateOffset, TradeDateOutput,
+    ComposedQueryOutput, IndustryCatalogOutput, IndustryCode, IndustryConstituentsOutput,
+    IndustryFilter, IndustrySource, InstrumentKind, InstrumentSearchOutput, Market, Offset,
+    PageSize, QueryPipeline, SearchTerm, StrategyTableOutput, SymbolFilter, TradeDateOffset,
+    TradeDateOutput,
 )
 from finance.utility.fileinfo import FileInfo
 from finance.utility.strategy_query import (
@@ -343,6 +344,42 @@ def search_instruments(market: Market, query: SearchTerm, kind: InstrumentKind =
         "total": len(matches), "offset": offset,
         "next_offset": offset + limit if offset + limit < len(matches) else None,
     })
+
+
+@public_tool()
+def list_industries(market: Market, source: IndustrySource) -> IndustryCatalogOutput:
+    """List the exact classification codes and names for one market and data source.
+
+    Use local for the existing market mapping. Use online for the current A-share
+    index provider catalog when the user requests a live constituent lookup.
+    Use the returned code and source together in get_industry_constituents.
+    """
+    from finance.utility.industry_directory import IndustrySourceError, industry_catalog
+
+    try:
+        catalog = industry_catalog(market, source)
+    except IndustrySourceError as exc:
+        raise ToolError(str(exc)) from None
+    return IndustryCatalogOutput.model_validate(catalog)
+
+
+@public_tool()
+def get_industry_constituents(market: Market, source: IndustrySource, code: IndustryCode,
+                              offset: Offset = 0, limit: PageSize = 25) -> IndustryConstituentsOutput:
+    """Read the member securities for an exact code from list_industries in the same market and source.
+
+    Returns classification, source, constituent date where available, and paginated
+    canonical symbols. A complete result with more pages must be read through its
+    final page before the full set can be reused for analysis or backtesting.
+    A result flagged incomplete is not an executable instrument list.
+    """
+    from finance.utility.industry_directory import IndustrySourceError, industry_constituents
+
+    try:
+        result = industry_constituents(market, source, code, offset, limit)
+    except IndustrySourceError as exc:
+        raise ToolError(str(exc)) from None
+    return IndustryConstituentsOutput.model_validate(result)
 
 
 @public_tool()

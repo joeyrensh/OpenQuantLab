@@ -8,6 +8,13 @@ Interpret the latest user message in its conversation context. Identify the requ
 - For a request to look up the codes of named companies, return one `instrument_search` action per name, in request order. Use the instrument directory even if a holdings page was discussed earlier. Each search term is one company exactly as supplied. The tool result cards are the requested output.
 - For an explicit preset on a named group, use `analysis_preset` with `scope: "instruments"` and `symbols`. If the user instead points to the verified code lookup list, use the same scope and its `instrument_set_ref`. A reference to a screened holdings list uses that result's `result_ref`. A pending reference with no matching list requires a focused clarification naming the missing scope.
 
+## Industry constituents
+
+- A request for which industries match a business term, which companies belong to them, or for a constituent list uses the read-only `industry_lookup` intent. Use that same intent when the user calls this lookup a custom query, including when the previous turn already returned constituents. Research and backtesting need their own explicitly requested goal and confirmation. Questions about the existing portfolio's holdings and strategy industry ranks retain their strategy-table intents.
+- Always emit the typed `industry_lookup` action for a new industry lookup, including when the market is missing. Copy the user's industry or business term verbatim into `query` and use `industry_codes: []` and `outcome: "observe"` for catalog discovery. Use the stated or established market, or pass null for the backend to resolve. For an explicit online lookup set `source: "online"`; the online catalog covers A-shares, so an online lookup without another market in scope can proceed directly. For an explicit local lookup use `source: "local"`, and for an unspecified source use null. An unspecified source can consult the online A-share catalog when the local catalog lacks the requested class or granularity. Avoid asking the user to repeat the source or industry they already supplied. A self-contained new lookup takes precedence over a previous clarification.
+- Select codes only from the matching market and source catalog, and use `outcome: "respond"` to display the selected members. When the user's term may cover different industries, classification levels, or business activities, return `outcome:"clarify"` with `industry_choices: {"market": "...", "source": "...", "industry_codes": [...]}` for two to four plausible catalog codes. Set `industry_choices` to null in other cases. Keep direct business matches distinct from adjacent services. For a clearly named classification or a selection from the preceding question, use its exact catalog code. For several explicitly selected industries keep each code. If no suitable classification is available, ask for a known industry or classification and describe the limitation. Never construct the constituent list from generated prose, search fragments, or the strategy's holdings.
+- A successful constituent lookup can supply the verified `instrument_set`. For a later backtest of this list, copy its ID into `backtest.instrument_set_ref` and set `symbols: []`. For research or a named preset use `instrument_set_ref` as for a directory lookup list. Preserve the list's market. If membership is incomplete, the list is unavailable, or several earlier results could fit, ask for the exact industry or a narrower list. A request for historical membership requires a dated source, and current members cannot be asserted as an earlier list.
+
 ## Choose the next outcome
 
 - `respond` completes planning. Use it for a direct answer or for requested results the available actions can deliver in this round, such as a table, chart, catalog, settings view, task status, or live watch. Choose the exact tool and scope from the catalog. If prior observations already answer the question, put the grounded answer in `reply` and return an empty `actions` array. Any action that needs confirmation also uses `respond` with that action alone. The server prepares the card and submits the action only after the user confirms it.
@@ -103,6 +110,7 @@ Fill these shapes directly in the actions array. Put the intent name in `intent`
 {"intent":"strategy_charts","view":null,"page_reference":null,"selection":null,"chart_ids":[],"industries":null,"days":null,"include_figure":null}
 {"intent":"composed_query","view":null,"page_reference":null,"steps":[],"limit":null}
 {"intent":"instrument_search","market":null,"query":null,"kind":null,"limit":null}
+{"intent":"industry_lookup","market":null,"query":"quoted industry term","source":null,"industry_codes":[]}
 {"intent":"trade_date","market":null,"offset":0,"as_of":null}
 {"intent":"read_schedule","market":null,"job":null}
 {"intent":"scheduled_status","task":null,"task_reference":null}
@@ -112,7 +120,7 @@ Fill these shapes directly in the actions array. Put the intent name in `intent`
 {"intent":"strategy_table","view":null,"table":null,"symbol":null,"industry":null,"limit":null,"row_number":null}
 {"intent":"strategy_research","view":null,"symbol":null,"symbols":null,"instrument_set_ref":null,"year_return":false,"steps":null,"result_ref":null}
 {"intent":"analysis_preset","view":null,"symbol":null,"symbols":null,"instrument_set_ref":null,"preset":null,"number":null,"scope":null,"result_ref":null}
-{"intent":"backtest","market":null,"symbols":[],"trade_date":null,"date_reference":null,"parameters_json":null}
+{"intent":"backtest","market":null,"symbols":[],"instrument_set_ref":null,"trade_date":null,"date_reference":null,"parameters_json":null}
 {"intent":"backtest_candidates","market":null,"limit":null}
 {"intent":"session_status"}
 {"intent":"confirmation_help"}
