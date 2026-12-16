@@ -1,6 +1,7 @@
 """Regression tests for the Strategy Assistant's planning context and analysis preview."""
 
 from contextlib import asynccontextmanager
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -88,6 +89,7 @@ class ConversationContextTest(TestCase):
     def setUp(self):
         self.planner = AsyncMock()
         self.writes = []
+        self.conversations = chat.ConversationStore()
         self.matched_symbol = "NVDA"
         self.search_data = {name: [{"SYMBOL": code, "NAME": name}] for code, name in NAMED_HOLDINGS.items()}
         self.presets = [PRESET, {"value": "risk_review", "label": "Risk review", "requires_symbol": False}]
@@ -131,6 +133,7 @@ class ConversationContextTest(TestCase):
         self.enterContext(patch.object(chat, "call_tool", call))
         self.enterContext(patch.object(chat, "get_llm_settings", return_value={"max_iterations": 4}))
         self.enterContext(patch.object(chat, "run_plan_round", self.planner))
+        self.enterContext(patch.object(chat, "ConversationStore", return_value=self.conversations))
         self.whole_page = self.enterContext(patch.object(chat, "whole_page_requested", return_value=True))
         app = FastAPI()
         chat.register_mobile_chat(app, lambda: {"role": "admin", "sid": "isolated-session", "user_id": "fixture-user"})
@@ -330,6 +333,70 @@ class ConversationContextTest(TestCase):
         confirmation = self.message("对这组标的执行第一项分析", conversation_id=CONVERSATION, tab_scoped=True)["confirmation"]
         self.assertEqual(confirmation["local_data_count"], 1)
         self.assertTrue(confirmation["scope_summary"])
+
+    def test_numbered_group_without_a_displayed_mapping_cannot_use_another_result(self):
+        self.planner.return_value = plan(QUERY)
+        result = self.message("查询美股动态持仓第一只", conversation_id=CONVERSATION, tab_scoped=True)
+        previous = result["results"][0]["result_ref"]
+        self.planner.return_value = plan(research("us_dynamic") | {"result_ref": previous})
+
+        response = self.message("对第2组执行自定义分析", conversation_id=CONVERSATION, tab_scoped=True)
+
+        self.assertTrue(response["clarification"])
+        self.assertNotIn("confirmation", response)
+
+    def test_numbered_research_uses_the_group_the_user_actually_saw(self):
+        identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
+        state = self.conversations.get(chat.conversation_owner(identity, CONVERSATION), CONVERSATION)
+        query = chat.StrategyQuery(view="cn_dynamic", steps=[
+            {"op": "table", "table": "detail", "view": None},
+            {"op": "recent_trade_days", "field": "OPEN DATE", "days": 10},
+        ])
+        holdings = state.remember(query, {
+            "view": "cn_dynamic", "offset": 0, "total": 4, "rows": [{"SYMBOL": "SH600519"}],
+        })
+        stocks = {f"SH6000{i:02d}": f"测试股票{i}" for i in range(8)}
+        source = {"industry": {"name": "摩托车", "code": "859999"}, "classification": "申万2021",
+                  "source": "online", "source_url": None, "as_of": None}
+        state.instrument_set = chat.InstrumentSet("cn", ("摩托车",), tuple(stocks), industry_source=source)
+        listed_id = state.instrument_set.id
+        fields = {"conversation_id": CONVERSATION, "tab_scoped": True}
+        self.planner.return_value = plan({"intent": "list_instrument_groups"})
+        listing = self.message("上下文中共有几组股票列表", **fields)["reply"]
+        self.assertIn("第 1 组", listing)
+        self.assertIn("最近 10 个交易日（4 只）", listing)
+        self.assertIn("第 2 组 摩托车成分股（8 只）", listing)
+
+        # A newer holdings result cannot change the order of the last list shown to the user.
+        state.remember(query, {"view": "cn_dynamic", "offset": 0, "total": 12, "rows": [{"SYMBOL": "SH600519"}]})
+        question = "对第2组执行自定义分析，结合基本面和近1年走势，选出最具成长价值或者低估值股票"
+        self.planner.reset_mock()
+        self.planner.return_value = plan(research("cn_dynamic") | {"result_ref": holdings.id, "year_return": True})
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=(stocks, "20261216")):
+            reply = self.client.post(chat.PREFIX + "/messages", json={"text": question, **fields}, headers={
+                "Origin": "https://fixture.test", "Accept": "text/event-stream",
+            })
+        self.assertEqual(reply.status_code, 200)
+        events = {}
+        for block in reply.text.strip().split("\n\n"):
+            event, payload = block.splitlines()
+            events[event] = json.loads(payload.removeprefix("data: "))
+        self.assertIn("第 2 组 摩托车成分股（8 只）", events["event: planning_summary"]["text"])
+        self.assertEqual(self.writes, [])
+        card = events["event: result"]["confirmation"]
+        self.assertEqual(card["symbols"], list(stocks))
+        self.assertEqual(card["symbol_count"], 8)
+        self.assertEqual(card["industry_source"], source)
+        self.assertEqual(card["prompt"], question)
+        self.assertTrue(card["year_return"])
+        self.planner.assert_awaited_once()
+        self.assertEqual(self.planner.call_args.kwargs["listed_group_ids"], (holdings.id, listed_id))
+
+        # If group 2 was replaced, its number cannot be re-bound to the new instrument set.
+        state.instrument_set = chat.InstrumentSet("cn", ("其他行业",), tuple(stocks))
+        stale = self.message(question, **fields)
+        self.assertTrue(stale["clarification"])
+        self.assertNotIn("confirmation", stale)
 
     def test_instrument_from_a_query_can_be_used_after_refresh(self):
         self.planner.side_effect = [plan(QUERY)]

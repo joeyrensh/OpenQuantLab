@@ -26,6 +26,7 @@ Interpret the latest user message in its conversation context. Identify the requ
 
 ## Analysis scope and table results
 
+- When asked how many stock lists are available in this conversation, or to display those lists by group, use `list_instrument_groups` with `outcome: "respond"` and let the server number them. When the user asks to analyze a numbered group from that list, `listed_group_ids` is the exact displayed order, starting at 1. Match that ID to `filtered_results` or `instrument_set` and keep the corresponding reference. If that group is unavailable, ask the user to display the groups again. The number never refers to the order of results in the planning context.
 - An analysis confirmation requires exactly one action. When asked to review a dataset and run an analysis on it, the review supplies input to that analysis. Put the page in the analysis action's `view`. Use `strategy_research.steps` for the complete pipeline when free-form research depends on a filtered or computed dataset. Start a current-holdings pipeline with `{"op":"table","table":"detail","view":null}` to select holdings from the action's page, then append the requested predicates. For example, a current holding return of at most 12.5% adds `{"op":"filter","field":"PNL RATIO","operator":"lte","value":{"amount":12.5,"unit":"percent"}}` after the table step. Use the user's threshold and comparison. Leave `symbol` null for analysis of a group. Formatting the analysis findings as a table is also part of the analysis.
 - When evaluating a named strategy's holdings across a price window, keep that holdings universe and the price criteria in the Custom Query. Return `strategy_research` on that page with `symbol`, `symbols` and `instrument_set_ref` null. Set `year_return` only for research on explicitly selected instruments. The holdings analysis derives its time windows from the question, so it can compare price trends across the requested portfolio.
 - If a query has already produced the exact filtered holdings needed for free-form research, set `strategy_research.result_ref` to its verified ID from `filtered_results` and set `steps` to null. Otherwise set `result_ref` to null. After an observation that establishes eligibility, keep the verified set or the complete filter. When a planning observation reports a pipeline validation error, repair the reported step while preserving the requested page, filter and analysis goal.
@@ -127,6 +128,7 @@ Fill these shapes directly in the actions array. Put the intent name in `intent`
 {"intent":"backtest","market":null,"symbols":[],"instrument_set_ref":null,"trade_date":null,"date_reference":null,"parameters_json":null}
 {"intent":"backtest_candidates","market":null,"limit":null}
 {"intent":"session_status"}
+{"intent":"list_instrument_groups"}
 {"intent":"confirmation_help"}
 {"intent":"create_dash_user","username":null}
 {"intent":"reset_dash_user_password","username":null}

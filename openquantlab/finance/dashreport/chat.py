@@ -349,7 +349,7 @@ class StrategySettingsIntent(BaseModel):
 
 class SessionIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    intent: Literal["session_status", "confirmation_help"]
+    intent: Literal["session_status", "confirmation_help", "list_instrument_groups"]
 
 
 class AccountManagementIntent(BaseModel):
@@ -870,12 +870,42 @@ def analysis_scope_summary(query, result, chinese):
     return " · ".join(labels)
 
 
+def instrument_group_label(group, catalog, chinese):
+    if isinstance(group, InstrumentSet):
+        name = ("、" if chinese else ", ").join(group.terms[:4])
+        if len(group.terms) > 4:
+            name += "…"
+        if group.industry_source:
+            name += "成分股" if chinese else " constituents"
+        count = len(group.symbols)
+    else:
+        page = next((entry for entry in (catalog or {}).get("views", []) if entry["view"] == group.query.view), {})
+        name = page.get("name_zh" if chinese else "title") or group.query.view
+        if scope := analysis_scope_summary(group.query, {}, chinese):
+            name = f"{name} · {scope[:140]}"
+        count = group.total
+    return f"{name}（{count} 只）" if chinese else f"{name} ({count})"
+
+
+def instrument_group_numbers(text):
+    chinese_digits = "零一二三四五六七八九"
+    matches = re.finditer(
+        r"第\s*([0-9]+|[一二三四五六七八九十百零]+)\s*组|\bgroup\s+([0-9]+)\b",
+        normalize("NFKC", text), re.IGNORECASE,
+    )
+    numbers = set()
+    for match in matches:
+        token = match.group(1) or match.group(2)
+        numbers.add(int(token) if token.isascii() else chinese_digits.find(token))
+    return numbers
+
+
 def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_presets, chart_catalog, strategy_view,
                last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
                settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None,
                last_instrument_ambiguous=False, observed_instrument_ambiguous=False, on_public_summary=None,
                pending_clarification=None, continuation_view=None, filtered_results=(), instrument_set=None,
-               industry_catalogs=()):
+               industry_catalogs=(), listed_group_ids=()):
     llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
     if lookup := next((item["industry_lookup"] for item in reversed(observations)
                        if "industry_lookup" in item), None):
@@ -898,6 +928,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "continuation_view": continuation_view,
         "filtered_results": filtered_results,
         "instrument_set": instrument_set,
+        "listed_group_ids": listed_group_ids,
         "observed_instrument_lookup": observed_lookup.model_dump() if observed_lookup else None,
         "observed_instrument_ambiguous": observed_instrument_ambiguous,
     }
@@ -2444,6 +2475,7 @@ def register_mobile_chat(server, session_claims):
                 ]
                 history = [item[:1500] for item in message.history]
                 conversation = conversations.get(owner, message.conversation_id)
+                group_numbers = instrument_group_numbers(text)
                 pending_clarification = conversation.clarification
                 continuation = None
                 instrument_evidence = InstrumentEvidence()
@@ -2654,6 +2686,7 @@ def register_mobile_chat(server, session_claims):
                                     filtered_results=[reference.prompt_fields() for reference in reversed(conversation.results.values())],
                                     instrument_set=conversation.instrument_set.prompt_fields() if conversation.instrument_set else None,
                                     industry_catalogs=list(conversation.industry_catalogs.values()),
+                                    listed_group_ids=conversation.listed_group_ids,
                                     observed_lookup=observed_lookup,
                                     last_instrument_ambiguous=message.last_instrument_ambiguous,
                                     observed_instrument_ambiguous=instrument_evidence.ambiguous,
@@ -2739,13 +2772,58 @@ def register_mobile_chat(server, session_claims):
                     session_actions = [action for action in plan.actions if isinstance(action, SessionIntent)]
                     if session_actions:
                         if len(plan.actions) != 1:
-                            raise HTTPException(422, "Request session status or confirmation help on its own.")
+                            raise HTTPException(422, "Request one session operation at a time.")
+                        if session_actions[0].intent == "list_instrument_groups":
+                            groups = conversation.instrument_groups()
+                            conversation.listed_group_ids = tuple(group.id for group in groups)
+                            conversation.clarification = None
+                            if not groups:
+                                return {"reply": "当前对话没有可引用的股票名单。" if chinese else
+                                        "This conversation has no stock lists to reference."}
+                            labels = [instrument_group_label(group, catalog, chinese) for group in groups]
+                            listing = "；".join(f"第 {i} 组 {label}" for i, label in enumerate(labels, 1)) if chinese else (
+                                "; ".join(f"Group {i} {label}" for i, label in enumerate(labels, 1))
+                            )
+                            return {"reply": f"当前有 {len(groups)} 组股票名单。{listing}。" if chinese else
+                                    f"This conversation has {len(groups)} stock lists. {listing}."}
                         if session_actions[0].intent == "session_status":
                             return await session_status(role, owner)
                         reply = "Select Confirm in the preview to submit the task." if pending_for(owner) else (
                             "No action is awaiting confirmation. Ask to start a task first."
                         )
                         return {"reply": reply}
+                    if group_numbers and any(isinstance(action, (StrategyResearchIntent, AnalysisPresetIntent))
+                                             for action in plan.actions):
+                        if len(group_numbers) != 1 or len(plan.actions) != 1:
+                            return clarify("请指定本次要单独分析的一个组号。" if chinese else
+                                           "Specify one group number for this analysis.")
+                        number = next(iter(group_numbers))
+                        group = conversation.listed_group(number)
+                        action = plan.actions[0]
+                        named_group_request = not conversation.listed_group_ids and (
+                            action.symbols or (continuation and action.instrument_set_ref)
+                        )
+                        if group is None and not named_group_request:
+                            return clarify("该组号在当前对话中不可用。请重新列出股票名单后再选择。" if chinese else
+                                           "That group is unavailable. List the stocks in this conversation again.")
+                        if group is not None:
+                            if action.symbol or action.symbols or getattr(action, "steps", None):
+                                return clarify("要分析整个名单，还是其中指定的标的？" if chinese else
+                                               "Analyze the entire group or only selected instruments?")
+                            if isinstance(group, InstrumentSet):
+                                view = action.view if action.view and action.view.split("_", 1)[0] == group.market else group.market
+                                fields = {"view": view, "instrument_set_ref": group.id, "result_ref": None}
+                                scope = "instruments"
+                            else:
+                                fields = {"view": group.query.view, "instrument_set_ref": None, "result_ref": group.id}
+                                scope = "result_ref"
+                            if isinstance(action, AnalysisPresetIntent):
+                                fields["scope"] = scope
+                            plan.actions[0] = action.model_copy(update=fields)
+                            if emit:
+                                label = instrument_group_label(group, catalog, chinese)
+                                summary = f"将使用第 {number} 组 {label}。" if chinese else f"Use group {number}, {label}."
+                                await emit("planning_summary", {"round": round_number, "text": summary})
                     try:
                         actions = await resolve_plan(
                             plan, call, catalog, role=role, text=text, repair_field=repair_field,

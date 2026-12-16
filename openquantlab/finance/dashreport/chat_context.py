@@ -139,7 +139,22 @@ class Conversation:
     results: dict[str, QueryResult] = field(default_factory=dict)
     instrument_set: InstrumentSet | None = None
     industry_catalogs: dict[tuple[str, str], dict] = field(default_factory=dict)
+    listed_group_ids: tuple[str, ...] = ()
     last_activity: float = field(default_factory=monotonic)
+
+    def instrument_groups(self):
+        groups = [result for result in reversed(self.results.values()) if result.total]
+        if self.instrument_set:
+            groups.append(self.instrument_set)
+        return groups
+
+    def listed_group(self, number):
+        if not 1 <= number <= len(self.listed_group_ids):
+            return None
+        reference = self.listed_group_ids[number - 1]
+        if self.instrument_set and self.instrument_set.id == reference:
+            return self.instrument_set
+        return self.results.get(reference)
 
     def remember_industry_constituents(self, groups, limit, query=None):
         """Pin the union of complete constituent groups independently of display pagination."""
