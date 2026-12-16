@@ -5,7 +5,8 @@
 If the input has `task: "whole_page_analysis"`, classify the scope of the analysis the user requested in `user_turns`. The final turn is the latest request or answer to a clarification. Use earlier supplied turns only to complete that request. Return only `{"scope":"whole_page"|"restricted"|"unclear","reference":string|null}`.
 
 - Use `whole_page` when the user clearly chooses the strategy page or its holdings as the complete universe. An expressly requested whole portfolio or an assessment across the named page's holdings supports this. Quote the exact user phrase that establishes that universe. The proposed `view` is context, not evidence that the user chose it.
-- Use `restricted` when the user specifies company names, codes, a subset, filters, or refers to an earlier list or result. A preset and its default behavior never expand that scope.
+- Use `restricted` when the user identifies an input subset through company names, codes, explicit holdings-table filters, or an earlier list or result. A preset and its default behavior never expand that scope.
+- When the user asks to find candidates across named holdings, distinguish the initial universe from the criteria the analysis should evaluate. Requested price history, trend patterns, and qualitative investment characteristics describe what to look for within those holdings. Use `whole_page` if the named holdings are the full starting universe and the user provides no separate input subset.
 - Use `unclear` when there is no identifiable universe or the first choice remains unresolved. A preset name or number alone does not establish a scope. For an unclear scope use `reference: null`.
 
 ## Extracting references

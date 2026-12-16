@@ -1869,8 +1869,6 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                     ask("每页行数须在 1 到 200 之间。", "The page size must be between 1 and 200.")
                 calls.append(PlannedCall("query_strategy_data", parameters.model_dump(exclude={"tool", "offset"})))
                 continue
-            if intent.year_return and not (intent.symbol or symbols):
-                ask("要计算哪只股票的近一年涨幅？", "Which stock should I use for the rolling-year return?")
             research_prompt = text
             if continuation:
                 research_prompt = "\n".join(dict.fromkeys(continuation.turns(text)))
@@ -1886,7 +1884,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 arguments["symbols"] = symbols
             if query:
                 arguments["local_query"] = query.model_dump()
-            if intent.year_return:
+            # Holdings Custom Queries already derive price windows from the original question.
+            if intent.year_return and (intent.symbol or symbols):
                 arguments["year_return"] = True
             scope = "instruments" if symbols else "result_ref" if filtered_research else None
             calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=scope,

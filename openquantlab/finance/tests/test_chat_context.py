@@ -158,6 +158,19 @@ class ConversationContextTest(TestCase):
         self.assertIn("美股", prompt)
         self.assertEqual(result["confirmation"]["view"], "us_dynamic")
 
+    def test_holdings_research_with_one_year_price_window_reaches_confirmation(self):
+        question = "分析A股动态持仓，是否存在过去1年走势下跌，最近走势企稳的价值股"
+        self.planner.return_value = plan(research("cn_dynamic") | {"year_return": True})
+
+        card = self.message(question)["confirmation"]
+
+        self.assertEqual(card["view"], "cn_dynamic")
+        self.assertEqual(card["kind"], "custom_query")
+        self.assertEqual(card["prompt"], question)
+        self.assertNotIn("symbol", card)
+        self.assertNotIn("year_return", card)
+        self.whole_page.assert_called_once_with((question,), "cn_dynamic", {"max_iterations": 4})
+
     def test_invalid_research_pipeline_replans_before_asking_the_user(self):
         self.matched_symbol = "SH600519"
         action = research("cn_dynamic")
