@@ -626,15 +626,24 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                     symbol: str | None = None, prompt: str | None = None,
                     preset: str | None = None, run_id: str | None = None,
                     local_query: StrategyQuery | None = None, year_return: bool = False,
-                    scope_symbols: list[str] | None = None) -> dict[str, Any]:
+                    scope_symbols: list[str] | None = None,
+                    symbols: Annotated[list[str], Field(min_length=1, max_length=100)] | None = None) -> dict[str, Any]:
     """SUPERADMIN. Run the exact Dash AI Analysis or Custom Query backend asynchronously.
     A supplied symbol may be a company name or bare code. It is resolved using the market's latest daily data.
     For page holdings questions, name the holdings in your prompt. For backtest context, pass run_id.
     Custom Query can include a validated local_query or a selected stock's adjusted rolling-year return.
     To restrict a Custom Query or preset to confirmed holdings, supply the filtered local_query and
     its complete, distinct canonical scope_symbols. The server rejects changed membership.
+    For a Custom Query or preset over an explicit list, supply distinct canonical symbols from the
+    view's market. The list determines the entire analysis scope and includes adjusted rolling-year
+    price evidence. Omit symbol, local_query, scope_symbols and run_id in this case.
     """
     identity = admin()
+    if symbols is not None and (
+        kind != "custom_query" or view == "backtest"
+        or any(value is not None for value in (symbol, run_id, local_query, scope_symbols))
+    ):
+        raise ValueError("An explicit analysis list requires a strategy-page Custom Query without another scope.")
     context = None
     if view == "backtest":
         if not run_id:
@@ -647,20 +656,27 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
     else:
         ops.validate_view(view)
         market = view.split("_", 1)[0]
+    if symbols is not None and FileInfo.resolve_analysis_symbols(market, symbols) != symbols:
+        raise ValueError("Use the complete list of distinct confirmed stock symbols.")
     selected = FileInfo.resolve_analysis_instrument(symbol, market, allow_unlisted=view == "backtest")[1] if symbol else ""
     if kind == "stock_analysis" and not selected:
         raise ValueError("A symbol is required for stock_analysis")
     if preset:
-        from finance.dashreport.pages.common_prompt_presets import common_prompt_for_value
+        from finance.dashreport.pages.common_prompt_presets import load_common_prompt_presets
 
         if kind != "custom_query" or prompt:
             raise ValueError("A preset applies to custom_query without a separate prompt")
-        prompt = common_prompt_for_value(preset)
+        chosen = next((item for item in load_common_prompt_presets() if item["value"] == preset), None)
+        if chosen and chosen.get("requires_symbol") and symbols is not None:
+            if len(symbols) != 1:
+                raise ValueError("Choose one stock for this analysis preset.")
+            selected = symbols[0]
+        prompt = chosen["prompt"] if chosen else None
     if kind == "custom_query" and (not prompt or len(prompt) > 8000):
         raise ValueError("Custom Query needs a prompt between 1 and 8,000 characters")
     if (local_query or year_return) and (kind != "custom_query" or view == "backtest"):
         raise ValueError("Local research inputs require a strategy-page Custom Query.")
-    if year_return and not selected:
+    if year_return and not (selected or symbols):
         raise ValueError("Choose one stock for the rolling-year price return.")
 
     scoped_result = None
@@ -696,7 +712,9 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         else:
             from finance.utility.custom_query import run_custom_query
 
-            if local_query or year_return:
+            if symbols is not None:
+                analysis_context = {"confirmed_symbols": symbols}
+            elif local_query or year_return:
                 analysis_context = {"year_return": year_return}
                 if scoped_result is not None:
                     analysis_context.update(strategy_query=scoped_result, scope_symbols=scope_symbols)
@@ -711,6 +729,8 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                 on_reasoning_summary_delta=reasoning_delta,
             )
         result = {"analysis": answer, "view": view, "symbol": selected or None, "run_id": run_id}
+        if symbols is not None:
+            result["symbols"] = symbols
         if local_query:
             result["local_data"] = analysis_context["strategy_query"]
             result["local_query"] = local_query.model_dump()

@@ -1,5 +1,17 @@
 # Strategy Assistant evidence extraction
 
+## Checking whole-page analysis scope
+
+If the input has `task: "whole_page_analysis"`, classify the scope of the analysis the user requested in `user_turns`. The final turn is the latest request or answer to a clarification. Use earlier supplied turns only to complete that request. Return only `{"scope":"whole_page"|"restricted"|"unclear","reference":string|null}`.
+
+- Use `whole_page` when the user clearly chooses the strategy page or its holdings as the complete universe. An expressly requested whole portfolio or an assessment across the named page's holdings supports this. Quote the exact user phrase that establishes that universe. The proposed `view` is context, not evidence that the user chose it.
+- Use `restricted` when the user specifies company names, codes, a subset, filters, or refers to an earlier list or result. A preset and its default behavior never expand that scope.
+- Use `unclear` when there is no identifiable universe or the first choice remains unresolved. A preset name or number alone does not establish a scope. For an unclear scope use `reference: null`.
+
+## Extracting references
+
+For inputs without `task`, use the extraction instructions below.
+
 The planner chose structured actions, but left some requested evidence fields empty. Extract missing references only. Return a JSON object with an `evidence` array. Do not change the intent, page, scheduled task, ranking metric, or other arguments.
 
 For each indexed action, use `action` as the index and supply `page_reference`, `basis_reference`, and `task_reference`. Fill only the requested fields. Quote a short, exact substring from the user's message or earlier conversation that supports the action's existing selection. For a page, the quote must identify the market or a full strategy page. For a scheduled task, the quote must identify the selected job by name, or by market and job type. A market alone suffices only for that market's stock strategy in a strategy context. For ranking, quote the words naming the metric or original ordering; an ordinal can support existing page rank. When there is no suitable quotation, set the field to null. Do not infer quotes from the selected arguments or from tool data.

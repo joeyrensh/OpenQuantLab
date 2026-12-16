@@ -9,6 +9,7 @@ import pandas as pd
 
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
+from finance.utility.fileinfo import FileInfo
 from finance.utility.llm_client import (
     get_llm_feature_settings,
     get_llm_settings,
@@ -2711,6 +2712,33 @@ def _scoped_holdings_context(page, market, result, scope_symbols, selected_symbo
     return "\n\n".join(context)
 
 
+def _rolling_year_price_context(market, symbols):
+    sessions = trading_days_per_year()
+    try:
+        trade_date = _latest_trade_date(market)
+        returns = _load_returns(market, symbols, trade_date, {
+            "window_type": "sessions", "window_value": sessions,
+        }).set_index("symbol")
+    except (OSError, KeyError, ValueError):
+        evidence = [f"Local adjusted rolling-year price history is unavailable for {', '.join(symbols)}."]
+    else:
+        evidence = []
+        for symbol in symbols:
+            row = returns.loc[symbol] if symbol in returns.index else None
+            evidence.append(
+                f"{symbol}: adjusted close return {_fmt_pct(row['return_pct'])} "
+                f"from {row['window_start_date']} to {trade_date} ({sessions} trading sessions)."
+                if row is not None and row["window_complete"]
+                else f"No complete adjusted {sessions}-session return for {symbol} through {trade_date}."
+            )
+    return "\n".join([
+        "Verified rolling-year price return, separate from position PNL:",
+        *evidence,
+        "Use these local values for price return. Confirm fundamentals with linked web sources "
+        "and distinguish web estimates from local figures.",
+    ])
+
+
 def run_custom_query(
     query,
     page,
@@ -2804,6 +2832,24 @@ def run_custom_query(
             on_progress=report_answer_event if on_progress else None,
             on_thinking_delta=report_answer_reasoning if on_thinking_delta else None,
             on_reasoning_summary_delta=answer_summary if on_reasoning_summary_delta else None,
+        )
+
+    symbols = query_context.get("confirmed_symbols")
+    if symbols is not None:
+        if on_progress:
+            on_progress("Loading evidence for the confirmed instruments…")
+        page_context = (
+            f"Confirmed instruments ({len(symbols)}) in market {market.upper()}: {', '.join(symbols)}. "
+            "This list is the entire analysis and research scope, including when a preset refers to all holdings."
+        )
+        try:
+            names, _ = FileInfo.latest_instruments(market)
+        except (OSError, ValueError):
+            names = {}
+        directory = "\n".join(f"- {symbol}: {names.get(symbol) or 'name unavailable'}" for symbol in symbols)
+        return answer(
+            f"Confirmed instrument directory:\n{directory}\n\n"
+            + _rolling_year_price_context(market, symbols)
         )
 
     scope_symbols = query_context.get("scope_symbols")
@@ -3083,26 +3129,6 @@ def run_custom_query(
             "Separate local figures from web evidence and include source links for web claims."
         )
     if query_context.get("year_return") and selected_symbol:
-        try:
-            date_key = _latest_trade_date(market)
-            sessions = trading_days_per_year()
-            annual = _load_returns(market, [selected_symbol], date_key, {
-                "window_type": "sessions", "window_value": sessions,
-            })
-            if annual.empty or not annual.iloc[0]["window_complete"]:
-                evidence = f"No complete adjusted {sessions}-session return for {selected_symbol} through {date_key}."
-            else:
-                result = annual.iloc[0]
-                evidence = (
-                    f"{selected_symbol}: adjusted close return {_fmt_pct(result['return_pct'])} "
-                    f"from {result['window_start_date']} to {date_key} ({sessions} trading sessions)."
-                )
-        except (OSError, KeyError, ValueError):
-            evidence = f"Local adjusted rolling-year price history is unavailable for {selected_symbol}."
-        data_context += (
-            f"\n\nVerified rolling-year price return, separate from position PNL:\n{evidence}\n"
-            "Use this local value for the requested price return. Confirm fundamentals with linked web sources "
-            "and distinguish web estimates from local figures."
-        )
+        data_context += "\n\n" + _rolling_year_price_context(market, [selected_symbol])
 
     return answer(data_context)

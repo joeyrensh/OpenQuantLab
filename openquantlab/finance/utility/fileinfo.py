@@ -184,6 +184,13 @@ class FileInfo:
         return cls._resolve_instrument_symbols(market, terms, allow_unlisted=True)
 
     @classmethod
+    def resolve_analysis_symbols(cls, market, terms):
+        """Resolve a requested list to distinct instruments in the market snapshot."""
+        if not isinstance(terms, (list, tuple)):
+            raise ValueError("Specify a list of stock or ETF symbols or names.")
+        return cls._resolve_instrument_symbols(market, terms, allow_unlisted=False)
+
+    @classmethod
     def resolve_analysis_instrument(cls, term, market=None, *, allow_unlisted=False):
         """Return the market and canonical analysis symbol from the daily instrument directory."""
         if not isinstance(term, str) or not term.strip() or len(term) > 160:

@@ -170,6 +170,17 @@ class TestChatRecoveryBrowser(unittest.TestCase):
             "id": ANALYSIS_PREVIEW, "tool": "submit_analysis", "view": view, "kind": kind, **fields,
         }}
 
+    def test_analysis_confirmation_shows_exact_instrument_list_and_count(self):
+        self.analysis_preview(view="cn", kind="custom_query", symbols=["SH601808", "SZ300191", "SH600583"],
+                              symbol_count=3, scope_summary="指定标的名单", year_return=True)
+        self.open_chat()
+        self.send("分析中海油服、潜能恒信、海油工程的基本面和近1年走势")
+        card = self.page.locator(".confirmation")
+        expect(card.get_by_role("cell", name="SH601808, SZ300191, SH600583", exact=True)).to_be_visible()
+        expect(card.get_by_role("row", name="Instruments 3", exact=True)).to_be_visible()
+        expect(card.get_by_role("cell", name="Adjusted rolling-year return", exact=True)).to_be_visible()
+        self.assertEqual(self.confirm_calls, [])
+
     def test_reload_restores_pending_clarification_and_one_word_reply_reaches_confirmation(self):
         original = "查询动态持仓，分析是否具备低估价值股票"
         question = "请选择要分析的市场。"

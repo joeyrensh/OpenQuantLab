@@ -1391,7 +1391,8 @@
       const countLabel = preview.scope_summary ? (count === 1 ? "matching instrument" : "matching instruments") : "matching records";
       const rows = [
         ["View", preview.view], ["Type", preview.kind === "stock_analysis" ? "Stock analysis" : "Custom query"],
-        ["Symbols", preview.symbol], ["Preset", preview.preset], ["Custom question", preview.prompt],
+        ["Symbols", preview.symbols?.join(", ") || preview.symbol],
+        ["Instruments", preview.symbol_count], ["Preset", preview.preset], ["Custom question", preview.prompt],
         ["Filter scope", preview.scope_summary],
         ["Strategy data", count == null ? null : `${count} ${countLabel}`],
         ["Price history", preview.year_return ? "Adjusted rolling-year return" : null],

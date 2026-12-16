@@ -28,7 +28,7 @@ from finance import FINANCE_ROOT
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.chat_state import ChatState
 from finance.dashreport.chat_context import (
-    Clarification, ConversationStore, MARKET_ALIASES, RANK_ALIASES, STRATEGY_ALIASES,
+    Clarification, ConversationStore, InstrumentSet, MARKET_ALIASES, RANK_ALIASES, STRATEGY_ALIASES,
     dimensions, market_answer, view_conflicts,
 )
 from finance.dashreport.pages.cron_manager import CronManager
@@ -38,7 +38,7 @@ from finance.mcp_service.schemas.strategy_reads import (
     TradeDateOffset, TradeDateOutput,
 )
 from finance.mcp_service.scheduled_runs import ScheduledTask
-from finance.utility.fileinfo import AmbiguousBacktestSymbol, CN_SYMBOL, FileInfo
+from finance.utility.fileinfo import AmbiguousBacktestSymbol, CN_SYMBOL, FileInfo, InstrumentNotFound
 from finance.utility.llm_client import (
     LLMOutputLimitError, LLMResponseError, configure_structured_output, get_llm_settings, request_llm,
 )
@@ -236,11 +236,21 @@ class InstrumentReference(BaseModel):
     source: Literal["last_lookup", "last_backtest", "observed_lookup"]
 
 
-class StrategyResearchIntent(BaseModel):
+class AnalysisSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    intent: Literal["strategy_research"]
+    intent: Literal["strategy_research", "analysis_preset"]
     view: StrategyView | None
     symbol: str | InstrumentReference | None
+    symbols: list[Annotated[str, Field(min_length=1, max_length=160)]] | None = Field(
+        default=None, min_length=1, max_length=100, description="Each explicitly requested name or ticker, quoted separately.",
+    )
+    instrument_set_ref: ConversationId | None = Field(
+        default=None, description="Exact ID of the verified instrument_set from this conversation.",
+    )
+
+
+class StrategyResearchIntent(AnalysisSelection):
+    intent: Literal["strategy_research"]
     year_return: bool
     steps: list[QueryStep] | None
     result_ref: str | None = Field(
@@ -256,15 +266,12 @@ class StrategyResearchIntent(BaseModel):
         return data
 
 
-class AnalysisPresetIntent(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class AnalysisPresetIntent(AnalysisSelection):
     intent: Literal["analysis_preset"]
-    view: StrategyView | None
-    symbol: str | InstrumentReference | None
     preset: str | None
     number: int | None
-    scope: Literal["whole_page", "result_ref"] | None = Field(
-        default=None, description="Use the ordinary preset scope or an explicitly selected filtered holdings result."
+    scope: Literal["whole_page", "result_ref", "instruments"] | None = Field(
+        default=None, description="Select the whole page, an exact holdings result, or a verified instrument list."
     )
     result_ref: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{32}$", description="Server result ID from filtered_results, or null for whole_page."
@@ -369,6 +376,12 @@ class PlanEvidence(BaseModel):
     evidence: list[IntentEvidence]
 
 
+class WholePageEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: Literal["whole_page", "restricted", "unclear"]
+    reference: str | None
+
+
 @dataclass(frozen=True)
 class PlannedCall:
     name: str
@@ -377,7 +390,7 @@ class PlannedCall:
     result_target: str | None = None
     unavailable: str | None = None
     row_number: int | None = None
-    analysis_scope: Literal["whole_page", "result_ref"] | None = None
+    analysis_scope: Literal["whole_page", "result_ref", "instruments"] | None = None
     result_ref: str | None = None
 
 
@@ -385,6 +398,7 @@ class PlannedCall:
 class InstrumentEvidence:
     matches: set[tuple[Market, str]] = field(default_factory=set)
     multiple: bool = False
+    searches: dict[tuple[Market, str], str | None] = field(default_factory=dict)
 
     @property
     def ambiguous(self):
@@ -402,6 +416,16 @@ class InstrumentEvidence:
         if evidence.matches or evidence.multiple:
             self.matches.update(evidence.matches)
             self.multiple = evidence.multiple
+        self.searches.update(evidence.searches)
+
+    def instrument_set(self):
+        if not self.searches or None in self.searches.values():
+            return None
+        markets = {market for market, _ in self.searches}
+        symbols = tuple(dict.fromkeys(self.searches.values()))
+        if len(markets) != 1 or len(symbols) < 2:
+            return None
+        return InstrumentSet(markets.pop(), tuple(term for _, term in self.searches), symbols)
 
     def add_result(self, action, data, lookup_turns):
         if action.name == "search_instruments":
@@ -423,6 +447,8 @@ class InstrumentEvidence:
         complete = data["offset"] == 0 and data["next_offset"] is None and data["total"] == len(rows)
         filtered_symbol = action.arguments.get("symbol")
         exact = action.name == "query_table" and isinstance(filtered_symbol, str) and symbols == {filtered_symbol.upper()}
+        if action.name == "search_instruments" and complete and data["total"] == 1 and len(symbols) == 1:
+            self.searches[(market, data["query"])] = next(iter(symbols))
         if len(symbols) == 1 and (selected or complete or exact):
             self.matches.add((market, next(iter(symbols))))
         else:
@@ -791,7 +817,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
                last_instrument=None, pending_action=None, last_backtest_id=None, last_scheduled_task=None, *,
                settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None,
                last_instrument_ambiguous=False, observed_instrument_ambiguous=False, on_public_summary=None,
-               pending_clarification=None, continuation_view=None, filtered_results=()):
+               pending_clarification=None, continuation_view=None, filtered_results=(), instrument_set=None):
     context = {
         "tools": [tool for tool in tools if tool["name"] not in ACCOUNT_WRITE],
         "account_tools": [tool["name"] for tool in tools if tool["name"] in ACCOUNT_WRITE],
@@ -809,6 +835,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "pending_clarification": pending_clarification,
         "continuation_view": continuation_view,
         "filtered_results": filtered_results,
+        "instrument_set": instrument_set,
         "observed_instrument_lookup": observed_lookup.model_dump() if observed_lookup else None,
         "observed_instrument_ambiguous": observed_instrument_ambiguous,
     }
@@ -858,6 +885,22 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
 
     supply_plan_evidence(plan, context, llm_settings)
     return plan
+
+
+def whole_page_requested(turns, view, settings):
+    """Require independent, verbatim scope evidence before allowing a whole-page analysis."""
+    context = {"task": "whole_page_analysis", "user_turns": turns, "view": view}
+    prompt = CHAT_EVIDENCE_PROMPT.read_text(encoding="utf-8") + "\n" + json.dumps(context, ensure_ascii=False)
+    options = {
+        **settings, "max_output_tokens": min(settings.get("max_output_tokens", 1024), 1024),
+        "structured_output": {**(settings.get("structured_output") or {}),
+                                           "schema_name": "mobile_chat_analysis_scope"},
+    }
+    try:
+        evidence = request_plan(options, prompt, WholePageEvidence)
+    except (ValueError, RuntimeError, OpenAIError):
+        return False
+    return evidence.scope == "whole_page" and any(mentions(turn, evidence.reference) for turn in turns)
 
 
 async def run_plan_round(emit, round_number, *args, **kwargs):
@@ -1056,9 +1099,29 @@ def _view_schedule_task(view):
     return STRATEGY_TASK_BY_MARKET.get(view.split("_", 1)[0]) if view else None
 
 
+def resolve_analysis_list(terms, market):
+    if market:
+        return market, FileInfo.resolve_analysis_symbols(market, terms)
+    matches, ambiguous = [], []
+    for candidate in ("cn", "us"):
+        try:
+            matches.append((candidate, FileInfo.resolve_analysis_symbols(candidate, terms)))
+        except InstrumentNotFound:
+            continue
+        except AmbiguousBacktestSymbol as exc:
+            ambiguous.append(exc)
+    if len(matches) + len(ambiguous) > 1:
+        raise ValueError("请指定这组股票的市场：A 股或美股。")
+    if ambiguous:
+        raise ambiguous[0]
+    if not matches:
+        raise ValueError("无法在同一市场匹配完整名单。请确认市场和各标的名称或代码。")
+    return matches[0]
+
+
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
                        history=(), last_scheduled_task=None, observed_lookup=None, continuation=None,
-                       filtered_results=None):
+                       filtered_results=None, instrument_set=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -1089,6 +1152,26 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if market and market != "all" and len(markets) == 1 and market not in markets:
             ask("计划中的市场与当前请求不一致。请确认 A 股或美股。",
                 "The planned market conflicts with the request. Confirm A-shares or US equities.")
+
+    def analysis_instruments(intent):
+        """Ground literal terms in the request or resolve a server-owned lookup list."""
+        if not (intent.symbols or intent.instrument_set_ref):
+            return intent.view, None
+        if intent.symbol or intent.result_ref or (intent.symbols and intent.instrument_set_ref):
+            raise InvalidQueryPlan("Choose only one analysis scope: an instrument list, one symbol, or filtered holdings.")
+        if intent.instrument_set_ref:
+            if not instrument_set or intent.instrument_set_ref != instrument_set.id:
+                raise InvalidQueryPlan("This instrument list is unavailable. Use the active instrument_set ID or ask for the names or codes.")
+            if intent.view and intent.view.split("_", 1)[0] != instrument_set.market:
+                raise InvalidQueryPlan("Keep the market of the verified instrument list.")
+            return intent.view or instrument_set.market, list(instrument_set.symbols)
+        turns = continuation.turns(text) if continuation else (text,)
+        if any(not any(mentions(turn, term, whole_symbol=True) for turn in turns) for term in intent.symbols):
+            raise InvalidQueryPlan("Quote each instrument separately from the user's request, or use the verified instrument_set ID.")
+        markets = dimensions("\n".join(turns), MARKET_ALIASES)
+        if len(markets) > 1:
+            ask("请确认这组标的属于同一个市场。", "Confirm the single market for this instrument list.")
+        return intent.view or next(iter(markets), None), intent.symbols
 
     def selected_page(intent):
         markets = dimensions(text, MARKET_ALIASES)
@@ -1129,6 +1212,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if intent.name in ACCOUNT_WRITE:
                 raise HTTPException(422, "Open the account form to enter the account fields.")
             arguments = action_arguments(intent)
+            if intent.name == ANALYSIS and (arguments.get("kind") == "custom_query" or "symbols" in arguments):
+                raise InvalidQueryPlan("Use strategy_research or analysis_preset to bind the analysis scope.")
             if uses_generic_schedule_tool(intent.name, arguments):
                 raise HTTPException(422, "The assistant did not provide a structured schedule request.")
             if intent.name in {"query_strategy_data", BACKTEST, "get_scheduled_strategy_status", SCHEDULED_LOG_WATCH}:
@@ -1253,7 +1338,13 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 preset = numbered
             if preset is None:
                 raise InvalidPresetSelector("Select a preset name or a 1-based number from analysis_presets.")
-            view, result_ref = intent.view, intent.result_ref
+            selected = next(item for item in presets if item["value"] == preset)
+            if intent.symbol and not selected.get("requires_symbol") and intent.scope != "result_ref":
+                raise InvalidQueryPlan("For a portfolio preset on a named stock, use the explicit instrument list scope.")
+            view, symbols = analysis_instruments(intent)
+            result_ref = intent.result_ref
+            if (intent.scope == "instruments") != bool(symbols):
+                raise InvalidQueryPlan("Use scope=instruments with the exact named list or its verified instrument_set ID.")
             if intent.scope == "result_ref" and filtered_results:
                 if result_ref is None:
                     eligible = [result for result in filtered_results.values()
@@ -1262,12 +1353,14 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                         result_ref = eligible[0].id
                 if view is None and (matched := filtered_results.get(result_ref)):
                     view = matched.query.view
-            if not view and not intent.symbol:
+            if not view and not (intent.symbol or symbols):
                 ask("要在哪个策略页面执行该分析？", "Which strategy page should I analyze?")
             check_view(view)
             arguments = {"view": view, "kind": "custom_query", "preset": preset}
             if intent.symbol:
                 arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
+            if symbols:
+                arguments["symbols"] = symbols
             calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=intent.scope, result_ref=result_ref))
             continue
 
@@ -1378,7 +1471,13 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                     calls.append(chart)
             continue
 
-        filtered_research = None
+        filtered_research, symbols = None, None
+        if isinstance(intent, StrategyResearchIntent):
+            view_id, symbols = analysis_instruments(intent)
+            if symbols and intent.steps is not None:
+                raise InvalidQueryPlan("Use the verified instrument list without holdings query steps.")
+            if view_id != intent.view:
+                intent = intent.model_copy(update={"view": view_id})
         if isinstance(intent, StrategyResearchIntent) and intent.result_ref:
             filtered_research = (filtered_results or {}).get(intent.result_ref)
             if not filtered_research or intent.view not in (None, filtered_research.query.view):
@@ -1391,7 +1490,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         else:
             check_view(intent.view)
             view = views.get(intent.view)
-        if isinstance(intent, StrategyResearchIntent) and not intent.symbol and filtered_research is None:
+        if isinstance(intent, StrategyResearchIntent) and not (intent.symbol or symbols or filtered_research):
             source_turns = continuation.turns(text) if continuation else (text,)
             source = "\n".join(source_turns)
             if not dimensions(source, MARKET_ALIASES) and not (
@@ -1411,7 +1510,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 ask("要从哪张表选择这一行？", "Which table should I select this row from?")
             calls.append(PlannedCall("list_views", {}, result_tool="table_catalog", result_target=intent.view))
             continue
-        if not view and not (isinstance(intent, StrategyResearchIntent) and intent.symbol and intent.steps is None):
+        if not view and not (isinstance(intent, StrategyResearchIntent) and (intent.symbol or symbols) and intent.steps is None):
             ask("要查看哪个页面？请指定 A 股或美股，以及主策略或动态策略。",
                 "Which page should I use: A-share or US, main or dynamic strategy?")
         if isinstance(intent, (ComposedQueryIntent, StrategyResearchIntent)):
@@ -1447,7 +1546,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                     ask("每页行数须在 1 到 200 之间。", "The page size must be between 1 and 200.")
                 calls.append(PlannedCall("query_strategy_data", parameters.model_dump(exclude={"tool", "offset"})))
                 continue
-            if intent.year_return and not intent.symbol:
+            if intent.year_return and not (intent.symbol or symbols):
                 ask("要计算哪只股票的近一年涨幅？", "Which stock should I use for the rolling-year return?")
             research_prompt = text
             if continuation:
@@ -1460,11 +1559,14 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             arguments = {"view": intent.view, "kind": "custom_query", "prompt": research_prompt}
             if intent.symbol:
                 arguments["symbol"] = intent.symbol.model_dump() if isinstance(intent.symbol, InstrumentReference) else intent.symbol
+            if symbols:
+                arguments["symbols"] = symbols
             if query:
                 arguments["local_query"] = query.model_dump()
             if intent.year_return:
                 arguments["year_return"] = True
-            calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope="result_ref" if filtered_research else None,
+            scope = "instruments" if symbols else "result_ref" if filtered_research else None
+            calls.append(PlannedCall(ANALYSIS, arguments, analysis_scope=scope,
                                      result_ref=intent.result_ref))
             continue
         if intent.table is None:
@@ -1573,7 +1675,7 @@ def register_mobile_chat(server, session_claims):
             return arguments, arguments
 
         if action == ANALYSIS:
-            allowed = {"view", "kind", "symbol", "prompt", "preset", "run_id", "local_query", "year_return"}
+            allowed = {"view", "kind", "symbol", "symbols", "prompt", "preset", "run_id", "local_query", "year_return"}
             arguments = {key: value for key, value in arguments.items() if value is not None}
             kind, view = arguments.get("kind"), arguments.get("view")
             term, prompt, preset = (arguments.get(key) for key in ("symbol", "prompt", "preset"))
@@ -1582,6 +1684,16 @@ def register_mobile_chat(server, session_claims):
             if view not in (None, "cn", "us", "cn_dynamic", "us_dynamic", "backtest"):
                 raise HTTPException(422, "Choose a strategy view.")
             market = view.split("_", 1)[0] if view and view != "backtest" else None
+            symbols = None
+            if (terms := arguments.get("symbols")) is not None:
+                if (kind != "custom_query" or view == "backtest" or term is not None
+                        or scope_result is not None or "local_query" in arguments):
+                    raise HTTPException(422, "Use one explicit instrument list with Custom Query.")
+                try:
+                    market, symbols = await asyncio.to_thread(resolve_analysis_list, terms, market)
+                except ValueError as exc:
+                    raise ClarificationNeeded(str(exc)) from None
+                arguments["symbols"] = symbols
             if view == "backtest":
                 run_id = arguments.get("run_id")
                 if tracked_job(role, owner, run_id).kind != "backtest":
@@ -1690,7 +1802,7 @@ def register_mobile_chat(server, session_claims):
                 chosen = next((item for item in presets if item["value"] == preset), None)
                 if not chosen:
                     raise HTTPException(422, "That analysis preset is unavailable.")
-                if chosen.get("requires_symbol", False) and not symbol:
+                if chosen.get("requires_symbol", False) and not (symbol or (symbols and len(symbols) == 1)):
                     raise ClarificationNeeded(
                         "这个分析预设需要一个标的。请输入股票名称或代码。"
                         if re.search(r"[\u3400-\u9fff]", message.text)
@@ -1704,7 +1816,8 @@ def register_mobile_chat(server, session_claims):
                                              or "year_return" in arguments):
                 raise HTTPException(422, "Use only the observed holdings filter for this analysis.")
             if "local_query" in arguments or "year_return" in arguments:
-                if kind != "custom_query" or view == "backtest" or (arguments.get("year_return") is True and not symbol):
+                if (kind != "custom_query" or view == "backtest"
+                        or (arguments.get("year_return") is True and not (symbol or symbols))):
                     raise HTTPException(422, "Use a strategy Custom Query and choose a stock for a rolling-year return.")
                 if "year_return" in arguments and type(arguments["year_return"]) is not bool:
                     raise HTTPException(422, "Invalid rolling-year return option.")
@@ -1717,7 +1830,10 @@ def register_mobile_chat(server, session_claims):
                         with suppress(ValueError):
                             scope_query = validate_analysis_scope_query(query, view)
                 research["year_return"] = arguments.get("year_return", False)
-            if preset and scope_query is None:
+            if symbols:
+                research.update(symbol_count=len(symbols),
+                                scope_summary="指定标的名单" if chinese else "Selected instruments")
+            elif preset and scope_query is None:
                 research["scope_summary"] = ("预设默认范围" if chinese else "Default preset scope")
             if scope_query is not None:
                 data = await call("query_strategy_data", {
@@ -2008,6 +2124,9 @@ def register_mobile_chat(server, session_claims):
                                 else:
                                     outputs.append(chart)
                             continue
+                        if action.name == "search_instruments":
+                            conversation.instrument_set = None
+                            evidence.searches[(arguments["market"], arguments["query"])] = None
                         data = await call(action.name, arguments)
                         evidence.add_result(action, data, continuation.turns(text) if continuation else (text,))
                         if action.result_tool == "chart_catalog":
@@ -2090,6 +2209,7 @@ def register_mobile_chat(server, session_claims):
                 last_scheduled_task = message.last_scheduled_task or _view_schedule_task(message.last_scheduled_market)
                 observations = []
                 observed_calls = []
+                whole_page_checks = {}
                 continuation_view = pending_clarification.view_after_market(text) if pending_clarification else None
                 pending_analysis = (AnalysisClarification.model_validate(pending_clarification.analysis)
                                     if pending_clarification and pending_clarification.analysis else None)
@@ -2126,6 +2246,7 @@ def register_mobile_chat(server, session_claims):
                                     pending_clarification=pending_clarification.prompt_fields() if pending_clarification else None,
                                     continuation_view=continuation_view,
                                     filtered_results=[reference.prompt_fields() for reference in reversed(conversation.results.values())],
+                                    instrument_set=conversation.instrument_set.prompt_fields() if conversation.instrument_set else None,
                                     observed_lookup=observed_lookup,
                                     last_instrument_ambiguous=message.last_instrument_ambiguous,
                                     observed_instrument_ambiguous=instrument_evidence.ambiguous,
@@ -2185,6 +2306,7 @@ def register_mobile_chat(server, session_claims):
                             strategy_view=message.strategy_view, history=history,
                             last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
                             continuation=continuation, filtered_results=conversation.results,
+                            instrument_set=conversation.instrument_set,
                         )
                     except InvalidPresetSelector as exc:
                         if remaining > 1:
@@ -2246,6 +2368,10 @@ def register_mobile_chat(server, session_claims):
                                         continue
                                     return clarify("请指定当前策略页面的一组有效持仓筛选结果。" if chinese else
                                                    "Choose a valid filtered holdings result for this strategy page.")
+                            elif action.analysis_scope == "instruments":
+                                if not arguments.get("symbols"):
+                                    return clarify("请提供要分析的标的名称或代码。" if chinese else
+                                                   "Which instruments should I analyze? Enter their names or tickers.")
                             elif arguments.get("preset") and (action.analysis_scope != "whole_page" or action.result_ref is not None):
                                 return clarify("要分析整页持仓，还是某次查询筛选出的标的？" if chinese else
                                                "Analyze the full page or the instruments from a specific filtered query?")
@@ -2259,6 +2385,24 @@ def register_mobile_chat(server, session_claims):
                                     continue
                                 return clarify("请选择要分析的持仓筛选结果。" if chinese else
                                                "Which filtered holdings should I analyze?")
+                            if (not scope_result and not arguments.get("symbol") and not arguments.get("symbols")
+                                    and not arguments.get("local_query") and arguments.get("kind") == "custom_query"):
+                                turns = continuation.turns(text) if continuation else (text,)
+                                key = (turns, arguments.get("view"))
+                                if key not in whole_page_checks:
+                                    async with planner_slots:
+                                        whole_page_checks[key] = await asyncio.to_thread(
+                                            whole_page_requested, *key, llm_settings,
+                                        )
+                                if not whole_page_checks[key]:
+                                    if remaining > 1:
+                                        observations.append({
+                                            "error": "The user did not specify a whole-page analysis. Use the exact "
+                                                     "instrument list or filtered result they requested, or ask for the missing scope.",
+                                        })
+                                        continue
+                                    return clarify("要分析哪些股票？请提供名称、代码或指出要使用的筛选结果。" if chinese else
+                                                   "Which stocks should I analyze? Specify the names, tickers, or filtered result.")
                         if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
                             data, _ = await preview(call, action.name, arguments, role, owner, message=message)
                             return {"results": [{"tool": "cron_preview", "data": data}]}
@@ -2322,6 +2466,8 @@ def register_mobile_chat(server, session_claims):
                     result = await execute_reads(actions, round_evidence)
                     conversation.clarification = None
                     instrument_evidence.merge_round(round_evidence)
+                    if instrument_evidence.searches:
+                        conversation.instrument_set = instrument_evidence.instrument_set()
                     reply = plan.reply[:600]
                     outputs = result["results"]
                     summarized = any("data" in item for item in observations)

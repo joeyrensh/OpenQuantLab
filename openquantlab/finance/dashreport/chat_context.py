@@ -112,10 +112,23 @@ class QueryResult:
                 "query": self.query.model_dump(mode="json")}
 
 
+@dataclass(frozen=True)
+class InstrumentSet:
+    market: str
+    terms: tuple[str, ...]
+    symbols: tuple[str, ...]
+    id: str = field(default_factory=lambda: uuid4().hex)
+    observed_at: float = field(default_factory=monotonic)
+
+    def prompt_fields(self):
+        return {"id": self.id, "market": self.market, "terms": self.terms, "symbols": self.symbols}
+
+
 @dataclass
 class Conversation:
     clarification: Clarification | None = None
     results: dict[str, QueryResult] = field(default_factory=dict)
+    instrument_set: InstrumentSet | None = None
     last_activity: float = field(default_factory=monotonic)
 
     def remember(self, query, data):
@@ -145,6 +158,8 @@ class ConversationStore:
         for result_id, result in tuple(state.results.items()):
             if result.observed_at <= now - SESSION_IDLE_SECONDS:
                 del state.results[result_id]
+        if state.instrument_set and state.instrument_set.observed_at <= now - SESSION_IDLE_SECONDS:
+            state.instrument_set = None
         state.last_activity = now
         self.conversations[key] = state
         if len(self.conversations) > MAX_CONVERSATIONS:

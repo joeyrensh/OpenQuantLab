@@ -18,6 +18,7 @@ from starlette.testclient import TestClient
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.mcp_service.chat_submissions import ChatSubmissions, RejectedSubmission
 from finance.utility import custom_query
+from finance.utility.fileinfo import FileInfo
 
 
 SUBMISSION = "a" * 32
@@ -245,6 +246,66 @@ class TestMCPChatSubmissionRPC(unittest.TestCase):
             self.assertEqual(rejected["status"], "rejected")
             self.assertIn("The filtered holdings changed.", rejected["error"])
             start.assert_called_once()
+
+    def test_explicit_analysis_list_bounds_free_research_and_presets(self):
+        symbols = ["SH601808", "SZ300191", "SH600583"]
+        names = {**dict(zip(symbols, ["中海油服", "潜能恒信", "海油工程"])), "SH600519": "贵州茅台"}
+        returns = pd.DataFrame({
+            "symbol": symbols[:2], "return_pct": [0.1, 0.2], "window_complete": [True, True],
+            "window_start_date": ["20251215", "20251215"],
+        })
+        completed = []
+
+        def run_job(_kind, _owner, operation, *, stream_output):
+            completed.append(operation("b" * 32, lambda _: None, lambda _: None, lambda *_: None))
+            return {"job_id": "b" * 32, "status": "queued"}
+
+        with (
+            TestClient(self.mcp.app, base_url="http://127.0.0.1") as client,
+            patch.object(FileInfo, "latest_instruments", return_value=(names, "20261215")),
+            patch.object(self.mcp.JOBS, "start", side_effect=run_job) as start,
+            patch.object(custom_query, "_load_holdings") as holdings,
+            patch.object(custom_query, "_latest_trade_date", return_value="20261215"),
+            patch.object(custom_query, "_load_returns", return_value=returns) as history,
+            patch.object(custom_query, "get_llm_settings", return_value={}),
+            patch.object(custom_query, "load_llm_prompt", return_value="Scoped prompt.") as template,
+            patch.object(custom_query, "request_llm", return_value="Scoped answer.") as model,
+        ):
+            base = {"view": "cn", "kind": "custom_query", "symbols": symbols}
+            for index, goal in enumerate((
+                {"prompt": "分析这三家公司的基本面和近一年走势", "year_return": True},
+                {"preset": "holdings_growth_value"},
+            ), start=1):
+                with self.subTest(goal=goal):
+                    request = {"submission_id": f"{index:032x}", "action": "submit_analysis",
+                               "arguments": {**base, **goal}}
+                    receipt = self.rpc(client, "admin", "submit_chat_confirmation", request)["structuredContent"]
+                    self.assertEqual(receipt["status"], "accepted")
+                    self.assertEqual(completed[-1]["symbols"], symbols)
+                    self.assertEqual(history.call_args.args[:3], ("cn", symbols, "20261215"))
+                    self.assertEqual(template.call_args.args, ("custom_query",))
+                    data = template.call_args.kwargs["data_context"]
+                    for symbol in symbols:
+                        self.assertIn(f"{symbol}: {names[symbol]}", data)
+                    self.assertNotIn("SH600519", data)
+                    self.assertIn("adjusted close return +10.00%", data)
+                    self.assertIn("return for SH600583 through 20261215", data)
+                    self.assertIn("Confirmed instruments (3)", template.call_args.kwargs["page_context"])
+
+            for index, invalid in enumerate((
+                {"preset": "selected_stock_value"},
+                {"prompt": "分析名单", "symbol": symbols[0]},
+                {"prompt": "分析名单", "symbols": [symbols[0], symbols[0]]},
+            ), start=3):
+                with self.subTest(invalid=invalid):
+                    request = {"submission_id": f"{index:032x}", "action": "submit_analysis",
+                               "arguments": {**base, **invalid}}
+                    receipt = self.rpc(client, "admin", "submit_chat_confirmation", request)["structuredContent"]
+                    self.assertEqual(receipt["status"], "rejected")
+            holdings.assert_not_called()
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(template.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ CONVERSATION = "c" * 32
 BACKTEST_RUN = "b" * 32
 FILTERED_RESEARCH = "分析A股动态持仓，其中持仓收益不超过50%的股票中，是否有低估和成长价值股"
 RETURN_LIMIT = {"op": "filter", "field": "PNL RATIO", "operator": "lte", "value": {"amount": 50, "unit": "percent"}}
+NAMED_HOLDINGS = {"SH601808": "中海油服", "SZ300191": "潜能恒信", "SH600583": "海油工程"}
 
 
 def plan(*actions, outcome="respond", reply="", **fields):
@@ -76,17 +77,25 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
                                     text="A股主策略行业按胜率排名，取第一", repair_field=AsyncMock())
 
 
+    def test_whole_page_scope_review_needs_a_verbatim_reference(self):
+        turns = ("对上述列表执行第一项分析",)
+        evidence = chat.WholePageEvidence(scope="whole_page", reference="整页持仓")
+        with patch.object(chat, "request_plan", return_value=evidence):
+            self.assertFalse(chat.whole_page_requested(turns, "cn", {}))
+
+
 class ConversationContextTest(TestCase):
     def setUp(self):
         self.planner = AsyncMock()
         self.writes = []
         self.matched_symbol = "NVDA"
+        self.search_data = {name: [{"SYMBOL": code, "NAME": name}] for code, name in NAMED_HOLDINGS.items()}
         self.presets = [PRESET, {"value": "risk_review", "label": "Risk review", "requires_symbol": False}]
         root = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(root) / "accounts.sqlite3")}))
         tools = [
             SimpleNamespace(name=name, description="", input_schema={})
-            for name in ("list_views", "list_analysis_presets", "query_strategy_data", "query_table",
+            for name in ("list_views", "list_analysis_presets", "query_strategy_data", "query_table", "search_instruments",
                          "get_backtest", "submit_analysis")
         ]
         session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=tools)))
@@ -108,6 +117,11 @@ class ConversationContextTest(TestCase):
                 return {"view": arguments["view"], "table": "detail", "total": 3,
                         "offset": arguments["offset"], "next_offset": None, "as_of": "2026-12-14",
                         "rows": [{"SYMBOL": self.matched_symbol}]}
+            if name == "search_instruments":
+                term = arguments["query"]
+                rows = self.search_data.get(term, [])
+                return {"market": arguments["market"], "query": term, "kind": "any",
+                        "as_of": "2026-12-15", "total": len(rows), "offset": 0, "next_offset": None, "rows": rows}
             if name == "get_backtest" and arguments["run_id"] == BACKTEST_RUN:
                 return {"run_id": BACKTEST_RUN, "status": "done", "market": "us", "symbols": ["INTC"]}
             self.writes.append((name, arguments))
@@ -117,6 +131,7 @@ class ConversationContextTest(TestCase):
         self.enterContext(patch.object(chat, "call_tool", call))
         self.enterContext(patch.object(chat, "get_llm_settings", return_value={"max_iterations": 4}))
         self.enterContext(patch.object(chat, "run_plan_round", self.planner))
+        self.whole_page = self.enterContext(patch.object(chat, "whole_page_requested", return_value=True))
         app = FastAPI()
         chat.register_mobile_chat(app, lambda: {"role": "admin", "sid": "isolated-session", "user_id": "fixture-user"})
         self.client = self.enterContext(TestClient(app, base_url="https://fixture.test"))
@@ -279,6 +294,55 @@ class ConversationContextTest(TestCase):
             result = self.message("分析这只股票的基本面", conversation_id=CONVERSATION, tab_scoped=True,
                                   last_instrument=lookup)
         self.assertEqual(result["confirmation"]["symbol"], "NVDA")
+
+    def test_direct_named_analysis_keeps_all_instruments_and_rolling_year(self):
+        requested = list(NAMED_HOLDINGS.values())
+        self.planner.return_value = plan(research() | {"symbols": requested, "year_return": True})
+        with patch.object(chat.FileInfo, "latest_instruments",
+                          side_effect=lambda market: (NAMED_HOLDINGS if market == "cn" else {}, "20261215")):
+            card = self.message("结合基本面和近1年走势，分析" + "、".join(requested))["confirmation"]
+        self.assertEqual(card["symbols"], list(NAMED_HOLDINGS))
+        self.assertEqual(card["symbol_count"], 3)
+        self.assertTrue(card["year_return"])
+        self.assertEqual(card["view"], "cn")
+        self.whole_page.assert_not_called()
+
+    def test_named_preset_binds_a_direct_list(self):
+        terms = list(NAMED_HOLDINGS.values())
+        self.planner.return_value = plan(preset("instruments") | {"view": "cn", "symbols": terms})
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=(NAMED_HOLDINGS, "20261215")):
+            card = self.message("针对" + "、".join(terms) + "执行内置分析第一项")["confirmation"]
+        self.assertEqual(card["symbols"], list(NAMED_HOLDINGS))
+        self.assertEqual(card["preset"], PRESET["label"])
+
+    def test_verified_directory_list_can_be_referenced_only_in_the_same_conversation(self):
+        terms = list(NAMED_HOLDINGS.values())
+        self.planner.return_value = plan(*[
+            {"intent": "instrument_search", "market": "cn", "query": term, "kind": None, "limit": None}
+            for term in terms
+        ])
+        result = self.message("查询" + "、".join(terms) + "的A股代码",
+                              conversation_id=CONVERSATION, tab_scoped=True)
+        self.assertEqual(len(result["results"]), 3)
+        self.whole_page.return_value = False
+        references = []
+
+        async def plan_from_context(_emit, round_number, *args, **kwargs):
+            if round_number == 1:
+                return plan(preset("whole_page") | {"view": "cn"})
+            if group := kwargs["instrument_set"]:
+                self.assertIn("did not specify a whole-page", kwargs["observations"][-1]["error"])
+                references.append(group["id"])
+            return plan(preset("instruments") | {"view": None, "instrument_set_ref": references[0]})
+
+        self.planner.side_effect = plan_from_context
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=(NAMED_HOLDINGS, "20261215")):
+            reply = self.message("对上述列表执行第一项分析", conversation_id=CONVERSATION, tab_scoped=True)
+            foreign = self.message("对上述列表执行第一项分析", conversation_id="a" * 32, tab_scoped=True)
+        self.assertEqual(reply["confirmation"]["symbols"], list(NAMED_HOLDINGS))
+        self.assertEqual(reply["confirmation"]["symbol_count"], 3)
+        self.assertTrue(foreign["clarification"])
+        self.assertNotIn("confirmation", foreign)
 
     def test_completed_backtest_can_supply_the_instrument_after_refresh(self):
         identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
