@@ -28,7 +28,8 @@ from finance import FINANCE_ROOT
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.chat_state import ChatState
 from finance.dashreport.chat_context import (
-    Clarification, ConversationStore, InstrumentSet, MARKET_ALIASES, MAX_STOCK_LISTS, QueryResult,
+    Clarification, ConversationStore, InstrumentSet, MARKET_ALIASES, MAX_CONVERSATIONS,
+    MAX_STOCK_LISTS, SESSION_IDLE_SECONDS, QueryResult,
     RANK_ALIASES, STRATEGY_ALIASES,
     dimensions, market_answer, view_conflicts,
 )
@@ -831,6 +832,20 @@ def stock_list_limit(settings):
     limit = settings.get("max_stock_lists", MAX_STOCK_LISTS)
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("features.mobile_chat.max_stock_lists must be an integer from 1 to 100")
+    return limit
+
+
+def session_idle_limit(settings):
+    limit = settings.get("session_idle_seconds", SESSION_IDLE_SECONDS)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("features.mobile_chat.session_idle_seconds must be a positive integer")
+    return limit
+
+
+def conversation_limit(settings):
+    limit = settings.get("max_conversations", MAX_CONVERSATIONS)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("features.mobile_chat.max_conversations must be a positive integer")
     return limit
 
 
@@ -2785,6 +2800,12 @@ def register_mobile_chat(server, session_claims):
             except ValueError as exc:
                 LOG.error("%s", exc)
                 raise HTTPException(503, "The Strategy Assistant stock list cache limit is misconfigured.") from None
+            try:
+                session_idle_seconds = session_idle_limit(llm_settings)
+                max_conversations = conversation_limit(llm_settings)
+            except ValueError as exc:
+                LOG.error("%s", exc)
+                raise HTTPException(503, "The Strategy Assistant conversation retention settings are misconfigured.") from None
             if emit:
                 await emit("stage", {"message": "Connecting to MCP…"})
             async with connect_mcp(role) as session:
@@ -2832,6 +2853,7 @@ def register_mobile_chat(server, session_claims):
                 history = [item[:1500] for item in message.history]
                 conversation = conversations.get(
                     owner, message.conversation_id, max_stock_lists=max_stock_lists,
+                    session_idle_seconds=session_idle_seconds, max_conversations=max_conversations,
                 )
                 pending_clarification = conversation.clarification
                 continuation = None

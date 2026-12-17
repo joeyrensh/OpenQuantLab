@@ -322,7 +322,8 @@ class ConversationStore:
             listed_group_ids=tuple(payload.get("listed_group_ids", ())),
         )
 
-    def get(self, owner, conversation_id, *, max_stock_lists=None):
+    def get(self, owner, conversation_id, *, max_stock_lists=None,
+            session_idle_seconds=SESSION_IDLE_SECONDS, max_conversations=MAX_CONVERSATIONS):
         now = monotonic()
         key = (owner, conversation_id)
         stock_list_limit = self.max_stock_lists if max_stock_lists is None else max_stock_lists
@@ -331,25 +332,25 @@ class ConversationStore:
             state = self._deserialize(payload) if payload else Conversation()
         else:
             for existing_key, existing_state in tuple(self.conversations.items()):
-                if existing_state.last_activity <= now - SESSION_IDLE_SECONDS:
+                if existing_state.last_activity <= now - session_idle_seconds:
                     del self.conversations[existing_key]
             state = self.conversations.pop(key, None) or Conversation()
         state.max_stock_lists = stock_list_limit
         for result_id, result in tuple(state.results.items()):
-            if result.observed_at <= now - SESSION_IDLE_SECONDS:
+            if result.observed_at <= now - session_idle_seconds:
                 del state.results[result_id]
         for set_id, instrument_set in tuple(state.instrument_sets.items()):
-            if instrument_set.observed_at <= now - SESSION_IDLE_SECONDS:
+            if instrument_set.observed_at <= now - session_idle_seconds:
                 del state.instrument_sets[set_id]
-        if state.instrument_set and state.instrument_set.observed_at <= now - SESSION_IDLE_SECONDS:
+        if state.instrument_set and state.instrument_set.observed_at <= now - session_idle_seconds:
             state.instrument_set = None
         state.trim_stock_lists()
         state.last_activity = now
         if self.storage:
-            self.current.set((owner, conversation_id, state))
+            self.current.set((owner, conversation_id, state, session_idle_seconds, max_conversations))
         else:
             self.conversations[key] = state
-            if len(self.conversations) > MAX_CONVERSATIONS:
+            while len(self.conversations) > max_conversations:
                 del self.conversations[next(iter(self.conversations))]
         return state
 
@@ -357,6 +358,6 @@ class ConversationStore:
         current = self.current.get()
         self.current.set(None)
         if current and self.storage:
-            owner, conversation_id, state = current
+            owner, conversation_id, state, session_idle_seconds, max_conversations = current
             self.storage.save_conversation(owner, conversation_id, self._serialize(state),
-                                          ttl=SESSION_IDLE_SECONDS, limit=MAX_CONVERSATIONS)
+                                          ttl=session_idle_seconds, limit=max_conversations)

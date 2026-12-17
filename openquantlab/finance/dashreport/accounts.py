@@ -21,10 +21,11 @@ import warnings
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
+from finance.utility.app_config import get_positive_config_int
 from werkzeug.security import check_password_hash
 
 
-SESSION_SECONDS = 24 * 60 * 60
+SESSION_SECONDS = get_positive_config_int("retention", "login_session_seconds", 24 * 60 * 60)
 ADMIN_USERNAME = "superadmin"
 _PASSWORDS = PasswordHasher(type=Type.ID)
 _SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")

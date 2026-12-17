@@ -105,9 +105,17 @@ providers:
     tools:
       - type: web_search
 
+retention:
+  login_session_seconds: 86400
+  submission_record_seconds: 86400
+
 features:
   mobile_chat:
     max_iterations: 4
+    # Idle time before a conversation and its stock lists expire, in seconds.
+    session_idle_seconds: 7200
+    # Maximum number of conversations retained by the server.
+    max_conversations: 256
     # Most recent instrument lists retained per tab (1–100).
     max_stock_lists: 6
     timeout_seconds: 35

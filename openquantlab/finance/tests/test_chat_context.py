@@ -17,6 +17,8 @@ import pandas as pd
 from finance.dashreport import chat
 from finance.dashreport.chat_context import ConversationStore
 from finance.mcp_service.operations import chart_views
+from finance.utility import app_config
+from finance.utility.app_config import get_positive_config_int
 from finance.utility.llm_client import get_llm_feature_settings
 from finance.utility.strategy_query import FilterStep, _filter
 
@@ -53,6 +55,15 @@ def research(view=None):
 
 
 class PlanGroundingTest(IsolatedAsyncioTestCase):
+    async def test_retention_settings_load_and_validate(self):
+        self.assertEqual(get_positive_config_int("retention", "login_session_seconds", 1), 86400)
+        self.assertEqual(get_positive_config_int("retention", "submission_record_seconds", 1), 86400)
+        for value in (0, -1, True, 2.5):
+            with self.subTest(value=value), patch.object(
+                app_config, "load_app_config", return_value={"retention": {"login_session_seconds": value}},
+            ), self.assertRaises(ValueError):
+                get_positive_config_int("retention", "login_session_seconds", 1)
+
     async def test_stock_list_limit_setting_is_validated(self):
         self.assertEqual(chat.stock_list_limit({"max_stock_lists": 4}), 4)
         self.assertEqual(chat.stock_list_limit({}), chat.MAX_STOCK_LISTS)
@@ -60,6 +71,20 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
         for invalid in (0, 101, True, 2.5):
             with self.subTest(value=invalid), self.assertRaises(ValueError):
                 chat.stock_list_limit({"max_stock_lists": invalid})
+
+    async def test_conversation_retention_settings_are_validated(self):
+        settings = get_llm_feature_settings("mobile_chat")
+        self.assertEqual(chat.session_idle_limit(settings), 7200)
+        self.assertEqual(chat.conversation_limit(settings), 256)
+        self.assertEqual(chat.session_idle_limit({}), chat.SESSION_IDLE_SECONDS)
+        self.assertEqual(chat.conversation_limit({}), chat.MAX_CONVERSATIONS)
+        for key, validator in (
+            ("session_idle_seconds", chat.session_idle_limit),
+            ("max_conversations", chat.conversation_limit),
+        ):
+            for invalid in (0, -1, True, 2.5):
+                with self.subTest(key=key, value=invalid), self.assertRaises(ValueError):
+                    validator({key: invalid})
 
     async def test_current_catalog_dimensions_ground_a_page_without_verbatim_quote(self):
         action = {**QUERY, "page_reference": "美股动态持仓，近10个交易日开仓",
@@ -300,6 +325,20 @@ class ConversationContextTest(TestCase):
 
         state = store.get("configured-owner", CONVERSATION, max_stock_lists=2)
         self.assertEqual(len(state.instrument_groups()), 2)
+
+    def test_configured_conversation_retention_limits_are_applied(self):
+        store = ConversationStore()
+        state = store.get("idle-owner", CONVERSATION, session_idle_seconds=1)
+        instrument_set = chat.InstrumentSet("us", ("Saved list",), ("NVDA",), observed_at=0)
+        state.remember_instrument_set(instrument_set)
+        state.last_activity = float("inf")
+
+        expired = store.get("idle-owner", CONVERSATION, session_idle_seconds=1)
+        self.assertEqual(expired.instrument_groups(), [])
+
+        store.get("other-owner", CONVERSATION, max_conversations=1)
+        restored = store.get("idle-owner", CONVERSATION, max_conversations=1)
+        self.assertEqual(restored.instrument_groups(), [])
 
     def test_mobile_chat_configured_limit_is_applied_and_reported_for_evicted_list(self):
         first_ref = None

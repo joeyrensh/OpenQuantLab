@@ -10,6 +10,7 @@ import stat
 from time import time
 
 from finance.dashreport.accounts import database_path
+from finance.utility.app_config import get_positive_config_int
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,7 @@ class TrackedJob:
 
 
 class ChatState:
-    retention_seconds = 86400
+    retention_seconds = get_positive_config_int("retention", "submission_record_seconds", 86400)
 
     def __init__(self):
         self.path = Path(str(database_path().absolute()) + ".chat.sqlite3")

@@ -10,12 +10,11 @@ from time import monotonic
 import httpx
 from dotenv import load_dotenv
 from openai import OpenAI
-from ruamel.yaml import YAML
 
-from finance import FINANCE_ROOT
+from finance.utility.app_config import APP_CONFIG_PATH, load_app_config
 
 
-LLM_CONFIG_PATH = FINANCE_ROOT / "conf" / "llm_config.yaml"
+LLM_CONFIG_PATH = APP_CONFIG_PATH
 
 
 class LLMResponseError(ValueError):
@@ -34,7 +33,7 @@ class LLMOutputLimitError(LLMResponseError):
 
 
 def _load_config():
-    return YAML(typ="safe").load(LLM_CONFIG_PATH.read_text(encoding="utf-8"))
+    return load_app_config(LLM_CONFIG_PATH)
 
 
 def show_full_dash_process():
