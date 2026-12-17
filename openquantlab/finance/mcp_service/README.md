@@ -49,6 +49,7 @@ Codex 配置示例：
 - 普通用户可以查看策略和图表、读取设置、提交回测并查看本身份提交的结果。
 - superadmin 另外可以调用 AI Analysis、Custom Query、保存线上参数，以及按名称执行已配置的六项 cron 任务。
 - MCP 角色独立于 Dash 浏览器登录。服务端根据令牌身份返回不同工具目录，并在执行管理操作时校验角色。
+- Strategy Assistant 每轮通过 MCP `tools/list` 获取当前角色可用的工具，并将工具描述和输入 schema 动态提供给规划器；`server.py` 中的工具 docstring、类型标注和 schema 是接口定义的事实来源，不另维护一份重复的静态工具目录。复杂返回结构应使用明确的返回类型或在工具描述中说明；角色权限、写操作确认和参数校验始终由服务端执行。
 - 如需给不同人或客户端单独发放凭据，可通过 provision.py add NAME user 或 provision.py add NAME superadmin 创建。provision.py revoke NAME 可撤销；服务会在下次请求时生效。完整命令的 Python 为 /root/openquantlab/finance/mcp_service/.venv/bin/python，脚本路径为 /root/openquantlab/finance/mcp_service/provision.py。
 
 superadmin 可用 `create_dash_user` 新增普通 Dash 登录账号，或用 `reset_dash_user_password`
@@ -95,7 +96,7 @@ Strategy Assistant 区分请求级 Context 和会话级 Memory，不把一次请
 - 持仓明细、减仓明细和 A 股 ETF 明细的非空查询结果都保存为可引用的会话名单；后续组合筛选会保留原始查询条件并生成新的名单引用，可用于 AI 分析或回测。AI 分析、预设和回测各自仍需单独确认，单纯筛选不触发确认卡。
 - 已核验的股票列表保存为按交易所和标的分组的 Instrument Set，包括行业成分股合并后的完整、去重且不超过 100 只的名单。
 - 行业目录、待续澄清、当前股票名单和“第几组”的编号都属于该标签页的对话 Memory。
-- 对话最多保留 6 个不同的股票列表或筛选结果；再次查询时，最新且仍有效的 6 组保留，最旧的一组淘汰。引用结果或股票列表时必须使用内存中已验证的 ID，不能用序号跨标签页猜测。
+- 每个标签页最多保留的股票列表数由 `conf/llm_config.yaml` 的 `features.mobile_chat.max_stock_lists` 配置（默认 6，允许 1–100）；达到上限后保留最新列表并淘汰最旧列表。引用已淘汰的列表时会明确提示保存上限并要求重新查询。引用结果或股票列表时必须使用内存中已验证的 ID，不能用序号跨标签页猜测。
 - 对话中的同一轮筛选、行业选择和分析可以组合使用。例如先筛出持仓，再用筛选结果的 `result_ref` 或编号执行分析；本轮已观察到的数据也可以直接用于下一轮筛选和分析。
 
 ### 边界、隔离和恢复

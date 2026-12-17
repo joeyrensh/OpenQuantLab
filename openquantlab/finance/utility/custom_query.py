@@ -52,180 +52,37 @@ _QUERY_OPERATIONS = {
     "dividend_yield",
     "industry_membership_difference",
 }
-_TOP_N_WORDS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-_DIVIDEND_YIELD_QUERY_RE = re.compile(
-    r"股息率|股利率|股息收益率|dividend\s+yield", re.I
-)
+def _validated_window(window):
+    if not isinstance(window, dict):
+        raise ValueError("A query-plan window must be an object")
+    window_type = window.get("window_type")
+    window_value = window.get("window_value")
+    if not isinstance(window_type, str) or window_type not in _WINDOW_TYPES:
+        raise ValueError(f"Unsupported query-plan window type: {window_type!r}")
+    if window_type in {"year_to_date", "since_open_date"}:
+        if type(window_value) is not int or window_value != 0:
+            raise ValueError(f"{window_type} windows must have a zero window_value")
+        return {"window_type": window_type, "window_value": 0}
+    maximum = 3650 if window_type == "calendar_days" else 5000
+    if type(window_value) is not int or not 1 <= window_value <= maximum:
+        raise ValueError(f"{window_type} window_value must be between 1 and {maximum}")
+    return {"window_type": window_type, "window_value": window_value}
 
 
-def _infer_top_n(query):
-    query = str(query or "")
-    match = re.search(r"(?:top\s*|前\s*)(\d{1,2})", query, re.I)
-    if match:
-        return max(1, min(10, int(match.group(1))))
-    match = re.search(r"前\s*([一二三四五六七八九十])", query)
-    if match:
-        return _TOP_N_WORDS[match.group(1)]
-    match = re.search(r"top\s+(one|two|three|four|five|six|seven|eight|nine|ten)\b", query, re.I)
-    if match:
-        return {
-            "one": 1,
-            "two": 2,
-            "three": 3,
-            "four": 4,
-            "five": 5,
-            "six": 6,
-            "seven": 7,
-            "eight": 8,
-            "nine": 9,
-            "ten": 10,
-        }[match.group(1).lower()]
-    return None
-
-
-def _infer_window(query):
-    query = str(query or "")
-    rolling_year_sessions = trading_days_per_year()
-    if re.search(r"今年以来|年初至今|本年以来|year.to.date|\bYTD\b", query, re.I):
-        return "year_to_date", 0
-    if re.search(r"持仓以来|开仓以来|买入以来|入场以来|since (?:entry|open)", query, re.I):
-        return "since_open_date", 0
-    if re.search(
-        r"近[一1]年|过去[一1]年|过去12个月|近12个月|last year|past year|12 months|1 year|one year",
-        query,
-        re.I,
-    ):
-        return "sessions", rolling_year_sessions
-    year_match = re.search(r"(?:近|最近|过去)?\s*(\d+)\s*年", query)
-    if year_match:
-        return "sessions", int(year_match.group(1)) * rolling_year_sessions
-    english_year_match = re.search(r"(?:last|past)?\s*(\d+)\s+years?", query, re.I)
-    if english_year_match:
-        return "sessions", int(english_year_match.group(1)) * rolling_year_sessions
-    if re.search(r"近半年|最近半年|过去半年|last six months|past six months", query, re.I):
-        return "sessions", max(1, rolling_year_sessions // 2)
-    if re.search(r"近一个月|最近一个月|过去一个月|last month|past month", query, re.I):
-        return "calendar_days", 30
-    month_match = re.search(r"(?:近|最近|过去)?\s*(\d+)\s*个?月", query)
-    if month_match:
-        return "calendar_days", int(month_match.group(1)) * 30
-    english_month_match = re.search(r"(?:last|past)?\s*(\d+)\s+months?", query, re.I)
-    if english_month_match:
-        return "calendar_days", int(english_month_match.group(1)) * 30
-    if re.search(r"昨天|昨日|上一交易日|yesterday", query, re.I):
-        return "sessions", 1
-
-    match = re.search(
-        r"(?:近|最近|过去|last|past)?\s*(\d+)\s*(?:个)?\s*(交易日|交易天|sessions?|calendar days?)",
-        query,
-        re.I,
-    )
-    if match:
-        unit = match.group(2).lower()
-        kind = "calendar_days" if unit.startswith("calendar") else "sessions"
-        return kind, int(match.group(1))
-
-    match = re.search(r"(?:近|最近|过去|last|past)?\s*(\d+)\s*(?:天|日|days?)", query, re.I)
-    if match:
-        return "calendar_days", int(match.group(1))
-    return "sessions", 10
-
-
-def _infer_operation(query):
-    query = str(query or "")
-    if _DIVIDEND_YIELD_QUERY_RE.search(query):
-        return "dividend_yield"
-    asks_industry_difference = bool(
-        re.search(r"行业|板块|industry|sector", query, re.I)
-        and re.search(r"未|没有|从未|未曾|不曾|never|no\s+", query, re.I)
-        and re.search(r"买入|开仓|成交|buy|opening", query, re.I)
-    )
-    if asks_industry_difference:
-        return "industry_membership_difference"
-    if re.search(
-        r"持仓.{0,10}(?:收益|盈亏|PNL|P&L)|(?:收益|盈亏).{0,10}持仓|"
-        r"realized|unrealized|holding.{0,12}(?:pnl|profit|return)|"
-        r"(?:pnl|profit|return).{0,12}holding",
-        query,
-        re.I,
-    ):
-        return "position_pnl"
-    return "standard"
-
-
-def _infer_strategy_sources(query, active_page=""):
-    query = str(query or "")
-    sources = []
-    if re.search(r"主策略|主页面|main\s+strategy|main\s+page", query, re.I):
-        sources.append("main")
-    if re.search(r"动态策略|动态页面|dynamic\s+strategy|dynamic\s+page", query, re.I):
-        sources.append("dynamic")
-    if re.search(r"回测|backtest", query, re.I):
-        sources.append("backtest")
-    if sources:
-        return list(dict.fromkeys(sources))
-    return ["active_page"]
-
-
-def _infer_symbol_scope(query, operation, selected_symbol="", model_scope=None):
-    """Keep explicit query scope ahead of the clicked-row context."""
-    query = str(query or "")
-    if operation == "industry_membership_difference":
-        return "industry_members"
-    if re.search(
-        r"选中(?:的)?(?:股票|个股|标的)|当前选中|选定(?:的)?(?:股票|个股|标的)|"
-        r"selected\s+(?:symbol|stock)|clicked\s+(?:symbol|stock)|this\s+stock",
-        query,
-        re.I,
-    ):
-        return "selected_symbol"
-    if re.search(
-        r"动态持仓(?:列表)?|持仓列表|持仓中的股票|持仓股票|全部持仓|所有持仓|"
-        r"portfolio\s+holdings|current\s+holdings|all\s+holdings|holdings\s+list|positions\s+list",
-        query,
-        re.I,
-    ):
-        return "active_universe"
-    if model_scope in {
-        "selected_symbol",
-        "active_universe",
-        "strategy_universe",
-        "industry_members",
-    }:
-        return model_scope
-    return "selected_symbol" if selected_symbol else "strategy_universe"
-
-
-def _default_data_sources(scope, operation):
-    if operation == "industry_membership_difference":
-        return ["industry_map", "strategy_history"]
-    if operation == "position_pnl":
-        return ["holdings_snapshot", "strategy_history"]
-    if operation == "dividend_yield":
-        return ["corporate_actions", "market_history"]
-    if scope == "industries":
-        return [
-            "holdings_snapshot",
-            "industry_map",
-            "industry_rank",
-            "industry_performance",
-            "market_history",
-        ]
-    if scope == "holdings":
-        return ["holdings_snapshot", "market_history"]
-    return []
-
-
-def _parse_plan(text, query, active_page="", selected_symbol=""):
-    """Parse and constrain the model's query plan; never accept file paths or code."""
+def _parse_plan(text, active_page="", selected_symbol=""):
+    """Parse a model-owned query plan and validate its data-access contract."""
     text = str(text or "").strip()
-    match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    if text.startswith("```"):
+        first_line_end = text.find("\n")
+        if first_line_end < 0 or not text.endswith("```"):
+            raise ValueError("The local-data query plan has an invalid code fence")
+        text = text[first_line_end + 1:-3].strip()
     try:
-        raw = json.loads(match.group(0)) if match else {}
-    except (TypeError, ValueError):
-        raw = {}
+        raw = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("The local-data query planner did not return valid JSON") from exc
     if not isinstance(raw, dict):
-        raw = {}
+        raise ValueError("The local-data query plan must be a JSON object")
     required_plan_fields = {
         "scope",
         "operation",
@@ -234,138 +91,113 @@ def _parse_plan(text, query, active_page="", selected_symbol=""):
         "symbol_scope",
         "window_type",
         "window_value",
+        "additional_windows",
+        "top_n",
+        "include_closed_positions",
+        "peer_comparison",
+        "industry_return_scope",
     }
     if not required_plan_fields.issubset(raw):
-        raise ValueError("The local-data query plan is missing required fields")
-    if not isinstance(raw.get("data_sources"), list):
-        raise ValueError("The local-data query plan data_sources field must be a list")
-
+        missing = sorted(required_plan_fields - set(raw))
+        raise ValueError(f"The local-data query plan is missing fields: {', '.join(missing)}")
     scope = raw.get("scope")
-    if scope not in {"holdings", "industries", "none"}:
-        scope = (
-            "industries"
-            if re.search(r"行业|板块|sector|industry", query, re.I)
-            else "holdings"
-        )
-    peer_comparison_requested = _requests_selected_industry_peers(
-        query, selected_symbol
-    )
-    if peer_comparison_requested:
-        scope = "industries"
+    if not isinstance(scope, str) or scope not in {"holdings", "industries", "none"}:
+        raise ValueError(f"Unsupported query-plan scope: {scope!r}")
+    window = _validated_window(raw)
+    additional_windows = raw["additional_windows"]
+    if not isinstance(additional_windows, list):
+        raise ValueError("The local-data query plan additional_windows field must be a list")
+    windows = []
+    seen_windows = {(window["window_type"], window["window_value"])}
+    for candidate in additional_windows:
+        validated = _validated_window(candidate)
+        key = (validated["window_type"], validated["window_value"])
+        if key not in seen_windows:
+            seen_windows.add(key)
+            windows.append(validated)
+    if scope == "industries" and (
+        window["window_type"] == "since_open_date"
+        or any(candidate["window_type"] == "since_open_date" for candidate in windows)
+    ):
+        raise ValueError("Industry comparisons cannot use a since_open_date window")
 
-    inferred_type, inferred_value = _infer_window(query)
-    window_type = raw.get("window_type", inferred_type)
-    if window_type not in _WINDOW_TYPES:
-        window_type = inferred_type
-    raw_value = raw.get("window_value", raw.get("window_sessions", inferred_value))
-    try:
-        window_value = int(raw_value)
-    except (TypeError, ValueError):
-        window_value = inferred_value
-    max_window = 3650 if window_type == "calendar_days" else 5000
-    if window_type in {"sessions", "calendar_days"}:
-        window_value = max(1, min(max_window, window_value))
-    else:
-        window_value = 0
-    if scope == "industries" and window_type == "since_open_date":
-        window_type, window_value = "sessions", 10
     operation = raw.get("operation")
-    inferred_operation = _infer_operation(query)
-    if operation not in _QUERY_OPERATIONS or (
-        inferred_operation != "standard" and operation == "standard"
+    if not isinstance(operation, str) or operation not in _QUERY_OPERATIONS:
+        raise ValueError(f"Unsupported query-plan operation: {operation!r}")
+    strategy_sources = raw["strategy_sources"]
+    if (
+        not isinstance(strategy_sources, list)
+        or any(not isinstance(source, str) or source not in _STRATEGY_SOURCES for source in strategy_sources)
     ):
-        operation = inferred_operation
+        raise ValueError("The local-data query plan contains an invalid strategy_sources value")
+    strategy_sources = list(dict.fromkeys(strategy_sources))
+    data_sources = raw["data_sources"]
+    if (
+        not isinstance(data_sources, list)
+        or any(not isinstance(source, str) or source not in _DATA_SOURCES for source in data_sources)
+    ):
+        raise ValueError("The local-data query plan contains an invalid data_sources value")
+    data_sources = list(dict.fromkeys(data_sources))
 
-    symbol_scope = _infer_symbol_scope(
-        query,
-        operation,
-        selected_symbol=selected_symbol,
-        model_scope=raw.get("symbol_scope"),
-    )
-
-    explicit_sources = _infer_strategy_sources(query, active_page)
-    raw_sources = raw.get("strategy_sources")
-    if explicit_sources != ["active_page"]:
-        strategy_sources = explicit_sources
-    elif isinstance(raw_sources, list):
-        strategy_sources = list(
-            dict.fromkeys(
-                source for source in raw_sources if source in _STRATEGY_SOURCES
-            )
-        ) or ["active_page"]
-    else:
-        strategy_sources = ["active_page"]
-
-    raw_data_sources = raw["data_sources"]
-    data_sources = list(
-        dict.fromkeys(source for source in raw_data_sources if source in _DATA_SOURCES)
-    )
-    if peer_comparison_requested:
-        for source in (
-            "industry_map",
-            "market_history",
-            "industry_rank",
-            "holdings_snapshot",
-        ):
-            if source not in data_sources:
-                data_sources.append(source)
+    symbol_scope = raw["symbol_scope"]
+    if not isinstance(symbol_scope, str) or symbol_scope not in {
+        "selected_symbol", "active_universe", "strategy_universe", "industry_members",
+    }:
+        raise ValueError(f"Unsupported query-plan symbol_scope: {symbol_scope!r}")
+    if operation == "industry_membership_difference" and symbol_scope != "industry_members":
+        raise ValueError("Industry-membership differences must use industry_members symbol_scope")
     if symbol_scope == "active_universe" and "holdings_snapshot" not in data_sources:
-        data_sources.append("holdings_snapshot")
-    # Only an explicit count in the user's question may limit the context.
-    top_n = _infer_top_n(query)
+        raise ValueError("active_universe requires the holdings_snapshot data source")
+
+    top_n = raw["top_n"]
+    if top_n is not None and (type(top_n) is not int or top_n <= 0):
+        raise ValueError("top_n must be null or a positive integer")
     include_closed_positions = raw.get("include_closed_positions", False)
-    if not isinstance(include_closed_positions, bool):
-        include_closed_positions = False
-    if operation == "position_pnl" and re.search(
-        r"已平仓|平仓|历史持仓|已卖出|closed|exited|realized",
-        str(query or ""),
-        re.I,
-    ):
-        include_closed_positions = True
+    if type(include_closed_positions) is not bool:
+        raise ValueError("include_closed_positions must be a boolean")
+    peer_comparison = raw["peer_comparison"]
+    if type(peer_comparison) is not bool:
+        raise ValueError("peer_comparison must be a boolean")
+    industry_return_scope = raw["industry_return_scope"]
+    if not isinstance(industry_return_scope, str) or industry_return_scope not in {
+        "market", "holdings", "backtest_universe",
+    }:
+        raise ValueError(f"Unsupported industry_return_scope: {industry_return_scope!r}")
+    if industry_return_scope == "backtest_universe" and active_page != "backtest":
+        raise ValueError("backtest_universe requires the Backtest page's selected symbol list")
+    if peer_comparison:
+        if scope != "industries" or not selected_symbol:
+            raise ValueError("A selected-symbol peer comparison requires an industry scope and selected symbol")
+        required_sources = {"industry_map", "market_history", "industry_rank", "holdings_snapshot"}
+        missing_sources = required_sources - set(data_sources)
+        if missing_sources:
+            raise ValueError(
+                "A selected-symbol peer comparison is missing data sources: "
+                + ", ".join(sorted(missing_sources))
+            )
+    required_sources_by_operation = {
+        "position_pnl": {"holdings_snapshot", "strategy_history"},
+        "dividend_yield": {"corporate_actions", "market_history"},
+        "industry_membership_difference": {"industry_map", "strategy_history"},
+    }
+    missing_sources = required_sources_by_operation.get(operation, set()) - set(data_sources)
+    if missing_sources:
+        raise ValueError(
+            f"{operation} is missing data sources: {', '.join(sorted(missing_sources))}"
+        )
 
     return {
         "scope": scope,
-        "window_type": window_type,
-        "window_value": window_value,
+        **window,
+        "additional_windows": windows,
         "top_n": top_n,
         "operation": operation,
         "strategy_sources": strategy_sources,
         "data_sources": data_sources,
         "symbol_scope": symbol_scope,
         "include_closed_positions": include_closed_positions,
-    }
-
-
-def _fallback_plan(query, active_page="", selected_symbol=""):
-    """Keep custom queries usable if the small planning request fails."""
-    query = str(query or "")
-    if re.search(r"行业|板块|sector|industry", query, re.I):
-        scope = "industries"
-    elif re.search(
-        r"持仓|回测|股票|symbol|stock|holding|涨幅|获利|收益|排名|PnL",
-        query,
-        re.I,
-    ):
-        scope = "holdings"
-    else:
-        scope = "none"
-
-    window_type, window_value = _infer_window(query)
-    if scope == "industries" and window_type == "since_open_date":
-        window_type, window_value = "sessions", 10
-    operation = _infer_operation(query)
-    return {
-        "scope": scope,
-        "window_type": window_type,
-        "window_value": window_value,
-        "top_n": _infer_top_n(query),
-        "operation": operation,
-        "strategy_sources": _infer_strategy_sources(query, active_page),
-        "data_sources": _default_data_sources(scope, operation),
-        "symbol_scope": _infer_symbol_scope(
-            query, operation, selected_symbol=selected_symbol
-        ),
-        "include_closed_positions": operation == "position_pnl",
+        "peer_comparison": peer_comparison,
+        "industry_return_scope": industry_return_scope,
     }
 
 
@@ -1680,41 +1512,6 @@ def _window_label(plan):
     return f"{plan['window_value']} trading sessions"
 
 
-def _industry_return_scope(query, is_backtest):
-    """Detect whether an industry-return ranking is explicitly portfolio-scoped."""
-    query = str(query or "")
-    if is_backtest and re.search(
-        r"回测.{0,8}(?:列表|股票池|symbol\s*list|symbols)|(?:列表|股票池).{0,8}回测",
-        query,
-        re.I,
-    ):
-        return "backtest_universe"
-    if re.search(
-        r"(?:当前|本页|组合)?\s*持仓.{0,8}(?:行业|板块)"
-        r"|industr(?:y|ies).{0,12}(?:in|within)\s+(?:my\s+)?(?:current\s+)?holdings",
-        query,
-        re.I,
-    ):
-        return "holdings"
-    return "market"
-
-
-def _requests_selected_industry_peers(query, selected_symbol):
-    return bool(
-        selected_symbol
-        and re.search(
-            r"所属行业|同一行业|同行业|同业|行业成分股|行业内",
-            str(query or ""),
-            re.I,
-        )
-        and re.search(
-            r"股票|个股|成分股|走势|表现|强于|对比|比较|peer",
-            str(query or ""),
-            re.I,
-        )
-    )
-
-
 def _configured_peer_research_limit():
     configured = get_llm_feature_settings("custom_query").get(
         "peer_research_limit", 10
@@ -1764,7 +1561,7 @@ def _selected_industry_peer_context(
         na_position="last",
         inplace=True,
     )
-    complete_rows = peer_rows[complete_mask].copy()
+    complete_rows = peer_rows[peer_rows["_complete_window"]].copy()
     selected_rows = complete_rows[complete_rows["symbol"].eq(selected_key)]
     selected_return = (
         float(selected_rows.iloc[0]["return_pct"])
@@ -2192,7 +1989,7 @@ def _backtest_context(
             )
 
     lines.append(f"Current open backtest positions: {len(positions)} symbols.")
-    position_limit = len(positions) if top_n is None else max(top_n, 10)
+    position_limit = _context_limit(top_n, len(positions))
     for _, row in positions.head(position_limit).iterrows():
         lines.append(
             f"- {row.get('SYMBOL', '')} | OPEN_DATE={row.get('OPEN DATE', 'unknown')} "
@@ -2270,7 +2067,6 @@ def _industry_context(
     top_n,
     is_backtest=False,
     backtest_symbols=None,
-    query="",
     selected_symbol="",
 ):
     industry_path = FINANCE_ROOT / f"{market}stockinfo" / "industry.csv"
@@ -2285,9 +2081,7 @@ def _industry_context(
     industry_map["industry"] = industry_map["industry"].str.strip()
     industry_map = industry_map.drop_duplicates("symbol", keep="last")
 
-    peer_comparison_requested = _requests_selected_industry_peers(
-        query, selected_symbol
-    )
+    peer_comparison_requested = plan["peer_comparison"]
     if peer_comparison_requested:
         selected_key = str(selected_symbol).strip().upper()
         selected_mapping = industry_map[industry_map["symbol"].eq(selected_key)]
@@ -2302,7 +2096,9 @@ def _industry_context(
         ].copy()
         scope_label = f"the selected stock's mapped industry ({selected_industry})"
     else:
-        return_scope = _industry_return_scope(query, is_backtest)
+        return_scope = plan["industry_return_scope"]
+        if return_scope == "backtest_universe" and not is_backtest:
+            raise ValueError("The selected backtest symbol list is unavailable on this page.")
         if return_scope == "holdings":
             scope_symbols = set(
                 holdings.get("SYMBOL", pd.Series(dtype=str)).astype(str).str.upper()
@@ -2580,72 +2376,16 @@ def _industry_context(
     return "\n".join(lines)
 
 
-def _requested_window_plans(query, base_plan):
-    """Return one plan per explicitly requested time window, preserving TOP N."""
-    query = str(query or "")
-    rolling_year_sessions = trading_days_per_year()
-    windows = []
-    pattern = re.compile(
-        r"(?P<count>\d+)\s*(?:个)?\s*"
-        r"(?P<unit>交易日|交易天|sessions?|calendar\s+days?|天|日|days?|个月|月|年|months?|years?)",
-        re.I,
+def _requested_window_plans(base_plan):
+    """Return the planner's validated windows without re-interpreting the question."""
+    windows = [(base_plan["window_type"], base_plan["window_value"])]
+    windows.extend(
+        (window["window_type"], window["window_value"])
+        for window in base_plan["additional_windows"]
     )
-    for match in pattern.finditer(query):
-        count = int(match.group("count"))
-        unit = match.group("unit").lower().strip()
-        if unit.startswith(("交易", "session")):
-            window_type, window_value = "sessions", count
-        elif unit.startswith(("年", "year")):
-            window_type, window_value = "sessions", count * rolling_year_sessions
-        elif unit.startswith("month") or unit in {"月", "个月"}:
-            if count == 12:
-                window_type, window_value = "sessions", rolling_year_sessions
-            else:
-                window_type, window_value = "calendar_days", count * 30
-        else:
-            window_type, window_value = "calendar_days", count
-        max_value = 3650 if window_type == "calendar_days" else 5000
-        windows.append((window_type, min(max_value, max(1, window_value))))
-
-    special_windows = (
-        (r"今年以来|年初至今|本年以来|year.to.date|\bYTD\b", "year_to_date", 0),
-        (r"近半年|最近半年|过去半年|last six months|past six months", "sessions", max(1, rolling_year_sessions // 2)),
-        (r"近[一1]年|过去[一1]年|last year|past year|one year", "sessions", rolling_year_sessions),
-        (r"近一个月|最近一个月|过去一个月|last month|past month", "calendar_days", 30),
-    )
-    for expression, window_type, window_value in special_windows:
-        if re.search(expression, query, re.I):
-            windows.append((window_type, window_value))
-
-    # The dashboard's industry IND field uses the configured 2x short-term window.
-    # Interpret a matching unqualified day count as that fixed trading-session window
-    # so "industry rank over the last 10 days" uses the stored rank when configured at 5.
-    fixed_industry_window = _short_term_window_sessions() * 2
-    is_industry_query = bool(
-        re.search(r"行业|板块|industr(?:y|ies)|sector", query, re.I)
-    )
-    if is_industry_query:
-        windows = [
-            (
-                "sessions"
-                if window_type == "calendar_days"
-                and window_value == fixed_industry_window
-                else window_type,
-                window_value,
-            )
-            for window_type, window_value in windows
-        ]
-
-    unique_windows = list(dict.fromkeys(windows))
-    if not unique_windows:
-        return [dict(base_plan)]
     return [
-        {
-            **base_plan,
-            "window_type": window_type,
-            "window_value": window_value,
-        }
-        for window_type, window_value in unique_windows
+        {**base_plan, "window_type": window_type, "window_value": window_value}
+        for window_type, window_value in dict.fromkeys(windows)
     ]
 
 
@@ -2656,7 +2396,6 @@ def _industry_context_for_query(
     trade_date,
     plan,
     selected_symbol,
-    query,
     is_backtest=False,
     backtest_symbols=None,
 ):
@@ -2680,10 +2419,9 @@ def _industry_context_for_query(
                 window_plan["top_n"],
                 is_backtest=is_backtest,
                 backtest_symbols=backtest_symbols,
-                query=query,
                 selected_symbol=selected_symbol,
             )
-            for window_plan in _requested_window_plans(query, plan)
+            for window_plan in _requested_window_plans(plan)
         ]
     )
     if selected_symbol:
@@ -2864,31 +2602,21 @@ def run_custom_query(
             page_key, market, query_context["strategy_query"], scope_symbols, selected_symbol,
         ))
 
-    try:
-        planner_prompt = load_llm_prompt(
-            "custom_query_plan", query=query, page_context=page_context
-        )
-        raw_plan = request_llm(
-            get_llm_settings("custom_query_plan"),
-            planner_prompt,
-            on_progress=report_planning_event if on_progress else None,
-            on_thinking_delta=report_planning_reasoning if on_thinking_delta else None,
-            on_reasoning_summary_delta=planning_summary if on_reasoning_summary_delta else None,
-        )
-        plan = _parse_plan(
-            raw_plan,
-            query,
-            active_page=active_strategy,
-            selected_symbol=selected_symbol,
-        )
-    except Exception:
-        plan = _fallback_plan(
-            query,
-            active_page=active_strategy,
-            selected_symbol=selected_symbol,
-        )
-        if on_progress:
-            on_progress("Query planner · Using the fallback query plan.")
+    planner_prompt = load_llm_prompt(
+        "custom_query_plan", query=query, page_context=page_context
+    )
+    raw_plan = request_llm(
+        get_llm_settings("custom_query_plan"),
+        planner_prompt,
+        on_progress=report_planning_event if on_progress else None,
+        on_thinking_delta=report_planning_reasoning if on_thinking_delta else None,
+        on_reasoning_summary_delta=planning_summary if on_reasoning_summary_delta else None,
+    )
+    plan = _parse_plan(
+        raw_plan,
+        active_page=active_strategy,
+        selected_symbol=selected_symbol,
+    )
 
     if on_progress:
         on_progress("Loading local data for the analysis…")
@@ -2992,7 +2720,6 @@ def run_custom_query(
                         trade_date,
                         plan,
                         selected_symbol,
-                        query,
                         is_backtest=True,
                         backtest_symbols=backtest_symbols,
                     )
@@ -3027,7 +2754,6 @@ def run_custom_query(
                         trade_date,
                         plan,
                         selected_symbol,
-                        query,
                     )
         else:
             data_context = "The plan requested no active-page holdings or industry summary."

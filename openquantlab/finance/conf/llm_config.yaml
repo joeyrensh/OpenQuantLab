@@ -108,6 +108,8 @@ providers:
 features:
   mobile_chat:
     max_iterations: 4
+    # Most recent instrument lists retained per tab (1–100).
+    max_stock_lists: 6
     timeout_seconds: 35
     max_output_tokens: 20000
     sdk_max_retries: 0
@@ -137,9 +139,8 @@ features:
     prompt_file: prompts/custom_query_answer.md
     timeout_seconds: 180
     max_output_tokens: 50000
-    # Local industry returns cover all mapped members. Only this many peers
-    # are passed to the model for web-based fundamental verification unless
-    # the user explicitly requests a smaller TOP_N set.
+    # Local industry returns cover all mapped members. This default limits
+    # web-based fundamental research only when the user has not requested TOP_N.
     peer_research_limit: 10
 
   market_report:

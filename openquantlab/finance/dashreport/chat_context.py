@@ -13,7 +13,6 @@ from finance.utility.strategy_query import StrategyQuery
 SESSION_IDLE_SECONDS = 30 * 60
 MAX_CONVERSATIONS = 256
 MAX_STOCK_LISTS = 6
-MAX_RESULTS = MAX_STOCK_LISTS
 MARKET_ALIASES = {
     "cn": ("A股", "A 股", "A-share", "A-shares", "A share", "A shares", "CN"),
     "us": ("美股", "美国股票", "US", "U.S.", "US stock", "US stocks", "US equities", "US market"),
@@ -144,6 +143,7 @@ class Conversation:
     industry_catalogs: dict[tuple[str, str], dict] = field(default_factory=dict)
     listed_group_ids: tuple[str, ...] = ()
     last_activity: float = field(default_factory=monotonic)
+    max_stock_lists: int = MAX_STOCK_LISTS
 
     def remember_instrument_set(self, instrument_set):
         self.instrument_sets[instrument_set.id] = instrument_set
@@ -155,7 +155,8 @@ class Conversation:
         if self.instrument_set:
             sets.setdefault(self.instrument_set.id, self.instrument_set)
         groups = [*self.results.values(), *sets.values()]
-        keep = {group.id for group in sorted(groups, key=lambda group: group.observed_at, reverse=True)[:MAX_STOCK_LISTS]}
+        keep = {group.id for group in sorted(groups, key=lambda group: group.observed_at, reverse=True)
+                [:self.max_stock_lists]}
         self.results = {key: value for key, value in self.results.items() if key in keep}
         self.instrument_sets = {key: value for key, value in sets.items() if key in keep}
         if self.instrument_set and self.instrument_set.id not in keep:
@@ -169,7 +170,7 @@ class Conversation:
         if self.instrument_set:
             sets.setdefault(self.instrument_set.id, self.instrument_set)
         groups.extend(sets.values())
-        return sorted(groups, key=lambda group: group.observed_at, reverse=True)[:MAX_STOCK_LISTS]
+        return sorted(groups, key=lambda group: group.observed_at, reverse=True)[:self.max_stock_lists]
 
     def listed_group(self, number):
         if not 1 <= number <= len(self.listed_group_ids):
@@ -218,16 +219,15 @@ class Conversation:
             tuple(row["SYMBOL"] for row in data["rows"] if isinstance(row.get("SYMBOL"), str)),
         )
         self.results[result.id] = result
-        while len(self.results) > MAX_RESULTS:
-            del self.results[next(iter(self.results))]
         self.trim_stock_lists()
         return result
 
 
 class ConversationStore:
-    def __init__(self, storage=None):
+    def __init__(self, storage=None, max_stock_lists=MAX_STOCK_LISTS):
         self.conversations = {}
         self.storage = storage
+        self.max_stock_lists = max_stock_lists
         self.current = ContextVar(f"conversation_{id(self)}", default=None)
 
     @staticmethod
@@ -322,9 +322,10 @@ class ConversationStore:
             listed_group_ids=tuple(payload.get("listed_group_ids", ())),
         )
 
-    def get(self, owner, conversation_id):
+    def get(self, owner, conversation_id, *, max_stock_lists=None):
         now = monotonic()
         key = (owner, conversation_id)
+        stock_list_limit = self.max_stock_lists if max_stock_lists is None else max_stock_lists
         if self.storage:
             payload = self.storage.load_conversation(owner, conversation_id)
             state = self._deserialize(payload) if payload else Conversation()
@@ -333,6 +334,7 @@ class ConversationStore:
                 if existing_state.last_activity <= now - SESSION_IDLE_SECONDS:
                     del self.conversations[existing_key]
             state = self.conversations.pop(key, None) or Conversation()
+        state.max_stock_lists = stock_list_limit
         for result_id, result in tuple(state.results.items()):
             if result.observed_at <= now - SESSION_IDLE_SECONDS:
                 del state.results[result_id]
