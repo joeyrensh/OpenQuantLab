@@ -11,6 +11,7 @@ import httpx
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from finance import FINANCE_ROOT
 from finance.utility.app_config import APP_CONFIG_PATH, load_app_config
 
 
