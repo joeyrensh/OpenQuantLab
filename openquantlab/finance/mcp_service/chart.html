@@ -7,7 +7,8 @@
 <style>
 html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:system-ui,sans-serif}
 #presentation {container-type:inline-size}
-#chart {width:100%;min-height:380px}
+/* Dash's 10px root makes its 1.05-1.3rem plot scale 10.5-13px here. */
+#chart {width:100%;min-height:380px;--plot-font-size:clamp(10.5px, 2.5cqw, 13px)}
 #status {margin:1rem}
 .industry-selector {padding:.45rem .65rem;font-size:.875rem}
 .industry-selector summary {cursor:pointer;font-weight:600}
@@ -28,6 +29,10 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   --metric-border:#d8dce3;
   --metric-positive:#b42330;
   --metric-negative:#087554;
+}
+#presentation[data-mobile-chat][data-responsive-chart="kline"] .plotly .hoverlayer text {
+  /* Dash's 0.1rem offset is 1px with that root size. */
+  font-size:calc(var(--plot-font-size) - 1px) !important;
 }
 #presentation[data-theme="light"] {color:#273043;background:#fff}
 #presentation[data-theme="dark"] {
