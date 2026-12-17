@@ -58,7 +58,8 @@ class FilterStep(QueryModel):
     field: str
     operator: Literal["eq", "ne", "gt", "gte", "lt", "lte", "contains", "in"]
     value: str | int | float | bool | RatioValue | list[str | int | float | RatioValue] | ResultReference = Field(
-        description="Use a value with explicit amount and unit for a ratio field, or a reference to an earlier ratio."
+        description="For contains, a list matches any text value. Filters in separate steps are combined with AND. "
+                    "Use a value with explicit amount and unit for a ratio field, or a reference to an earlier ratio."
     )
 
 
@@ -347,9 +348,13 @@ def _filter(frame, step, value):
         else:
             value = pd.Timestamp(_iso_day(value))
     if op == "contains":
-        if not isinstance(value, str):
-            raise ValueError("Contains needs one text value.")
-        mask = column.astype("string").str.contains(value, case=False, regex=False, na=False)
+        values = value if isinstance(value, list) else [value]
+        if not values or any(not isinstance(item, str) for item in values):
+            raise ValueError("Contains needs one or more text values.")
+        text = column.astype("string")
+        mask = text.str.contains(values[0], case=False, regex=False, na=False)
+        for item in values[1:]:
+            mask |= text.str.contains(item, case=False, regex=False, na=False)
     elif op == "in" or isinstance(value, list) and op in ("eq", "ne"):
         mask = column.isin(value if isinstance(value, list) else [value])
         if op == "ne":

@@ -12,11 +12,13 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pandas as pd
 
 from finance.dashreport import chat
 from finance.dashreport.chat_context import ConversationStore
 from finance.mcp_service.operations import chart_views
 from finance.utility.llm_client import get_llm_feature_settings
+from finance.utility.strategy_query import FilterStep, _filter
 
 
 CATALOG = chart_views()
@@ -1139,6 +1141,55 @@ class ConversationContextTest(TestCase):
 
         self.assertEqual(confirmation["symbols"], symbols)
         self.assertEqual(self.query_calls[1], self.query_calls[0])
+
+    def test_contains_filter_matches_any_keyword(self):
+        keywords = ["沪深300", "中证500", "科创50", "中证1000"]
+        rows = pd.DataFrame({
+            "NAME": ["沪深300ETF", "中证500ETF", "科创50ETF", "中证1000ETF", "红利ETF", None],
+        })
+
+        filtered = _filter(
+            rows, FilterStep(op="filter", field="NAME", operator="contains", value=keywords), keywords,
+        )
+
+        self.assertEqual(filtered["NAME"].tolist(), [
+            "沪深300ETF", "中证500ETF", "科创50ETF", "中证1000ETF",
+        ])
+
+    def test_etf_keyword_filter_can_be_backtested_by_reference(self):
+        keywords = ["沪深300", "中证500", "科创50", "中证1000"]
+        symbols = ["ETF510300", "ETF510500", "ETF588000", "ETF512100"]
+        self.query_result_rows = [{"SYMBOL": symbol} for symbol in symbols]
+        filtered_query = {
+            "intent": "composed_query", "view": "cn", "page_reference": "A股主策略",
+            "limit": 10,
+            "steps": [
+                {"op": "table", "table": "cn_etf", "view": None},
+                {"op": "filter", "field": "NAME", "operator": "contains", "value": keywords},
+            ],
+        }
+        self.planner.side_effect = [plan(filtered_query)]
+        result = self.message(
+            "筛选A股主策略的CNETF持仓列表，ETF Name包含沪深300、中证500、科创50、中证1000任一关键词",
+            conversation_id=CONVERSATION, tab_scoped=True,
+        )["results"][0]
+
+        self.planner.side_effect = [plan({
+            "intent": "backtest", "market": None, "symbols": [], "instrument_set_ref": None,
+            "result_ref": result["result_ref"], "trade_date": None, "date_reference": None,
+            "parameters_json": None,
+        })]
+        with (
+            patch.object(chat.FileInfo, "resolve_backtest_symbols", return_value=symbols),
+            patch.object(chat.FileInfo, "latest_stock_snapshot", return_value=(None, date(2026, 12, 16))),
+        ):
+            confirmation = self.message(
+                "对筛选后的列表执行回测", conversation_id=CONVERSATION, tab_scoped=True,
+            )["confirmation"]
+
+        self.assertEqual(self.query_calls[0]["steps"][-1]["value"], keywords)
+        self.assertEqual(self.query_calls[1], self.query_calls[0])
+        self.assertEqual(confirmation["symbols"], symbols)
 
     def test_same_turn_filtered_result_can_be_backtested_without_prior_list_wording(self):
         symbols = ["AAPL", "MSFT", "NVDA", "AMZN"]
