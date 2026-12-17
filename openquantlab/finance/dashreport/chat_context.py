@@ -1,6 +1,7 @@
-"""Short-lived server context for a Strategy Assistant conversation."""
+"""Short-lived, per-tab Strategy Assistant context."""
 
 from dataclasses import dataclass, field
+from contextvars import ContextVar
 import re
 from time import monotonic
 from unicodedata import normalize
@@ -11,7 +12,8 @@ from finance.utility.strategy_query import StrategyQuery
 
 SESSION_IDLE_SECONDS = 30 * 60
 MAX_CONVERSATIONS = 256
-MAX_RESULTS = 8
+MAX_STOCK_LISTS = 6
+MAX_RESULTS = MAX_STOCK_LISTS
 MARKET_ALIASES = {
     "cn": ("A股", "A 股", "A-share", "A-shares", "A share", "A shares", "CN"),
     "us": ("美股", "美国股票", "US", "U.S.", "US stock", "US stocks", "US equities", "US market"),
@@ -137,28 +139,48 @@ class InstrumentSet:
 class Conversation:
     clarification: Clarification | None = None
     results: dict[str, QueryResult] = field(default_factory=dict)
+    instrument_sets: dict[str, InstrumentSet] = field(default_factory=dict)
     instrument_set: InstrumentSet | None = None
     industry_catalogs: dict[tuple[str, str], dict] = field(default_factory=dict)
     listed_group_ids: tuple[str, ...] = ()
     last_activity: float = field(default_factory=monotonic)
 
-    def instrument_groups(self):
-        groups = [result for result in reversed(self.results.values()) if result.total]
+    def remember_instrument_set(self, instrument_set):
+        self.instrument_sets[instrument_set.id] = instrument_set
+        self.instrument_set = instrument_set
+        self.trim_stock_lists()
+
+    def trim_stock_lists(self):
+        sets = dict(self.instrument_sets)
         if self.instrument_set:
-            groups.append(self.instrument_set)
-        return groups
+            sets.setdefault(self.instrument_set.id, self.instrument_set)
+        groups = [*self.results.values(), *sets.values()]
+        keep = {group.id for group in sorted(groups, key=lambda group: group.observed_at, reverse=True)[:MAX_STOCK_LISTS]}
+        self.results = {key: value for key, value in self.results.items() if key in keep}
+        self.instrument_sets = {key: value for key, value in sets.items() if key in keep}
+        if self.instrument_set and self.instrument_set.id not in keep:
+            self.instrument_set = (
+                self.instrument_sets[next(reversed(self.instrument_sets))] if self.instrument_sets else None
+            )
+
+    def instrument_groups(self):
+        groups = [result for result in self.results.values() if result.total]
+        sets = dict(self.instrument_sets)
+        if self.instrument_set:
+            sets.setdefault(self.instrument_set.id, self.instrument_set)
+        groups.extend(sets.values())
+        return sorted(groups, key=lambda group: group.observed_at, reverse=True)[:MAX_STOCK_LISTS]
 
     def listed_group(self, number):
         if not 1 <= number <= len(self.listed_group_ids):
             return None
         reference = self.listed_group_ids[number - 1]
-        if self.instrument_set and self.instrument_set.id == reference:
-            return self.instrument_set
-        return self.results.get(reference)
+        return self.instrument_sets.get(reference) or (
+            self.instrument_set if self.instrument_set and self.instrument_set.id == reference else None
+        ) or self.results.get(reference)
 
     def remember_industry_constituents(self, groups, limit, query=None):
         """Pin the union of complete constituent groups independently of display pagination."""
-        self.instrument_set = None
         if not groups or any(
             not group["complete"] or group["offset"] != 0 or group["next_offset"] is not None
             or not group["total"] or group["total"] != len(group["rows"])
@@ -180,8 +202,9 @@ class Conversation:
             dates = {item["as_of"] for item in sources}
             source = {**source, "industry": {"name": " / ".join(terms), "code": None, "parent": None, "level": None},
                       "source_url": None, "as_of": dates.pop() if len(dates) == 1 else None, "sources": sources}
-        self.instrument_set = InstrumentSet(markets.pop(), terms, symbols, industry_source=source, industry_query=query)
-        return self.instrument_set
+        result = InstrumentSet(markets.pop(), terms, symbols, industry_source=source, industry_query=query)
+        self.remember_instrument_set(result)
+        return result
 
     def remember(self, query, data):
         if query.view != data.get("view") or data.get("offset") != 0:
@@ -193,27 +216,141 @@ class Conversation:
         self.results[result.id] = result
         while len(self.results) > MAX_RESULTS:
             del self.results[next(iter(self.results))]
+        self.trim_stock_lists()
         return result
 
 
 class ConversationStore:
-    def __init__(self):
+    def __init__(self, storage=None):
         self.conversations = {}
+        self.storage = storage
+        self.current = ContextVar(f"conversation_{id(self)}", default=None)
+
+    @staticmethod
+    def _serialize_instrument_set(instrument_set):
+        return {
+            "market": instrument_set.market,
+            "terms": instrument_set.terms,
+            "symbols": instrument_set.symbols,
+            "id": instrument_set.id,
+            "observed_at": instrument_set.observed_at,
+            "industry_source": instrument_set.industry_source,
+            "industry_query": instrument_set.industry_query,
+        }
+
+    @staticmethod
+    def _deserialize_instrument_set(instrument_set):
+        return InstrumentSet(
+            market=instrument_set["market"], terms=tuple(instrument_set["terms"]),
+            symbols=tuple(instrument_set["symbols"]), id=instrument_set["id"],
+            observed_at=instrument_set["observed_at"], industry_source=instrument_set["industry_source"],
+            industry_query=instrument_set["industry_query"],
+        )
+
+    @staticmethod
+    def _serialize(state):
+        clarification = state.clarification
+        instrument_sets = dict(state.instrument_sets)
+        if state.instrument_set:
+            instrument_sets.setdefault(state.instrument_set.id, state.instrument_set)
+        return {
+            "clarification": ({
+                "request": clarification.request,
+                "question": clarification.question,
+                "id": clarification.id,
+                "additions": clarification.additions,
+                "analysis": clarification.analysis,
+                "industry_lookup": clarification.industry_lookup,
+            } if clarification else None),
+            "results": {
+                key: {
+                    "query": result.query.model_dump(mode="json"),
+                    "as_of": result.as_of,
+                    "total": result.total,
+                    "sample_symbols": result.sample_symbols,
+                    "id": result.id,
+                    "observed_at": result.observed_at,
+                }
+                for key, result in state.results.items()
+            },
+            "instrument_sets": {
+                key: ConversationStore._serialize_instrument_set(value)
+                for key, value in instrument_sets.items()
+            },
+            "instrument_set_id": state.instrument_set.id if state.instrument_set else None,
+            "industry_catalogs": [
+                {"market": key[0], "source": key[1], "catalog": value}
+                for key, value in state.industry_catalogs.items()
+            ],
+            "listed_group_ids": state.listed_group_ids,
+        }
+
+    @staticmethod
+    def _deserialize(payload):
+        clarification = payload.get("clarification")
+        serialized_sets = payload.get("instrument_sets") or (
+            {payload["instrument_set"]["id"]: payload["instrument_set"]}
+            if payload.get("instrument_set") else {}
+        )
+        instrument_sets = {
+            key: ConversationStore._deserialize_instrument_set(value)
+            for key, value in serialized_sets.items()
+        }
+        if clarification:
+            clarification["additions"] = tuple(clarification.get("additions", ()))
+        return Conversation(
+            clarification=Clarification(**clarification) if clarification else None,
+            results={
+                key: QueryResult(
+                    StrategyQuery.model_validate(result["query"]), result["as_of"], result["total"],
+                    tuple(result["sample_symbols"]), result["id"], result["observed_at"],
+                )
+                for key, result in payload.get("results", {}).items()
+            },
+            instrument_sets=instrument_sets,
+            instrument_set=instrument_sets.get(payload.get("instrument_set_id")) or (
+                instrument_sets[next(reversed(instrument_sets))] if instrument_sets else None
+            ),
+            industry_catalogs={
+                (item["market"], item["source"]): item["catalog"]
+                for item in payload.get("industry_catalogs", [])
+            },
+            listed_group_ids=tuple(payload.get("listed_group_ids", ())),
+        )
 
     def get(self, owner, conversation_id):
         now = monotonic()
-        for key, state in tuple(self.conversations.items()):
-            if state.last_activity <= now - SESSION_IDLE_SECONDS:
-                del self.conversations[key]
         key = (owner, conversation_id)
-        state = self.conversations.pop(key, None) or Conversation()
+        if self.storage:
+            payload = self.storage.load_conversation(owner, conversation_id)
+            state = self._deserialize(payload) if payload else Conversation()
+        else:
+            for existing_key, existing_state in tuple(self.conversations.items()):
+                if existing_state.last_activity <= now - SESSION_IDLE_SECONDS:
+                    del self.conversations[existing_key]
+            state = self.conversations.pop(key, None) or Conversation()
         for result_id, result in tuple(state.results.items()):
             if result.observed_at <= now - SESSION_IDLE_SECONDS:
                 del state.results[result_id]
+        for set_id, instrument_set in tuple(state.instrument_sets.items()):
+            if instrument_set.observed_at <= now - SESSION_IDLE_SECONDS:
+                del state.instrument_sets[set_id]
         if state.instrument_set and state.instrument_set.observed_at <= now - SESSION_IDLE_SECONDS:
             state.instrument_set = None
+        state.trim_stock_lists()
         state.last_activity = now
-        self.conversations[key] = state
-        if len(self.conversations) > MAX_CONVERSATIONS:
-            del self.conversations[next(iter(self.conversations))]
+        if self.storage:
+            self.current.set((owner, conversation_id, state))
+        else:
+            self.conversations[key] = state
+            if len(self.conversations) > MAX_CONVERSATIONS:
+                del self.conversations[next(iter(self.conversations))]
         return state
+
+    def flush_current(self):
+        current = self.current.get()
+        self.current.set(None)
+        if current and self.storage:
+            owner, conversation_id, state = current
+            self.storage.save_conversation(owner, conversation_id, self._serialize(state),
+                                          ttl=SESSION_IDLE_SECONDS, limit=MAX_CONVERSATIONS)

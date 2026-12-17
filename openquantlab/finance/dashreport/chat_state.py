@@ -1,4 +1,4 @@
-"""Durable Chat submission receipts and session-scoped job references."""
+"""Durable Chat submission receipts, tab context, and session-scoped job references."""
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -70,6 +70,15 @@ class ChatState:
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS submissions_owner ON submissions (owner, created_at)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS conversations (
+                    owner TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY (owner, conversation_id)
+                )
+            """)
 
     @contextmanager
     def _connect(self):
@@ -144,3 +153,33 @@ class ChatState:
                 (owner, time(), allow_admin, limit),
             ).fetchall()
         return [self._job(row) for row in rows]
+
+    def load_conversation(self, owner, conversation_id):
+        now = time()
+        conversation_id = conversation_id or ""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM conversations WHERE expires_at <= ?", (now,))
+            row = conn.execute(
+                """SELECT payload FROM conversations
+                   WHERE owner = ? AND conversation_id = ? AND expires_at > ?""",
+                (owner, conversation_id, now),
+            ).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def save_conversation(self, owner, conversation_id, payload, *, ttl, limit=256):
+        expires_at = time() + ttl
+        conversation_id = conversation_id or ""
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO conversations (owner, conversation_id, payload, expires_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (owner, conversation_id) DO UPDATE SET
+                   payload = excluded.payload, expires_at = excluded.expires_at""",
+                (owner, conversation_id, json.dumps(payload, ensure_ascii=False), expires_at),
+            )
+            conn.execute(
+                """DELETE FROM conversations WHERE rowid IN (
+                       SELECT rowid FROM conversations ORDER BY expires_at DESC, rowid DESC LIMIT -1 OFFSET ?
+                   )""",
+                (limit,),
+            )

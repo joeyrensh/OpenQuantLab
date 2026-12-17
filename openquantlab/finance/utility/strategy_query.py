@@ -112,16 +112,15 @@ ANALYSIS_SCOPE_PAGE_SIZE = 200
 
 
 def validate_analysis_scope_query(query: StrategyQuery, view: StrategyView) -> StrategyQuery:
-    """Accept only a narrowing query over the analysis page's holdings."""
+    """Accept a holdings query over the analysis page."""
     source, *steps = query.steps
     if (
         query.view != view or not isinstance(source, TableStep) or source.table != "detail"
         or source.view not in (None, view)
         or not all(isinstance(step, (FilterStep, DateMonthStep, RecentTradeDaysStep, SortStep, TopStep))
                    for step in steps)
-        or not any(isinstance(step, (FilterStep, DateMonthStep, RecentTradeDaysStep, TopStep)) for step in steps)
     ):
-        raise ValueError("The analysis scope must be a filtered holdings query from the same strategy page.")
+        raise ValueError("The analysis scope must be a holdings query from the same strategy page.")
     return validate_query_fields(query, query_field_catalog())
 
 

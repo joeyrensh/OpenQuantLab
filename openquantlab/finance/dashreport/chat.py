@@ -292,7 +292,7 @@ class StrategyResearchIntent(AnalysisSelection):
     steps: list[QueryStep] | None
     result_ref: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{32}$",
-        description="Verified filtered holdings result ID. Use it instead of steps to reuse a prior result.",
+        description="Verified holdings result ID from a displayed detail table or filtered query. Use it instead of steps to reuse a prior result.",
     )
 
     @model_validator(mode="before")
@@ -464,7 +464,7 @@ class InstrumentEvidence:
             return None
         markets = {market for market, _ in self.searches}
         symbols = tuple(dict.fromkeys(self.searches.values()))
-        if len(markets) != 1 or len(symbols) < 2:
+        if len(markets) != 1 or not symbols:
             return None
         return InstrumentSet(markets.pop(), tuple(term for _, term in self.searches), symbols)
 
@@ -905,7 +905,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
                settings=None, observations=(), remaining_iterations=1, last_clarification=None, observed_lookup=None,
                last_instrument_ambiguous=False, observed_instrument_ambiguous=False, on_public_summary=None,
                pending_clarification=None, continuation_view=None, filtered_results=(), instrument_set=None,
-               industry_catalogs=(), listed_group_ids=()):
+               instrument_sets=(), industry_catalogs=(), listed_group_ids=()):
     llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
     if lookup := next((item["industry_lookup"] for item in reversed(observations)
                        if "industry_lookup" in item), None):
@@ -928,6 +928,7 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
         "continuation_view": continuation_view,
         "filtered_results": filtered_results,
         "instrument_set": instrument_set,
+        "instrument_sets": instrument_sets,
         "listed_group_ids": listed_group_ids,
         "observed_instrument_lookup": observed_lookup.model_dump() if observed_lookup else None,
         "observed_instrument_ambiguous": observed_instrument_ambiguous,
@@ -950,10 +951,15 @@ def build_plan(text, history, tools, paths, recent_jobs, schedules, analysis_pre
                            and not (plan.actions or plan.industry_choices or plan.clarification)
                            and not complete_sentence(plan.reply))
     action = plan.actions[0] if len(plan.actions) == 1 else None
-    industry_ref = instrument_set["id"] if instrument_set and instrument_set.get("industry_source") else None
+    industry_refs = {
+        item["id"] for item in (instrument_sets or ())
+        if item.get("industry_source")
+    }
+    if instrument_set and instrument_set.get("industry_source"):
+        industry_refs.add(instrument_set["id"])
     broad_research = (isinstance(action, StrategyResearchIntent)
                       and not (action.symbol or action.symbols or action.steps or action.result_ref)
-                      and action.instrument_set_ref in {None, industry_ref})
+                      and action.instrument_set_ref in {None, *industry_refs})
     if incomplete_question or (plan.outcome == "respond" and broad_research):
         plan = review_industry_intent(plan, context, llm_settings, incomplete_question=incomplete_question)
     if plan.outcome == "clarify" or (plan.outcome == "observe" and remaining_iterations <= 1):
@@ -1005,9 +1011,12 @@ def review_industry_intent(plan, context, settings, *, incomplete_question):
     )
     details = {key: context[key] for key in ("message", "pending_clarification", "last_strategy_view")}
     details["incomplete_question"] = incomplete_question
-    instrument_set = context["instrument_set"]
-    if instrument_set and instrument_set.get("industry_source"):
-        details["previous_industry_scope"] = {key: instrument_set[key] for key in ("market", "terms")}
+    previous_industry_set = next(
+        (item for item in context["instrument_sets"] if item.get("industry_source")),
+        context["instrument_set"] if context["instrument_set"] and context["instrument_set"].get("industry_source") else None,
+    )
+    if previous_industry_set:
+        details["previous_industry_scope"] = {key: previous_industry_set[key] for key in ("market", "terms")}
     configured = {**settings, "max_output_tokens": min(settings.get("max_output_tokens", 1024), 1024),
                   "structured_output": {**(settings.get("structured_output") or {}),
                                         "schema_name": "mobile_chat_industry_intent_review"}}
@@ -1415,7 +1424,7 @@ def resolve_analysis_list(terms, market):
 
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
                        history=(), last_scheduled_task=None, observed_lookup=None, continuation=None,
-                       filtered_results=None, instrument_set=None, industry_catalogs=None):
+                       filtered_results=None, instrument_set=None, instrument_sets=None, industry_catalogs=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -1428,6 +1437,13 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         return any(mentions(turn, phrase, whole_symbol=whole_symbol) for turn in grounded_turns)
 
     views = {page["view"]: page for page in (catalog or {}).get("views", [])}
+    available_instrument_sets = {
+        item.id: item for item in (instrument_sets or {}).values()
+    } if isinstance(instrument_sets, dict) else {
+        item.id: item for item in (instrument_sets or ())
+    }
+    if instrument_set:
+        available_instrument_sets.setdefault(instrument_set.id, instrument_set)
 
     def check_view(view_id, reference=None):
         # The current request outranks the previous view. A market-only answer
@@ -1455,28 +1471,33 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             raise InvalidQueryPlan("Choose only one analysis scope: an instrument list, one symbol, or filtered holdings.")
         count = referenced_list_count(text)
         if intent.instrument_set_ref:
-            if not instrument_set or intent.instrument_set_ref != instrument_set.id:
+            selected_set = available_instrument_sets.get(intent.instrument_set_ref)
+            if not selected_set:
                 raise InvalidQueryPlan("This instrument list is unavailable. Use the active instrument_set ID or ask for the names or codes.")
-            if count is not None and len(instrument_set.symbols) != count:
+            if count is not None and len(selected_set.symbols) != count:
                 raise InvalidQueryPlan("The verified list has a different number of instruments than the user requested.")
-            if intent.view and intent.view.split("_", 1)[0] != instrument_set.market:
+            if intent.view and intent.view.split("_", 1)[0] != selected_set.market:
                 raise InvalidQueryPlan("Keep the market of the verified instrument list.")
-            return intent.view or instrument_set.market, list(instrument_set.symbols), instrument_set.industry_source
+            return intent.view or selected_set.market, list(selected_set.symbols), selected_set.industry_source
         turns = continuation.turns(text) if continuation else (text,)
         if not all(any(mentions(turn, term, whole_symbol=True) for turn in turns) for term in intent.symbols):
             if count is not None and count != len(intent.symbols):
                 raise InvalidQueryPlan("Quote each instrument separately from the user's request, or use the verified instrument_set ID.")
             if count is None and not references_prior_instrument_list(text):
                 raise InvalidQueryPlan("Refer to the prior named list or use its verified instrument_set ID.")
-            if instrument_set and len(instrument_set.symbols) == count:
+            for candidate in available_instrument_sets.values():
+                if count is not None and len(candidate.symbols) != count:
+                    continue
                 try:
-                    proposed = await asyncio.to_thread(FileInfo.resolve_analysis_symbols, instrument_set.market, intent.symbols)
+                    proposed = await asyncio.to_thread(
+                        FileInfo.resolve_analysis_symbols, candidate.market, intent.symbols,
+                    )
                 except ValueError:
-                    proposed = []
-                if set(proposed) == set(instrument_set.symbols):
-                    if intent.view and intent.view.split("_", 1)[0] != instrument_set.market:
+                    continue
+                if set(proposed) == set(candidate.symbols):
+                    if intent.view and intent.view.split("_", 1)[0] != candidate.market:
                         raise InvalidQueryPlan("Keep the market of the verified instrument list.")
-                    return intent.view or instrument_set.market, list(instrument_set.symbols), instrument_set.industry_source
+                    return intent.view or candidate.market, list(candidate.symbols), candidate.industry_source
             earlier = next((turn for turn in reversed(history) if all(
                 mentions(turn, term, whole_symbol=True) for term in intent.symbols
             )), None)
@@ -1582,11 +1603,10 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             continue
 
         if isinstance(intent, BacktestIntent):
-            if intent.instrument_set_ref and (intent.symbols or not instrument_set
-                                             or instrument_set.id != intent.instrument_set_ref):
+            chosen_set = available_instrument_sets.get(intent.instrument_set_ref) if intent.instrument_set_ref else None
+            if intent.instrument_set_ref and (intent.symbols or not chosen_set):
                 ask("当前会话没有可用的这份名单。请重新查成分股，或给出要回测的名称和代码。",
                     "This list is unavailable in the conversation. Look up the constituents again or supply names or tickers.")
-            chosen_set = instrument_set if intent.instrument_set_ref else None
             market = intent.market or (chosen_set.market if chosen_set else None)
             if not market:
                 ask("要在哪个市场回测？", "Which market should I backtest?")
@@ -1628,9 +1648,11 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, IndustryLookupIntent):
             if not quoted_in_conversation(intent.query):
                 raise InvalidQueryPlan("Quote the requested industry or business term from the user's message.")
-            previous_market = (instrument_set.market if instrument_set and
-                               instrument_set.matches_industry_query(instrument_set.market, intent.source, intent.query)
-                               else None)
+            previous = next((
+                item for item in reversed(tuple(available_instrument_sets.values()))
+                if item.matches_industry_query(item.market, intent.source, intent.query)
+            ), None)
+            previous_market = previous.market if previous else None
             market = industry_market(text, continuation, strategy_view, intent.market or previous_market, intent.source)
             if not market:
                 raise IndustryMarketNeeded(
@@ -1641,9 +1663,9 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             check_market(market)
             source = intent.source or "local"
             directories = industry_catalogs or {}
-            previous = instrument_set.industry_source if previous_market == market else None
-            if previous:
-                source = previous["source"]
+            previous_source = previous.industry_source if previous and previous_market == market else None
+            if previous_source:
+                source = previous_source["source"]
             elif intent.source is None and market == "cn":
                 local = directories.get((market, "local"))
                 online = directories.get((market, "online"))
@@ -1660,8 +1682,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if directory and (not codes or any(code not in available for code in codes)):
                 exact = exact_industries(directory, intent.query)
                 codes = exact if len(exact) == 1 else []
-                if not codes and previous:
-                    prior_codes = [item["industry"]["code"] for item in previous.get("sources", [previous])]
+                if not codes and previous_source:
+                    prior_codes = [item["industry"]["code"] for item in previous_source.get("sources", [previous_source])]
                     if all(code in available for code in prior_codes):
                         codes = prior_codes
             if not codes:
@@ -2005,7 +2027,7 @@ def register_mobile_chat(server, session_claims):
     pending: dict[str, Pending] = {}
     state = ChatState()
     planner_slots = asyncio.Semaphore(2)
-    conversations = ConversationStore()
+    conversations = ConversationStore(state)
 
     def require_https(request):
         if request.url.scheme == "https":
@@ -2406,7 +2428,10 @@ def register_mobile_chat(server, session_claims):
         if not message.text.strip():
             raise HTTPException(422, "Enter a message.")
         if "text/event-stream" not in request.headers.get("accept", ""):
-            return await execute_message(role, owner, message)
+            try:
+                return await execute_message(role, owner, message)
+            finally:
+                conversations.flush_current()
 
         async def produce(emit):
             try:
@@ -2415,6 +2440,8 @@ def register_mobile_chat(server, session_claims):
                 await emit("error", {"detail": exc.detail, "status": exc.status_code})
             else:
                 await emit("result", response)
+            finally:
+                conversations.flush_current()
 
         return stream_events(produce, {"result", "error"}, session_claims)
 
@@ -2537,8 +2564,6 @@ def register_mobile_chat(server, session_claims):
                                 else:
                                     outputs.append(chart)
                             continue
-                        if action.name in {"search_instruments", "list_industries", "get_industry_constituents"}:
-                            conversation.instrument_set = None
                         if action.name == "search_instruments":
                             evidence.searches[(arguments["market"], arguments["query"])] = None
                         data = await call(action.name, arguments)
@@ -2593,6 +2618,10 @@ def register_mobile_chat(server, session_claims):
                             if filters:
                                 query = StrategyQuery(view=arguments["view"], steps=[
                                     {"op": "table", "table": "detail", "view": None}, *filters,
+                                ])
+                            elif action.row_number is None:
+                                query = StrategyQuery(view=arguments["view"], steps=[
+                                    {"op": "table", "table": "detail", "view": None},
                                 ])
                         if query:
                             try:
@@ -2685,6 +2714,8 @@ def register_mobile_chat(server, session_claims):
                                     continuation_view=continuation_view,
                                     filtered_results=[reference.prompt_fields() for reference in reversed(conversation.results.values())],
                                     instrument_set=conversation.instrument_set.prompt_fields() if conversation.instrument_set else None,
+                                    instrument_sets=[item.prompt_fields() for item in conversation.instrument_groups()
+                                                     if isinstance(item, InstrumentSet)],
                                     industry_catalogs=list(conversation.industry_catalogs.values()),
                                     listed_group_ids=conversation.listed_group_ids,
                                     observed_lookup=observed_lookup,
@@ -2778,14 +2809,14 @@ def register_mobile_chat(server, session_claims):
                             conversation.listed_group_ids = tuple(group.id for group in groups)
                             conversation.clarification = None
                             if not groups:
-                                return {"reply": "当前对话没有可引用的股票名单。" if chinese else
-                                        "This conversation has no stock lists to reference."}
+                                return {"reply": "当前标签页没有可引用的股票名单。" if chinese else
+                                        "This tab has no stock lists to reference."}
                             labels = [instrument_group_label(group, catalog, chinese) for group in groups]
                             listing = "；".join(f"第 {i} 组 {label}" for i, label in enumerate(labels, 1)) if chinese else (
                                 "; ".join(f"Group {i} {label}" for i, label in enumerate(labels, 1))
                             )
-                            return {"reply": f"当前有 {len(groups)} 组股票名单。{listing}。" if chinese else
-                                    f"This conversation has {len(groups)} stock lists. {listing}."}
+                            return {"reply": f"当前标签页有 {len(groups)} 组股票名单。{listing}。" if chinese else
+                                    f"This tab has {len(groups)} stock lists. {listing}."}
                         if session_actions[0].intent == "session_status":
                             return await session_status(role, owner)
                         reply = "Select Confirm in the preview to submit the task." if pending_for(owner) else (
@@ -2831,6 +2862,7 @@ def register_mobile_chat(server, session_claims):
                             last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
                             continuation=continuation, filtered_results=conversation.results,
                             instrument_set=conversation.instrument_set,
+                            instrument_sets=conversation.instrument_sets,
                             industry_catalogs=conversation.industry_catalogs,
                         )
                     except InvalidPresetSelector as exc:
@@ -2966,6 +2998,23 @@ def register_mobile_chat(server, session_claims):
                         except AmbiguousBacktestSymbol as exc:
                             return {"selection": {"term": exc.term, "request": message.text, "matches": exc.matches,
                                                   "analysis": action.name == ANALYSIS}}
+                        intent = plan.actions[0]
+                        if action.name == ANALYSIS and isinstance(intent, (StrategyResearchIntent, AnalysisPresetIntent)):
+                            terms = ([intent.symbol] if isinstance(intent.symbol, str) else list(intent.symbols or []))
+                            symbols = arguments.get("symbols") or (
+                                [arguments["symbol"]] if isinstance(arguments.get("symbol"), str) else []
+                            )
+                            market = (arguments.get("view") or "").split("_", 1)[0]
+                            if terms and symbols and market in {"cn", "us"} and not intent.instrument_set_ref:
+                                conversation.remember_instrument_set(InstrumentSet(
+                                    market, tuple(terms), tuple(symbols), industry_source=action.industry_source,
+                                ))
+                        elif action.name == BACKTEST and isinstance(intent, BacktestIntent) and not intent.instrument_set_ref:
+                            if intent.symbols and arguments.get("market") in {"cn", "us"}:
+                                conversation.remember_instrument_set(InstrumentSet(
+                                    arguments["market"], tuple(intent.symbols), tuple(arguments["symbols"]),
+                                    industry_source=action.industry_source,
+                                ))
                         now = monotonic()
                         for key in list(pending):
                             if pending[key].expires <= now:
@@ -3024,7 +3073,8 @@ def register_mobile_chat(server, session_claims):
                     conversation.clarification = None
                     instrument_evidence.merge_round(round_evidence)
                     if instrument_evidence.searches:
-                        conversation.instrument_set = instrument_evidence.instrument_set()
+                        if instrument_set := instrument_evidence.instrument_set():
+                            conversation.remember_instrument_set(instrument_set)
                     reply = plan.reply[:600]
                     outputs = result["results"]
                     if industry_groups:

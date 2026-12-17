@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from finance.dashreport import chat
+from finance.dashreport.chat_context import ConversationStore
 from finance.mcp_service.operations import chart_views
 
 
@@ -112,12 +113,19 @@ class ConversationContextTest(TestCase):
             if name == "list_analysis_presets":
                 return {"presets": self.presets}
             if name == "query_strategy_data":
+                query = arguments["query"]
+                if getattr(self, "unfiltered_holdings", None) and query["steps"] == [
+                    {"op": "table", "table": "detail", "view": None},
+                ]:
+                    return {"view": query["view"], "table": "detail", "total": len(self.unfiltered_holdings),
+                            "offset": 0, "next_offset": None, "as_of": "2026-12-14",
+                            "rows": self.unfiltered_holdings}
                 return {"view": arguments["query"]["view"], "table": "detail", "total": 1,
                         "offset": 0, "next_offset": None, "as_of": "2026-12-14",
                         "rows": [{"SYMBOL": self.matched_symbol}]}
             if name == "query_table":
                 return {"view": arguments["view"], "table": "detail", "total": 3,
-                        "offset": arguments["offset"], "next_offset": None, "as_of": "2026-12-14",
+                        "offset": arguments.get("offset", 0), "next_offset": None, "as_of": "2026-12-14",
                         "rows": [{"SYMBOL": self.matched_symbol}]}
             if name == "search_instruments":
                 term = arguments["query"]
@@ -145,6 +153,43 @@ class ConversationContextTest(TestCase):
         self.assertEqual(reply.status_code, 200, reply.text)
         self.assertEqual(self.writes, [])
         return reply.json()
+
+    def test_stock_context_survives_a_new_worker_store(self):
+        first = ConversationStore(chat.ChatState())
+        state = first.get("persistent-owner", CONVERSATION)
+        query = chat.StrategyQuery(view="us_dynamic", steps=[
+            {"op": "table", "table": "detail", "view": None},
+        ])
+        result = state.remember(query, {
+            "view": "us_dynamic", "offset": 0, "total": 2, "rows": [{"SYMBOL": "NVDA"}],
+        })
+        state.listed_group_ids = (result.id,)
+        state.instrument_set = chat.InstrumentSet("us", ("Software",), ("NVDA", "MSFT"))
+        first.flush_current()
+
+        second = ConversationStore(chat.ChatState())
+        restored = second.get("persistent-owner", CONVERSATION)
+        self.assertEqual(restored.listed_group_ids, (result.id,))
+        self.assertEqual(restored.listed_group(1).query, query)
+        self.assertEqual(restored.instrument_set.symbols, ("NVDA", "MSFT"))
+        second.flush_current()
+
+        other_tab = second.get("persistent-owner", "d" * 32)
+        self.assertEqual(other_tab.instrument_groups(), [])
+        second.flush_current()
+
+    def test_context_retains_at_most_six_distinct_stock_lists(self):
+        state = self.conversations.get("list-owner", CONVERSATION)
+        lists = [
+            chat.InstrumentSet("us", (f"List {index}",), (f"SYM{index}",))
+            for index in range(7)
+        ]
+        for item in lists:
+            state.remember_instrument_set(item)
+
+        groups = state.instrument_groups()
+        self.assertEqual(len(groups), 6)
+        self.assertNotIn(lists[0].id, {group.id for group in groups})
 
     def test_market_only_reply_retains_original_goal_without_history_index(self):
         initial = "查询动态持仓，分析是否具备低估价值股票"
@@ -334,6 +379,28 @@ class ConversationContextTest(TestCase):
         self.assertEqual(confirmation["local_data_count"], 1)
         self.assertTrue(confirmation["scope_summary"])
 
+    def test_unfiltered_holdings_table_is_listed_and_analyzed_as_its_own_group(self):
+        self.unfiltered_holdings = [{"SYMBOL": symbol} for symbol in ("NVDA", "MSFT", "AAPL")]
+        table = {"intent": "strategy_table", "view": "us_dynamic", "table": "detail",
+                 "symbol": None, "industry": None, "limit": 50, "row_number": None}
+        self.planner.side_effect = [plan(table)]
+
+        result = self.message("查询美股动态持仓列表", conversation_id=CONVERSATION, tab_scoped=True)
+        result_ref = result["results"][0]["result_ref"]
+        self.assertTrue(result_ref)
+
+        self.planner.side_effect = [plan({"intent": "list_instrument_groups"})]
+        listing = self.message("当前对话有哪些可分析的股票列表", conversation_id=CONVERSATION,
+                               tab_scoped=True)["reply"]
+        self.assertIn("第 1 组", listing)
+        self.assertIn("3 只", listing)
+
+        self.planner.side_effect = [plan(research("us_dynamic") | {"result_ref": result_ref})]
+        confirmation = self.message("对第1组进行基本面分析", conversation_id=CONVERSATION,
+                                    tab_scoped=True)["confirmation"]
+        self.assertEqual(confirmation["view"], "us_dynamic")
+        self.assertEqual(confirmation["local_data_count"], 3)
+
     def test_numbered_group_without_a_displayed_mapping_cannot_use_another_result(self):
         self.planner.return_value = plan(QUERY)
         result = self.message("查询美股动态持仓第一只", conversation_id=CONVERSATION, tab_scoped=True)
@@ -364,12 +431,12 @@ class ConversationContextTest(TestCase):
         self.planner.return_value = plan({"intent": "list_instrument_groups"})
         listing = self.message("上下文中共有几组股票列表", **fields)["reply"]
         self.assertIn("第 1 组", listing)
+        self.assertIn("第 1 组 摩托车成分股（8 只）", listing)
         self.assertIn("最近 10 个交易日（4 只）", listing)
-        self.assertIn("第 2 组 摩托车成分股（8 只）", listing)
 
         # A newer holdings result cannot change the order of the last list shown to the user.
         state.remember(query, {"view": "cn_dynamic", "offset": 0, "total": 12, "rows": [{"SYMBOL": "SH600519"}]})
-        question = "对第2组执行自定义分析，结合基本面和近1年走势，选出最具成长价值或者低估值股票"
+        question = "对第1组执行自定义分析，结合基本面和近1年走势，选出最具成长价值或者低估值股票"
         self.planner.reset_mock()
         self.planner.return_value = plan(research("cn_dynamic") | {"result_ref": holdings.id, "year_return": True})
         with patch.object(chat.FileInfo, "latest_instruments", return_value=(stocks, "20261216")):
@@ -381,7 +448,7 @@ class ConversationContextTest(TestCase):
         for block in reply.text.strip().split("\n\n"):
             event, payload = block.splitlines()
             events[event] = json.loads(payload.removeprefix("data: "))
-        self.assertIn("第 2 组 摩托车成分股（8 只）", events["event: planning_summary"]["text"])
+        self.assertIn("第 1 组 摩托车成分股（8 只）", events["event: planning_summary"]["text"])
         self.assertEqual(self.writes, [])
         card = events["event: result"]["confirmation"]
         self.assertEqual(card["symbols"], list(stocks))
@@ -390,13 +457,14 @@ class ConversationContextTest(TestCase):
         self.assertEqual(card["prompt"], question)
         self.assertTrue(card["year_return"])
         self.planner.assert_awaited_once()
-        self.assertEqual(self.planner.call_args.kwargs["listed_group_ids"], (holdings.id, listed_id))
+        self.assertEqual(self.planner.call_args.kwargs["listed_group_ids"], (listed_id, holdings.id))
 
-        # If group 2 was replaced, its number cannot be re-bound to the new instrument set.
-        state.instrument_set = chat.InstrumentSet("cn", ("其他行业",), tuple(stocks))
-        stale = self.message(question, **fields)
-        self.assertTrue(stale["clarification"])
-        self.assertNotIn("confirmation", stale)
+        # A newer list does not replace a previously displayed list.
+        state.remember_instrument_set(chat.InstrumentSet("cn", ("其他行业",), tuple(stocks)))
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=(stocks, "20261216")):
+            still_selected = self.message(question, **fields)
+        self.assertIn("confirmation", still_selected, still_selected)
+        self.assertEqual(still_selected["confirmation"]["symbols"], list(stocks))
 
     def test_instrument_from_a_query_can_be_used_after_refresh(self):
         self.planner.side_effect = [plan(QUERY)]
@@ -420,6 +488,25 @@ class ConversationContextTest(TestCase):
         self.assertTrue(card["year_return"])
         self.assertEqual(card["view"], "cn")
         self.whole_page.assert_not_called()
+        identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
+        groups = self.conversations.get(identity, None).instrument_groups()
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].symbols, tuple(NAMED_HOLDINGS))
+
+        self.planner.return_value = plan(research("cn") | {"instrument_set_ref": groups[0].id})
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=(NAMED_HOLDINGS, "20261215")):
+            next_card = self.message("继续分析这组股票", last_clarification="").get("confirmation")
+        self.assertEqual(next_card["symbols"], list(NAMED_HOLDINGS))
+
+    def test_single_named_analysis_is_saved_as_a_stock_list(self):
+        self.planner.return_value = plan(research("us") | {"symbol": "NVDA"})
+        with patch.object(chat.FileInfo, "latest_instruments", return_value=({"NVDA": "NVIDIA"}, "20261215")):
+            card = self.message("分析 NVDA 的基本面")["confirmation"]
+        self.assertEqual(card["symbol"], "NVDA")
+        identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
+        groups = self.conversations.get(identity, None).instrument_groups()
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].symbols, ("NVDA",))
 
     def test_referenced_five_stocks_keep_the_list_and_analysis_goal(self):
         stocks = {"SH600600": "青岛啤酒", "SH601888": "中国中免", "SZ000568": "泸州老窖",
@@ -478,6 +565,12 @@ class ConversationContextTest(TestCase):
             card = self.message(question, conversation_id=CONVERSATION, tab_scoped=True)["confirmation"]
         self.assertEqual(card["symbols"], list(NAMED_HOLDINGS))
         self.assertTrue(card["year_return"])
+        state = self.conversations.get(
+            chat.conversation_owner(self.client.get(chat.PREFIX + "/session").json()["identity"], CONVERSATION),
+            CONVERSATION,
+        )
+        self.assertEqual(len(state.instrument_groups()), 2)
+        self.assertEqual(state.instrument_set.symbols, tuple(NAMED_HOLDINGS))
 
     def test_referenced_holdings_use_verified_scope_for_rolling_year_research(self):
         first = "查询美股动态持仓第一只"
