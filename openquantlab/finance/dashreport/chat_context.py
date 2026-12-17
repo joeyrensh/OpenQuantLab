@@ -207,10 +207,14 @@ class Conversation:
         return result
 
     def remember(self, query, data):
-        if query.view != data.get("view") or data.get("offset") != 0:
+        total = data.get("total")
+        if (
+            query.view != data.get("view") or data.get("offset") != 0
+            or type(total) is not int or total <= 0
+        ):
             return None
         result = QueryResult(
-            query, data.get("holdings_as_of") or data.get("as_of"), data["total"],
+            query, data.get("holdings_as_of") or data.get("as_of"), total,
             tuple(row["SYMBOL"] for row in data["rows"] if isinstance(row.get("SYMBOL"), str)),
         )
         self.results[result.id] = result

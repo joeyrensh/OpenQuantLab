@@ -1,6 +1,7 @@
 """Regression tests for the Strategy Assistant's planning context and analysis preview."""
 
 from contextlib import asynccontextmanager
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -90,6 +91,7 @@ class ConversationContextTest(TestCase):
     def setUp(self):
         self.planner = AsyncMock()
         self.writes = []
+        self.query_calls = []
         self.conversations = chat.ConversationStore()
         self.matched_symbol = "NVDA"
         self.search_data = {name: [{"SYMBOL": code, "NAME": name}] for code, name in NAMED_HOLDINGS.items()}
@@ -99,7 +101,7 @@ class ConversationContextTest(TestCase):
         tools = [
             SimpleNamespace(name=name, description="", input_schema={})
             for name in ("list_views", "list_analysis_presets", "query_strategy_data", "query_table", "search_instruments",
-                         "get_backtest", "submit_analysis")
+                         "get_backtest", "submit_analysis", "submit_backtest")
         ]
         session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=tools)))
 
@@ -114,6 +116,15 @@ class ConversationContextTest(TestCase):
                 return {"presets": self.presets}
             if name == "query_strategy_data":
                 query = arguments["query"]
+                self.query_calls.append(query)
+                if hasattr(self, "query_result_rows"):
+                    rows = self.query_result_rows
+                    offset = arguments.get("offset", 0)
+                    limit = arguments.get("limit", 10)
+                    table = query["steps"][0]["table"]
+                    return {"view": query["view"], "table": table, "total": len(rows),
+                            "offset": offset, "next_offset": offset + limit if offset + limit < len(rows) else None,
+                            "as_of": "2026-12-14", "rows": rows[offset:offset + limit]}
                 if getattr(self, "unfiltered_holdings", None) and query["steps"] == [
                     {"op": "table", "table": "detail", "view": None},
                 ]:
@@ -124,7 +135,7 @@ class ConversationContextTest(TestCase):
                         "offset": 0, "next_offset": None, "as_of": "2026-12-14",
                         "rows": [{"SYMBOL": self.matched_symbol}]}
             if name == "query_table":
-                return {"view": arguments["view"], "table": "detail", "total": 3,
+                return {"view": arguments["view"], "table": arguments["table"], "total": 3,
                         "offset": arguments.get("offset", 0), "next_offset": None, "as_of": "2026-12-14",
                         "rows": [{"SYMBOL": self.matched_symbol}]}
             if name == "search_instruments":
@@ -190,6 +201,16 @@ class ConversationContextTest(TestCase):
         groups = state.instrument_groups()
         self.assertEqual(len(groups), 6)
         self.assertNotIn(lists[0].id, {group.id for group in groups})
+
+    def test_empty_query_does_not_consume_a_stock_list_slot(self):
+        state = self.conversations.get("empty-list-owner", CONVERSATION)
+        query = chat.StrategyQuery(view="us_dynamic", steps=[
+            {"op": "table", "table": "detail", "view": None},
+        ])
+        self.assertIsNone(state.remember(query, {
+            "view": "us_dynamic", "offset": 0, "total": 0, "rows": [],
+        }))
+        self.assertEqual(state.instrument_groups(), [])
 
     def test_market_only_reply_retains_original_goal_without_history_index(self):
         initial = "查询动态持仓，分析是否具备低估价值股票"
@@ -718,3 +739,155 @@ class ConversationContextTest(TestCase):
         self.planner.side_effect = [plan(preset("result_ref", result_ref=result["result_ref"]))]
         confirmation = self.message("用第一项分析这只股票")["confirmation"]
         self.assertEqual(confirmation["local_data_count"], 1)
+
+    def test_composed_filters_refine_and_save_a_context_list_without_confirmation(self):
+        source_query = {
+            "intent": "composed_query", "view": "us_dynamic", "page_reference": "美股动态持仓",
+            "steps": [{"op": "table", "table": "detail", "view": None}], "limit": 10,
+        }
+        self.planner.side_effect = [plan(source_query)]
+        original = self.message(
+            "查询美股动态持仓列表", conversation_id=CONVERSATION, tab_scoped=True,
+        )["results"][0]
+        source_ref = original["result_ref"]
+
+        self.planner.side_effect = [plan({
+            "intent": "composed_query", "view": "us_dynamic", "page_reference": None,
+            "result_ref": source_ref, "limit": 10,
+            "steps": [
+                {"op": "filter", "field": "IDX", "operator": "gte", "value": 1},
+                {"op": "filter", "field": "IDX", "operator": "lte", "value": 7},
+                {"op": "filter", "field": "IND", "operator": "contains", "value": "Packaging"},
+            ],
+        })]
+        filtered = self.message(
+            "按 IDX 1 到 7 且行业包含 Packaging 过滤刚才的列表",
+            conversation_id=CONVERSATION, tab_scoped=True,
+        )
+
+        self.assertNotIn("confirmation", filtered)
+        result = filtered["results"][0]
+        self.assertEqual(result["tool"], "query_strategy_data")
+        expected_steps = [
+            {"op": "table", "table": "detail", "view": None},
+            {"op": "filter", "field": "IDX", "operator": "gte", "value": 1},
+            {"op": "filter", "field": "IDX", "operator": "lte", "value": 7},
+            {"op": "filter", "field": "IND", "operator": "contains", "value": "Packaging"},
+        ]
+        self.assertEqual(self.query_calls[-1]["steps"], expected_steps)
+        self.assertEqual(self.writes, [])
+
+        owner = chat.conversation_owner(
+            self.client.get(chat.PREFIX + "/session").json()["identity"], CONVERSATION,
+        )
+        state = self.conversations.get(owner, CONVERSATION)
+        saved = state.results[result["result_ref"]]
+        self.assertEqual(saved.query.steps, chat.StrategyQuery.model_validate({
+            "view": "us_dynamic", "steps": expected_steps,
+        }).steps)
+
+    def test_filtered_context_list_can_be_backtested_by_reference(self):
+        self.query_result_rows = [
+            {"SYMBOL": "FFIV", "IDX": 11},
+            {"SYMBOL": "PANW", "IDX": 12},
+        ]
+        filtered_query = {
+            "intent": "composed_query", "view": "us_dynamic", "page_reference": "美股动态持仓",
+            "limit": 10,
+            "steps": [
+                {"op": "table", "table": "detail", "view": None},
+                {"op": "filter", "field": "WIN RATE", "operator": "gt",
+                 "value": {"amount": 50, "unit": "percent"}},
+                {"op": "recent_trade_days", "field": "OPEN DATE", "days": 20},
+            ],
+        }
+        self.planner.side_effect = [plan(filtered_query)]
+        result = self.message(
+            "筛选美股动态持仓，胜率高于50%且近20个交易日开仓",
+            conversation_id=CONVERSATION, tab_scoped=True,
+        )["results"][0]
+        result_ref = result["result_ref"]
+
+        self.planner.side_effect = [plan({
+            "intent": "backtest", "market": None, "symbols": [], "instrument_set_ref": None,
+            "result_ref": result_ref, "trade_date": None, "date_reference": None, "parameters_json": None,
+        })]
+        symbols = ["FFIV", "PANW"]
+        with (
+            patch.object(chat.FileInfo, "resolve_backtest_symbols", return_value=symbols),
+            patch.object(chat.FileInfo, "latest_stock_snapshot", return_value=(None, date(2026, 12, 16))),
+        ):
+            confirmation = self.message(
+                "对本列表执行回测", conversation_id=CONVERSATION, tab_scoped=True,
+            )["confirmation"]
+
+        self.assertEqual(confirmation["symbols"], symbols)
+        self.assertEqual(self.query_calls[1], self.query_calls[0])
+
+    def test_reduction_and_etf_tables_are_saved_as_context_lists(self):
+        requests = [
+            ("us", "detail_short", "获取美股减仓明细", "SKHY"),
+            ("cn", "cn_etf", "获取A股ETF持仓明细", "ETF560780"),
+        ]
+        references = []
+        for view, table, text, symbol in requests:
+            self.matched_symbol = symbol
+            self.planner.side_effect = [plan({
+                "intent": "strategy_table", "view": view, "table": table,
+                "symbol": None, "industry": None, "limit": 10, "row_number": None,
+            })]
+            output = self.message(text, conversation_id=CONVERSATION, tab_scoped=True)["results"][0]
+            references.append(output["result_ref"])
+
+        owner = chat.conversation_owner(
+            self.client.get(chat.PREFIX + "/session").json()["identity"], CONVERSATION,
+        )
+        state = self.conversations.get(owner, CONVERSATION)
+        self.assertEqual(
+            [state.results[reference].query.steps[0].table for reference in references],
+            ["detail_short", "cn_etf"],
+        )
+        self.assertTrue(all(reference in {group.id for group in state.instrument_groups()}
+                            for reference in references))
+
+        symbols = ["ETF560780", "ETF159870", "ETF159545"]
+        self.query_result_rows = [{"SYMBOL": symbol} for symbol in symbols]
+        self.planner.side_effect = [plan({
+            "intent": "backtest", "market": None, "symbols": [], "instrument_set_ref": None,
+            "result_ref": references[1], "trade_date": None, "date_reference": None, "parameters_json": None,
+        })]
+        with (
+            patch.object(chat.FileInfo, "resolve_backtest_symbols", return_value=symbols),
+            patch.object(chat.FileInfo, "latest_stock_snapshot", return_value=(None, date(2026, 12, 16))),
+        ):
+            confirmation = self.message(
+                "对上述列表执行回测", conversation_id=CONVERSATION, tab_scoped=True,
+            )["confirmation"]
+        self.assertEqual(confirmation["symbols"], symbols)
+
+    def test_numbered_filtered_group_backtest_uses_its_saved_table_query(self):
+        self.query_result_rows = [{"SYMBOL": "SKHY"}, {"SYMBOL": "QCOM"}]
+        self.planner.side_effect = [plan({
+            "intent": "composed_query", "view": "us_dynamic", "page_reference": "美股动态",
+            "limit": 10, "steps": [{"op": "table", "table": "detail_short", "view": None}],
+        })]
+        self.message("查询美股动态减仓列表", conversation_id=CONVERSATION, tab_scoped=True)
+
+        self.planner.side_effect = [plan({"intent": "list_instrument_groups"})]
+        self.message("当前会话中有哪些股票列表", conversation_id=CONVERSATION, tab_scoped=True)
+
+        self.planner.side_effect = [plan({
+            "intent": "backtest", "market": None, "symbols": [], "instrument_set_ref": None,
+            "result_ref": None, "trade_date": None, "date_reference": None, "parameters_json": None,
+        })]
+        symbols = ["SKHY", "QCOM"]
+        with (
+            patch.object(chat.FileInfo, "resolve_backtest_symbols", return_value=symbols),
+            patch.object(chat.FileInfo, "latest_stock_snapshot", return_value=(None, date(2026, 12, 16))),
+        ):
+            confirmation = self.message(
+                "对第1组执行回测", conversation_id=CONVERSATION, tab_scoped=True,
+            )["confirmation"]
+
+        self.assertEqual(confirmation["symbols"], symbols)
+        self.assertEqual(self.query_calls[0]["steps"], self.query_calls[1]["steps"])

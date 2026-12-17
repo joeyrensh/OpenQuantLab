@@ -46,7 +46,7 @@ from finance.utility.llm_client import (
 from finance.utility.strategy_query import (
     ANALYSIS_SCOPE_PAGE_SIZE, RATIO_FIELDS, analysis_scope_symbols, validate_analysis_scope_query,
     FilterStep, IndustryMembersStep, InvalidDateFilter, InvalidRatioFilter,
-    QueryStep, StrategyQuery, StrategyTable, StrategyView, UnknownQueryField,
+    QueryStep, StrategyQuery, StrategyTable, StrategyView, TableStep, UnknownQueryField,
     query_field_catalog, validate_query_fields,
 )
 from finance.utility.task_stream import (
@@ -229,6 +229,10 @@ class ComposedQueryIntent(StrategyPageIntent):
     intent: Literal["composed_query"]
     steps: list[QueryStep]
     limit: int | None
+    result_ref: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$",
+        description="Verified holdings result ID to refine. When set, steps are appended to that result's stored query.",
+    )
 
 
 class InstrumentSearchIntent(BaseModel):
@@ -321,6 +325,10 @@ class BacktestIntent(BaseModel):
     market: Market | None
     symbols: list[str]
     instrument_set_ref: ConversationId | None = None
+    result_ref: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$",
+        description="Verified filtered holdings result ID from this conversation.",
+    )
     trade_date: str | None
     date_reference: str | None
     parameters_json: str | None
@@ -881,6 +889,11 @@ def instrument_group_label(group, catalog, chinese):
     else:
         page = next((entry for entry in (catalog or {}).get("views", []) if entry["view"] == group.query.view), {})
         name = page.get("name_zh" if chinese else "title") or group.query.view
+        table_labels = {
+            "detail_short": "减仓明细" if chinese else "Position Reduction",
+            "cn_etf": "ETF持仓明细" if chinese else "ETF Position Holding",
+        }
+        name = " · ".join(filter(None, (name, table_labels.get(group.query.steps[0].table))))
         if scope := analysis_scope_summary(group.query, {}, chinese):
             name = f"{name} · {scope[:140]}"
         count = group.total
@@ -1394,6 +1407,7 @@ def referenced_list_count(text):
 def references_prior_instrument_list(text):
     return bool(re.search(
         r"第\s*[一二三四五六七八九十百\d]+\s*组"
+        r"|(?:本列表|该列表|当前列表|筛选结果|过滤结果|这份名单)"
         r"|(?:上述|以上|上面|前述|刚才|之前|先前|这些|这组|这批|这几|这两|这三|这四|该组|此组|它们)"
         r".{0,12}(?:股票|标的|证券|公司|名单|列表|组合|组)"
         r"|\b(?:the\s+)?(?:above|previous|preceding|first|second|third|\d+(?:st|nd|rd|th))"
@@ -1420,6 +1434,18 @@ def resolve_analysis_list(terms, market):
     if not matches:
         raise ValueError("无法在同一市场匹配完整名单。请确认市场和各标的名称或代码。")
     return matches[0]
+
+
+def validate_context_list_query(query, view):
+    source, *steps = query.steps
+    if (
+        query.view != view or not isinstance(source, TableStep)
+        or source.table not in {"detail", "detail_short", "cn_etf"}
+        or source.view not in (None, view)
+        or any(step.op not in {"filter", "date_month", "recent_trade_days", "sort", "top"} for step in steps)
+    ):
+        raise ValueError("A context list must be based on an instrument table and preserve its rows.")
+    return validate_query_fields(query, query_field_catalog())
 
 
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
@@ -1604,17 +1630,50 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
 
         if isinstance(intent, BacktestIntent):
             chosen_set = available_instrument_sets.get(intent.instrument_set_ref) if intent.instrument_set_ref else None
-            if intent.instrument_set_ref and (intent.symbols or not chosen_set):
+            chosen_result = (filtered_results or {}).get(intent.result_ref) if intent.result_ref else None
+            if intent.instrument_set_ref and (intent.symbols or intent.result_ref or not chosen_set):
                 ask("当前会话没有可用的这份名单。请重新查成分股，或给出要回测的名称和代码。",
                     "This list is unavailable in the conversation. Look up the constituents again or supply names or tickers.")
-            market = intent.market or (chosen_set.market if chosen_set else None)
+            if intent.result_ref and (intent.symbols or intent.instrument_set_ref or not chosen_result):
+                ask("当前会话没有可用的这份筛选列表。请重新筛选，或给出要回测的名称和代码。",
+                    "This filtered list is unavailable in the conversation. Re-run the filter or supply names or tickers.")
+            if chosen_result and not references_prior_instrument_list(text):
+                raise InvalidQueryPlan("Use a verified result_ref only when the user refers to that prior list.")
+            result_market = chosen_result.query.view.split("_", 1)[0] if chosen_result else None
+            market = intent.market or (chosen_set.market if chosen_set else result_market)
             if not market:
                 ask("要在哪个市场回测？", "Which market should I backtest?")
             check_market(market)
-            if chosen_set and chosen_set.market != market:
+            if (chosen_set and chosen_set.market != market) or (result_market and result_market != market):
                 ask("所选市场与名单市场不同。请确认要用哪份名单。",
                     "The market differs from the instrument list. Which list should I use?")
-            if not chosen_set and (not intent.symbols or not all(
+            if chosen_result:
+                if chosen_result.total <= 0:
+                    ask("筛选列表没有匹配的股票，无法回测。请先调整筛选条件。",
+                        "The filtered list has no matching instruments. Adjust the filter before backtesting.")
+                if chosen_result.total > ANALYSIS_SCOPE_PAGE_SIZE:
+                    ask("筛选列表超过单次回测可核验的 200 只上限，请先缩小筛选范围。",
+                        "The filtered list exceeds the 200-instrument backtest limit. Narrow the filter first.")
+                data = await call("query_strategy_data", {
+                    "query": chosen_result.query.model_dump(mode="json"),
+                    "offset": 0, "limit": ANALYSIS_SCOPE_PAGE_SIZE,
+                })
+                rows = data.get("rows") or []
+                symbols = [row.get("SYMBOL") for row in rows]
+                as_of = data.get("holdings_as_of") or data.get("as_of")
+                source_table = chosen_result.query.steps[0].table
+                if (
+                    data.get("view") != chosen_result.query.view or data.get("offset") != 0
+                    or data.get("table") != source_table
+                    or data.get("next_offset") is not None or data.get("total") != chosen_result.total
+                    or as_of != chosen_result.as_of or len(symbols) != chosen_result.total
+                    or any(not isinstance(symbol, str) or not symbol.strip() for symbol in symbols)
+                    or len(set(symbols)) != len(symbols)
+                    or tuple(symbols[:len(chosen_result.sample_symbols)]) != chosen_result.sample_symbols
+                ):
+                    ask("这组筛选结果已变化或无法完整核验。请重新筛选后再回测。",
+                        "The filtered result changed or could not be verified completely. Re-run the filter before backtesting.")
+            elif not chosen_set and (not intent.symbols or not all(
                 quoted_in_conversation(symbol, whole_symbol=True) or (
                     observed_lookup and observed_lookup.market == market
                     and symbol.upper() == observed_lookup.symbol
@@ -1622,7 +1681,10 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 for symbol in intent.symbols
             )):
                 ask("请输入要回测的股票或 ETF 名称或代码。", "Provide the stock or ETF name or ticker to backtest.")
-            symbols = list(chosen_set.symbols) if chosen_set else intent.symbols
+            if chosen_set:
+                symbols = list(chosen_set.symbols)
+            elif not chosen_result:
+                symbols = intent.symbols
             if chosen_set and chosen_set.industry_source:
                 try:
                     verified = await asyncio.to_thread(FileInfo.resolve_analysis_symbols, market, symbols)
@@ -1895,8 +1957,22 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if count is not None and filtered_research.total != count:
                 raise InvalidQueryPlan("The verified holdings result has a different number of rows than requested.")
             intent = intent.model_copy(update={"view": filtered_research.query.view})
+        source_result = None
+        if isinstance(intent, ComposedQueryIntent) and intent.result_ref:
+            source_result = (filtered_results or {}).get(intent.result_ref)
+            if not source_result:
+                raise InvalidQueryPlan("Choose an exact filtered_results ID from this conversation.")
+            if intent.view not in (None, source_result.query.view):
+                raise InvalidQueryPlan("Keep the strategy page of the verified holdings result.")
+            intent = intent.model_copy(update={"view": source_result.query.view})
         if isinstance(intent, ComposedQueryIntent):
-            view = selected_page(intent)
+            if source_result:
+                check_view(source_result.query.view, intent.page_reference)
+                view = views.get(source_result.query.view)
+                if not view:
+                    raise InvalidQueryPlan("The verified holdings result's strategy page is unavailable.")
+            else:
+                view = selected_page(intent)
         else:
             check_view(intent.view)
             view = views.get(intent.view)
@@ -1927,9 +2003,22 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
             if isinstance(intent, StrategyResearchIntent) and role != "admin":
                 raise HTTPException(403, "Only super admins can run AI research.")
             try:
-                query = StrategyQuery(view=view["view"] if view else None, steps=intent.steps) if intent.steps is not None else None
+                if source_result:
+                    query = source_result.query.model_copy(update={
+                        "steps": [*source_result.query.steps, *intent.steps],
+                    })
+                    query = validate_context_list_query(query, source_result.query.view)
+                else:
+                    query = (
+                        StrategyQuery(view=view["view"] if view else None, steps=intent.steps)
+                        if intent.steps is not None else None
+                    )
             except ValidationError:
                 ask("需要一组有效的查询步骤，最多 8 步。", "Provide valid query steps, up to eight.")
+            except ValueError as exc:
+                raise InvalidQueryPlan(
+                    "A referenced holdings list can only be refined with filters, sorting, and row limits."
+                ) from exc
             if query:
                 market_members = [step for step in query.steps if isinstance(step, IndustryMembersStep) and step.scope == "market"]
                 if market_members and (
@@ -2601,7 +2690,10 @@ def register_mobile_chat(server, session_claims):
                         scope_data = data
                         if action.name == "query_strategy_data":
                             query = StrategyQuery.model_validate(arguments["query"])
-                        elif action.name == "query_table" and arguments.get("table") == "detail":
+                        elif action.name == "query_table" and arguments.get("table") in {
+                            "detail", "detail_short", "cn_etf",
+                        }:
+                            table = arguments["table"]
                             filters = [
                                 {"op": "filter", "field": field, "operator": operator, "value": arguments[key]}
                                 for key, field, operator in (("symbol", "SYMBOL", "eq"), ("industry", "IND", "contains"))
@@ -2617,15 +2709,15 @@ def register_mobile_chat(server, session_claims):
                                     filters = []
                             if filters:
                                 query = StrategyQuery(view=arguments["view"], steps=[
-                                    {"op": "table", "table": "detail", "view": None}, *filters,
+                                    {"op": "table", "table": table, "view": None}, *filters,
                                 ])
                             elif action.row_number is None:
                                 query = StrategyQuery(view=arguments["view"], steps=[
-                                    {"op": "table", "table": "detail", "view": None},
+                                    {"op": "table", "table": table, "view": None},
                                 ])
                         if query:
                             try:
-                                query = validate_analysis_scope_query(query, query.view)
+                                query = validate_context_list_query(query, query.view)
                             except ValueError:
                                 pass
                             else:
@@ -2823,11 +2915,13 @@ def register_mobile_chat(server, session_claims):
                             "No action is awaiting confirmation. Ask to start a task first."
                         )
                         return {"reply": reply}
-                    if group_numbers and any(isinstance(action, (StrategyResearchIntent, AnalysisPresetIntent))
+                    if group_numbers and any(isinstance(
+                        action, (StrategyResearchIntent, AnalysisPresetIntent, BacktestIntent),
+                    )
                                              for action in plan.actions):
                         if len(group_numbers) != 1 or len(plan.actions) != 1:
-                            return clarify("请指定本次要单独分析的一个组号。" if chinese else
-                                           "Specify one group number for this analysis.")
+                            return clarify("请指定本次要单独使用的一个组号。" if chinese else
+                                           "Specify one group number for this request.")
                         number = next(iter(group_numbers))
                         group = conversation.listed_group(number)
                         action = plan.actions[0]
@@ -2838,10 +2932,22 @@ def register_mobile_chat(server, session_claims):
                             return clarify("该组号在当前对话中不可用。请重新列出股票名单后再选择。" if chinese else
                                            "That group is unavailable. List the stocks in this conversation again.")
                         if group is not None:
-                            if action.symbol or action.symbols or getattr(action, "steps", None):
-                                return clarify("要分析整个名单，还是其中指定的标的？" if chinese else
-                                               "Analyze the entire group or only selected instruments?")
-                            if isinstance(group, InstrumentSet):
+                            if (getattr(action, "symbol", None) or getattr(action, "symbols", None)
+                                    or getattr(action, "steps", None)):
+                                return clarify("要使用整个名单，还是其中指定的标的？" if chinese else
+                                               "Use the entire group or only selected instruments?")
+                            if isinstance(action, BacktestIntent):
+                                if isinstance(group, InstrumentSet):
+                                    fields = {
+                                        "market": group.market, "symbols": [],
+                                        "instrument_set_ref": group.id, "result_ref": None,
+                                    }
+                                else:
+                                    fields = {
+                                        "market": group.query.view.split("_", 1)[0], "symbols": [],
+                                        "instrument_set_ref": None, "result_ref": group.id,
+                                    }
+                            elif isinstance(group, InstrumentSet):
                                 view = action.view if action.view and action.view.split("_", 1)[0] == group.market else group.market
                                 fields = {"view": view, "instrument_set_ref": group.id, "result_ref": None}
                                 scope = "instruments"
