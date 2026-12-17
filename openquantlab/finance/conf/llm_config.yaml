@@ -109,7 +109,7 @@ features:
   mobile_chat:
     max_iterations: 4
     timeout_seconds: 35
-    max_output_tokens: 8096
+    max_output_tokens: 20000
     sdk_max_retries: 0
     tools: []
     structured_output:
@@ -119,7 +119,7 @@ features:
   stock_analysis:
     prompt_file: prompts/stock_analysis.md
     timeout_seconds: 180
-    max_output_tokens: 8000
+    max_output_tokens: 20000
     request_params:
       reasoning:
         effort: low    
@@ -127,7 +127,7 @@ features:
   custom_query_plan:
     prompt_file: prompts/custom_query_plan.md
     timeout_seconds: 60
-    max_output_tokens: 5000
+    max_output_tokens: 50000
     tools: []
     request_params:
       reasoning:
