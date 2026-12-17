@@ -27,6 +27,11 @@
 
 脚本创建独立 Python 环境，拉取固定版本 Caddy，安装并启动 systemd 服务。默认复用 Dash Python /root/miniconda3/envs/dash_env/bin/python，可用 DASH_PYTHON 指定不同路径。已有 MCP 角色凭据保留。省略 IP 时沿用已配置的 IP。首次安装也可省略 IP，此时只启用本机回环服务。
 
+手动重启 MCP 服务并确认服务状态：
+
+    systemctl restart openquantlab-mcp.service
+    systemctl is-active openquantlab-mcp.service
+
 查看 MCP 日志用 journalctl -u openquantlab-mcp。查看签发和续证日志用 journalctl -u openquantlab-mcp-https。Let's Encrypt 使用 TCP 443 的 TLS-ALPN 验证公网 IP 并签发、续期短期证书。证书签发后，用 curl -i https://PUBLIC_IPV4/mcp 检查，未带令牌返回 401。
 
 ## 连接 Mac 或 PC
@@ -87,7 +92,7 @@ Strategy Assistant 区分请求级 Context 和会话级 Memory，不把一次请
 ### Memory：对话中可引用的已验证状态
 
 - 已执行的策略筛选结果保存为可引用的查询结果，并绑定原始查询、截止日期、总数和首批标的。
-- 持仓明细、减仓明细和 A 股 ETF 明细的非空查询结果都保存为可引用的会话名单；后续组合筛选会保留原始查询条件并生成新的名单引用，回测可直接使用该引用。
+- 持仓明细、减仓明细和 A 股 ETF 明细的非空查询结果都保存为可引用的会话名单；后续组合筛选会保留原始查询条件并生成新的名单引用，可用于 AI 分析或回测。AI 分析、预设和回测各自仍需单独确认，单纯筛选不触发确认卡。
 - 已核验的股票列表保存为按交易所和标的分组的 Instrument Set，包括行业成分股合并后的完整、去重且不超过 100 只的名单。
 - 行业目录、待续澄清、当前股票名单和“第几组”的编号都属于该标签页的对话 Memory。
 - 对话最多保留 6 个不同的股票列表或筛选结果；再次查询时，最新且仍有效的 6 组保留，最旧的一组淘汰。引用结果或股票列表时必须使用内存中已验证的 ID，不能用序号跨标签页猜测。

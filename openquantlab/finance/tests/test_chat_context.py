@@ -865,6 +865,50 @@ class ConversationContextTest(TestCase):
             )["confirmation"]
         self.assertEqual(confirmation["symbols"], symbols)
 
+    def test_reduction_result_can_scope_free_form_ai_analysis(self):
+        self.matched_symbol = "SKHY"
+        self.planner.side_effect = [plan({
+            "intent": "strategy_table", "view": "us", "table": "detail_short",
+            "symbol": None, "industry": None, "limit": 10, "row_number": None,
+        })]
+        result = self.message("查询美股减仓明细", conversation_id=CONVERSATION, tab_scoped=True)
+        result_ref = result["results"][0]["result_ref"]
+        symbols = ["SKHY", "QCOM", "MRVL"]
+        self.query_result_rows = [{"SYMBOL": symbol} for symbol in symbols]
+
+        self.planner.side_effect = [plan(research("us") | {"result_ref": result_ref})]
+        confirmation = self.message(
+            "分析刚才美股减仓明细中的股票", conversation_id=CONVERSATION, tab_scoped=True,
+        )["confirmation"]
+
+        self.assertEqual(confirmation["view"], "us")
+        self.assertEqual(confirmation["local_data_count"], len(symbols))
+        self.assertEqual(self.query_calls[-1]["steps"][0]["table"], "detail_short")
+
+    def test_etf_result_can_scope_a_preset_analysis(self):
+        self.matched_symbol = "ETF560780"
+        self.planner.side_effect = [plan({
+            "intent": "strategy_table", "view": "cn", "table": "cn_etf",
+            "symbol": None, "industry": None, "limit": 10, "row_number": None,
+        })]
+        result = self.message("查询A股ETF明细", conversation_id=CONVERSATION, tab_scoped=True)
+        result_ref = result["results"][0]["result_ref"]
+        symbols = ["ETF560780", "ETF159870", "ETF159545"]
+        self.query_result_rows = [{"SYMBOL": symbol} for symbol in symbols]
+
+        self.planner.side_effect = [plan(preset(
+            "result_ref", result_ref=result_ref, number=1,
+        ) | {"view": "cn", "preset": None})]
+        confirmation = self.message(
+            "对刚才A股ETF列表执行内置分析第一项",
+            conversation_id=CONVERSATION, tab_scoped=True,
+        )["confirmation"]
+
+        self.assertEqual(confirmation["view"], "cn")
+        self.assertEqual(confirmation["local_data_count"], len(symbols))
+        self.assertEqual(confirmation["preset"], PRESET["label"])
+        self.assertEqual(self.query_calls[-1]["steps"][0]["table"], "cn_etf")
+
     def test_numbered_filtered_group_backtest_uses_its_saved_table_query(self):
         self.query_result_rows = [{"SYMBOL": "SKHY"}, {"SYMBOL": "QCOM"}]
         self.planner.side_effect = [plan({
