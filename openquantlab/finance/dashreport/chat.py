@@ -485,6 +485,7 @@ class PlannedCall:
 @dataclass
 class InstrumentEvidence:
     matches: set[tuple[Market, str]] = field(default_factory=set)
+    candidates: set[tuple[Market, str]] = field(default_factory=set)
     multiple: bool = False
     searches: dict[tuple[Market, str], str | None] = field(default_factory=dict)
 
@@ -501,6 +502,7 @@ class InstrumentEvidence:
     def merge_round(self, evidence):
         # A later, narrower read can resolve a broad page. Distinct resolved
         # instruments still count separately across the request.
+        self.candidates.update(evidence.candidates)
         if evidence.matches or evidence.multiple:
             self.matches.update(evidence.matches)
             self.multiple = evidence.multiple
@@ -531,6 +533,7 @@ class InstrumentEvidence:
         symbols = {symbol for symbol in symbols if 1 <= len(symbol) <= 16}
         if market not in {"cn", "us"} or not symbols:
             return
+        self.candidates.update((market, symbol) for symbol in symbols)
         selected = action.row_number is not None and data["offset"] == action.row_number - 1 and len(rows) == 1
         complete = data["offset"] == 0 and data["next_offset"] is None and data["total"] == len(rows)
         filtered_symbol = action.arguments.get("symbol")
@@ -586,6 +589,19 @@ class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern="^[0-9a-f]{32}$")
     conversation_id: ConversationId | None = None
+
+
+class AnalysisPreviewRequest(Confirmation):
+    symbol: str | None = Field(default=None, min_length=1, max_length=160)
+    symbols: list[Annotated[str, Field(min_length=1, max_length=160)]] | None = Field(
+        default=None, min_length=1, max_length=100,
+    )
+
+    @model_validator(mode="after")
+    def require_one_symbol_field(self):
+        if (self.symbol is None) == (self.symbols is None):
+            raise ValueError("Provide either one symbol or a symbol list.")
+        return self
 
 
 class CronPreviewRequest(Confirmation):
@@ -1512,7 +1528,8 @@ def context_stock_list_candidates(results, instrument_sets, observed_refs=(), *,
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
                        history=(), last_scheduled_task=None, observed_lookup=None, continuation=None,
                        filtered_results=None, observed_result_refs=(), instrument_set=None,
-                       instrument_sets=None, industry_catalogs=None, max_stock_lists=MAX_STOCK_LISTS,
+                       instrument_sets=None, observed_instruments=(), industry_catalogs=None,
+                       max_stock_lists=MAX_STOCK_LISTS,
                        listed_group_ids=()):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
@@ -1678,6 +1695,25 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if count is not None and count != len(intent.symbols):
             raise InvalidQueryPlan("The verified list has a different number of instruments than the user requested.")
         if not all(mentions(text, term, whole_symbol=True) for term in intent.symbols):
+            if observed_instruments:
+                try:
+                    candidate_market, candidate_symbols = await asyncio.to_thread(
+                        resolve_analysis_list,
+                        intent.symbols,
+                        intent.view.split("_", 1)[0] if intent.view else None,
+                    )
+                except ValueError:
+                    candidate_symbols = []
+                    candidate_market = None
+                if candidate_symbols and all(
+                    (candidate_market, symbol.upper()) in observed_instruments
+                    for symbol in candidate_symbols
+                ):
+                    if count is not None and len(candidate_symbols) != count:
+                        raise InvalidQueryPlan(
+                            "The observed symbols do not match the number of instruments requested."
+                        )
+                    return intent.view or candidate_market, candidate_symbols, None
             if not intent.context_list_reference:
                 raise InvalidQueryPlan("Use a verified instrument_set ID or quote the complete list from one user message.")
             if not any(
@@ -2430,7 +2466,8 @@ def register_mobile_chat(server, session_claims):
         }, raw
 
     async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None,
-                      observed_instrument_ambiguous=False, scope_result=None, requested_list_count=None):
+                      observed_instrument_ambiguous=False, observed_instruments=(), scope_result=None,
+                      requested_list_count=None):
         if action in ACCOUNT_WRITE:
             return arguments, arguments
 
@@ -2522,15 +2559,45 @@ def register_mobile_chat(server, session_claims):
                 ):
                     term, mentioned = target[-6:], True
                 if not mentioned:
-                    if not last or (market and market != last.market):
-                        raise ClarificationNeeded("Specify one stock symbol or company name for this analysis.")
-                    try:
-                        _, previous_symbol = await asyncio.to_thread(FileInfo.resolve_analysis_instrument, term, last.market)
-                    except ValueError:
-                        raise ClarificationNeeded("Specify one stock symbol or company name for this analysis.") from None
-                    if previous_symbol != last.symbol.upper():
-                        raise ClarificationNeeded("Specify one stock symbol or company name for this analysis.")
-                    term, market = previous_symbol, last.market
+                    resolved_from_last = False
+                    if last and not (market and market != last.market):
+                        try:
+                            _, previous_symbol = await asyncio.to_thread(
+                                FileInfo.resolve_analysis_instrument, term, last.market,
+                            )
+                        except ValueError:
+                            previous_symbol = None
+                        if previous_symbol == last.symbol.upper():
+                            term, market = previous_symbol, last.market
+                            resolved_from_last = True
+                    if not resolved_from_last:
+                        observed_matches = set()
+                        candidate_markets = {
+                            candidate_market for candidate_market, _ in observed_instruments
+                            if not market or candidate_market == market
+                        }
+                        for candidate_market in candidate_markets:
+                            candidate_symbols = {
+                                candidate_symbol for observed_market, candidate_symbol in observed_instruments
+                                if observed_market == candidate_market
+                            }
+                            if target.upper() in candidate_symbols:
+                                observed_matches.add((candidate_market, target.upper()))
+                                continue
+                            try:
+                                resolved_market, resolved_symbol = await asyncio.to_thread(
+                                    FileInfo.resolve_analysis_instrument, term, candidate_market,
+                                )
+                            except ValueError:
+                                continue
+                            if (resolved_market, resolved_symbol.upper()) in observed_instruments:
+                                observed_matches.add((resolved_market, resolved_symbol.upper()))
+                        if len(observed_matches) == 1:
+                            market, term = next(iter(observed_matches))
+                        else:
+                            raise ClarificationNeeded(
+                                "Specify one stock symbol or company name for this analysis."
+                            )
             symbol = None
             if term is not None:
                 try:
@@ -3240,6 +3307,7 @@ def register_mobile_chat(server, session_claims):
                             observed_result_refs=observed_result_refs,
                             instrument_set=conversation.instrument_set,
                             instrument_sets=conversation.instrument_sets,
+                            observed_instruments=instrument_evidence.candidates,
                             industry_catalogs=conversation.industry_catalogs,
                             max_stock_lists=conversation.max_stock_lists,
                             listed_group_ids=conversation.listed_group_ids,
@@ -3370,6 +3438,7 @@ def register_mobile_chat(server, session_claims):
                             data, arguments = await preview(
                                 call, action.name, arguments, role, owner, message=preview_message,
                                 observed_lookup=observed_lookup, observed_instrument_ambiguous=instrument_evidence.ambiguous,
+                                observed_instruments=instrument_evidence.candidates,
                                 scope_result=scope_result,
                                 requested_list_count=action.requested_list_count,
                             )
@@ -3525,6 +3594,56 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(409, "This preview has expired.")
         pending.pop(owner)
         return {"cancelled": True}
+
+    @server.post(PREFIX + "/analysis-preview")
+    async def review_analysis(request: Request, change: AnalysisPreviewRequest):
+        role, owner = authorize(request, post=True, conversation_id=change.conversation_id)
+        if role != "admin":
+            raise HTTPException(403, "Only super admins can prepare AI analysis.")
+        item = pending_for(owner)
+        if not item or item.id != change.id or item.name != ANALYSIS:
+            raise HTTPException(409, "This analysis preview expired. Start a new request.")
+        arguments = item.arguments.copy()
+        view = arguments.get("view")
+        if (
+            view not in {"cn", "us", "cn_dynamic", "us_dynamic"}
+            or arguments.get("local_query") is not None
+            or arguments.get("scope_symbols") is not None
+        ):
+            raise HTTPException(422, "This analysis scope does not support editing its symbols.")
+        market = view.split("_", 1)[0]
+        preview = item.preview.copy()
+        if "symbols" in arguments:
+            if change.symbols is None or change.symbol is not None:
+                raise HTTPException(422, "Edit the instrument list for this analysis.")
+            try:
+                symbols = await asyncio.to_thread(FileInfo.resolve_analysis_symbols, market, change.symbols)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            if len(symbols) != len(change.symbols):
+                raise HTTPException(422, "Enter distinct stock symbols or company names.")
+            arguments["symbols"] = symbols
+            preview.update(symbols=symbols, symbol_count=len(symbols))
+        elif isinstance(arguments.get("symbol"), str):
+            if change.symbol is None or change.symbols is not None:
+                raise HTTPException(422, "Edit the single instrument for this analysis.")
+            try:
+                resolved_market, symbol = await asyncio.to_thread(
+                    FileInfo.resolve_analysis_instrument, change.symbol, market,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            if resolved_market != market:
+                raise HTTPException(422, "Use an instrument from the analysis market.")
+            arguments["symbol"] = symbol
+            preview.update(symbol=symbol, symbol_count=1)
+        else:
+            raise HTTPException(422, "This analysis does not have an editable instrument.")
+        if pending_for(owner) is not item:
+            raise HTTPException(409, "This analysis preview has changed. Review the latest preview.")
+        updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme)
+        pending[owner] = updated
+        return {"confirmation": updated.confirmation()}
 
     @server.post(PREFIX + "/cron-preview")
     async def review_cron(request: Request, change: CronPreviewRequest):

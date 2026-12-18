@@ -1440,40 +1440,78 @@
       ].filter(([, value]) => value);
       table(parent, ["Analysis parameters", "Value"], rows);
       showIndustrySource(parent, preview.industry_source);
+      if (preview.view !== "backtest" && (Array.isArray(preview.symbols) || typeof preview.symbol === "string")) {
+        const isList = Array.isArray(preview.symbols);
+        const form = node("form", undefined, parent);
+        form.className = "analysis-symbol-form";
+        const label = node("label", isList ? "Symbols" : "Symbol or company name", form);
+        const input = node("input", undefined, label);
+        input.type = "text";
+        input.required = true;
+        input.maxLength = isList ? 16000 : 160;
+        input.autocapitalize = "none";
+        input.spellcheck = false;
+        input.value = isList ? preview.symbols.join(", ") : preview.symbol;
+        if (isList) input.placeholder = "Separate names or symbols with commas";
+        node("small", "Review or edit the proposed instruments. Editing requires a fresh confirmation.", form);
+        editor = {
+          form,
+          input,
+          values() {
+            return isList
+              ? input.value.split(/[,，;；、\n]+/).map(value => value.trim()).filter(Boolean)
+              : input.value.trim();
+          },
+        };
+      }
     } else {
       editor = cronForm(preview, parent);
     }
     const actions = node("div", undefined, editor?.form || parent);
     actions.className = "actions";
-    const review = editor && node("button", "Review parameters", actions);
+    const review = editor && node("button", isAnalysis ? "Review symbols" : "Review parameters", actions);
     const button = node("button", "Confirm", actions);
     const cancel = node("button", "Cancel", actions);
     button.type = cancel.type = "button";
     if (editor) {
       const feedback = node("p", undefined, editor.form);
       feedback.setAttribute("role", "status");
-      feedback.className = "cron-feedback";
+      feedback.className = isAnalysis ? "analysis-feedback" : "cron-feedback";
       button.disabled = Boolean(preview.needs_review);
-      function changed() {
-        button.disabled = true;
-        feedback.textContent = "Review the updated parameters before confirming.";
+      if (isAnalysis) {
+        review.type = "submit";
+        review.disabled = true;
+        editor.form.addEventListener("input", () => {
+          button.disabled = true;
+          review.disabled = false;
+          feedback.textContent = "Review the updated symbols before confirming.";
+        });
+      } else {
+        function changed() {
+          button.disabled = true;
+          feedback.textContent = "Review the updated parameters before confirming.";
+        }
+        editor.form.addEventListener("input", changed);
+        editor.form.addEventListener("change", changed);
       }
-      editor.form.addEventListener("input", changed);
-      editor.form.addEventListener("change", changed);
       editor.form.addEventListener("submit", async event => {
         event.preventDefault();
         if (review.disabled || !editor.form.reportValidity()) return;
-        const args = editor.values();
+        const values = editor.values();
         review.disabled = button.disabled = cancel.disabled = true;
-        const groups = editor.form.querySelectorAll("fieldset");
-        for (const group of groups) group.disabled = true;
+        editor.input.disabled = true;
         try {
-          const result = await api(prefix + "/cron-preview", {id: preview.id, args, conversation_id: conversationId});
+          const body = isAnalysis
+            ? {id: preview.id, conversation_id: conversationId,
+              ...(Array.isArray(values) ? {symbols: values} : {symbol: values})}
+            : {id: preview.id, args: values, conversation_id: conversationId};
+          const endpoint = isAnalysis ? "/analysis-preview" : "/cron-preview";
+          const result = await api(prefix + endpoint, body);
           parent.remove();
           confirm(result.confirmation, onSettled).focus();
         } catch (error) {
           feedback.textContent = error.message;
-          for (const group of groups) group.disabled = false;
+          editor.input.disabled = false;
           review.disabled = cancel.disabled = false;
         }
       });

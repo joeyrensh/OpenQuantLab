@@ -754,6 +754,101 @@ class ConversationContextTest(TestCase):
                                   last_instrument=lookup)
         self.assertEqual(result["confirmation"]["symbol"], "NVDA")
 
+    def test_analysis_can_propose_an_observed_symbol_from_a_multi_row_result(self):
+        self.query_result_rows = [
+            {"SYMBOL": "NVDA"}, {"SYMBOL": "MSFT"}, {"SYMBOL": "PAYP"}, {"SYMBOL": "AAPL"},
+        ]
+        query = {**QUERY, "steps": [QUERY["steps"][0]], "limit": 10}
+        self.planner.side_effect = [
+            plan(query, outcome="observe"),
+            plan(research("us_dynamic") | {"symbol": "PAYP"}),
+        ]
+        with patch.object(chat.FileInfo, "resolve_analysis_instrument", return_value=("us", "PAYP")):
+            result = self.message(
+                "分析美股动态上述列表中第四只股票", conversation_id=CONVERSATION, tab_scoped=True,
+            )
+
+        self.assertEqual(result["confirmation"]["symbol"], "PAYP")
+        self.assertEqual(result["confirmation"]["view"], "us_dynamic")
+
+    def test_analysis_does_not_propose_a_symbol_absent_from_observed_results(self):
+        self.query_result_rows = [{"SYMBOL": "NVDA"}, {"SYMBOL": "MSFT"}]
+        query = {**QUERY, "steps": [QUERY["steps"][0]], "limit": 10}
+        self.planner.side_effect = [
+            plan(query, outcome="observe"),
+            plan(research("us_dynamic") | {"symbol": "PAYP"}),
+        ]
+        with patch.object(chat.FileInfo, "resolve_analysis_instrument", return_value=("us", "PAYP")):
+            result = self.message(
+                "分析美股动态上述列表中的股票", conversation_id=CONVERSATION, tab_scoped=True,
+            )
+
+        self.assertTrue(result["clarification"])
+        self.assertNotIn("confirmation", result)
+
+    def test_analysis_can_propose_an_observed_symbol_list_for_confirmation(self):
+        requested = ["NVDA", "PAYP"]
+        self.query_result_rows = [{"SYMBOL": symbol} for symbol in ("NVDA", "MSFT", "PAYP")]
+        query = {**QUERY, "steps": [QUERY["steps"][0]], "limit": 10}
+        self.planner.side_effect = [
+            plan(query, outcome="observe"),
+            plan(research("us_dynamic") | {"symbols": requested}),
+        ]
+        with (
+            patch.object(chat, "resolve_analysis_list", return_value=("us", requested)),
+            patch.object(chat.FileInfo, "latest_instruments", return_value=({symbol: symbol for symbol in requested}, None)),
+        ):
+            result = self.message("分析美股动态列表中的相关股票", conversation_id=CONVERSATION, tab_scoped=True)
+
+        self.assertEqual(result["confirmation"]["symbols"], requested)
+        self.assertEqual(result["confirmation"]["symbol_count"], len(requested))
+
+    def test_analysis_confirmation_symbols_can_be_edited_and_reconfirmed(self):
+        self.planner.return_value = plan(research("us") | {"symbol": "NVDA"})
+        with patch.object(chat.FileInfo, "resolve_analysis_instrument", return_value=("us", "NVDA")):
+            original = self.message("分析NVDA的基本面", conversation_id=CONVERSATION, tab_scoped=True)
+        preview = original["confirmation"]
+
+        with patch.object(chat.FileInfo, "resolve_analysis_instrument", return_value=("us", "AAPL")):
+            response = self.client.post(
+                chat.PREFIX + "/analysis-preview",
+                headers={"Origin": "https://fixture.test"},
+                json={"id": preview["id"], "symbol": "AAPL",
+                      "conversation_id": CONVERSATION},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        updated = response.json()["confirmation"]
+        self.assertNotEqual(updated["id"], preview["id"])
+        self.assertEqual(updated["symbol"], "AAPL")
+        restored = self.client.get(
+            chat.PREFIX + "/conversation", params={"conversation_id": CONVERSATION},
+        )
+        self.assertEqual(restored.json()["confirmation"]["symbol"], "AAPL")
+
+    def test_analysis_confirmation_symbol_list_can_be_edited(self):
+        requested = ["NVDA", "MSFT"]
+        self.planner.return_value = plan(research("us") | {"symbols": requested})
+        with (
+            patch.object(chat, "resolve_analysis_list", return_value=("us", requested)),
+            patch.object(chat.FileInfo, "latest_instruments", return_value=({symbol: symbol for symbol in requested}, None)),
+        ):
+            preview = self.message(
+                "分析NVDA和MSFT的基本面", conversation_id=CONVERSATION, tab_scoped=True,
+            )["confirmation"]
+
+        edited = ["AAPL", "AMZN"]
+        with patch.object(chat.FileInfo, "resolve_analysis_symbols", return_value=edited):
+            response = self.client.post(
+                chat.PREFIX + "/analysis-preview",
+                headers={"Origin": "https://fixture.test"},
+                json={"id": preview["id"], "symbols": edited, "conversation_id": CONVERSATION},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["confirmation"]["symbols"], edited)
+        self.assertEqual(response.json()["confirmation"]["symbol_count"], 2)
+
     def test_direct_named_analysis_keeps_all_instruments_and_rolling_year(self):
         requested = list(NAMED_HOLDINGS.values())
         self.planner.return_value = plan(research() | {"symbols": requested, "year_return": True})
