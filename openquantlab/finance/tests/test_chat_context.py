@@ -60,6 +60,10 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
         self.assertIs(chat.register_mobile_chat, gateway.register_mobile_chat)
         self.assertTrue(callable(guardrails.prepare_write_preview))
 
+    async def test_chat_gateway_exports_the_mobile_chat_assets(self):
+        self.assertTrue((gateway.ASSETS / "index.html").is_file())
+        self.assertIn("chat.css", {path.name for path in gateway.CHAT_ASSETS.values()})
+
     async def test_retention_settings_load_and_validate(self):
         self.assertEqual(get_positive_config_int("retention", "login_session_seconds", 1), 86400)
         self.assertEqual(get_positive_config_int("retention", "submission_record_seconds", 1), 86400)

@@ -32,7 +32,7 @@ from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
 from finance.utility.llm_client import LLMOutputLimitError, LLMResponseError, get_llm_settings
 from finance.utility.strategy_query import InvalidDateFilter, InvalidRatioFilter, StrategyQuery
 from finance.dashreport.planner import (
-    ACCOUNT_CONFIRM_PATH, ACCOUNT_WRITE, ACTIVE, ADMIN_READ, ADMIN_WRITE, ANALYSIS, BACKTEST, AccountConfirmation,
+    ACCOUNT_CONFIRM_PATH, ACCOUNT_WRITE, ACTIVE, ADMIN_READ, ADMIN_WRITE, ANALYSIS, ASSETS, BACKTEST, AccountConfirmation,
     AnalysisClarification, AnalysisMarketNeeded, AnalysisPresetIntent, AnalysisPreviewRequest,
     BacktestIntent, BacktestPreviewRequest, CHAT_ASSETS, ChatMessage, ClarificationNeeded,
     Confirmation, ConversationId, CronPreviewRequest, INDUSTRY_DISPLAY_PAGE, INSTRUMENT_LIMIT,
