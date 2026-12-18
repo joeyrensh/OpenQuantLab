@@ -1180,6 +1180,11 @@ class ConversationContextTest(TestCase):
 
         self.assertEqual(confirmation["symbols"], symbols)
         self.assertEqual(self.query_calls[1], self.query_calls[0])
+        owner = chat.conversation_owner(
+            self.client.get(chat.PREFIX + "/session").json()["identity"], CONVERSATION,
+        )
+        state = self.conversations.get(owner, CONVERSATION)
+        self.assertEqual(state.instrument_set.symbols, tuple(symbols))
 
     def test_contains_filter_matches_any_keyword(self):
         keywords = ["沪深300", "中证500", "科创50", "中证1000"]

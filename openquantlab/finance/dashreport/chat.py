@@ -3389,10 +3389,11 @@ def register_mobile_chat(server, session_claims):
                                 conversation.remember_instrument_set(InstrumentSet(
                                     market, tuple(terms), tuple(symbols), industry_source=action.industry_source,
                                 ))
-                        elif action.name == BACKTEST and isinstance(intent, BacktestIntent) and not intent.instrument_set_ref:
-                            if intent.symbols and arguments.get("market") in {"cn", "us"}:
+                        elif action.name == BACKTEST and isinstance(intent, BacktestIntent):
+                            if arguments.get("market") in {"cn", "us"} and arguments.get("symbols"):
+                                symbols = tuple(arguments["symbols"])
                                 conversation.remember_instrument_set(InstrumentSet(
-                                    arguments["market"], tuple(intent.symbols), tuple(arguments["symbols"]),
+                                    arguments["market"], symbols, symbols,
                                     industry_source=action.industry_source,
                                 ))
                         now = monotonic()

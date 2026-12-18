@@ -2495,6 +2495,13 @@ def run_custom_query(
         if is_backtest
         else _PAGE_MARKETS.get(str(page or "").lower())
     )
+    backtest_symbols = (
+        _parse_backtest_symbols(query_context.get("symbols"))
+        if is_backtest
+        else None
+    )
+    if is_backtest and not backtest_symbols:
+        raise ValueError("The Backtest page's selected symbol list is empty")
     if market not in {"cn", "us"}:
         market = None
     if not market:
@@ -2503,9 +2510,14 @@ def run_custom_query(
     page_key = str(page or "").lower()
     if is_backtest:
         active_strategy = "backtest"
+        backtest_run_context = (
+            f" run_id={query_context.get('run_id') or 'unavailable'}; "
+            f"cutoff_date={query_context.get('date') or 'unavailable'}; "
+            f"exact_backtest_symbols ({len(backtest_symbols)}): {', '.join(backtest_symbols)}."
+        )
         page_description = (
             "The active page has a completed backtest run and its selected symbol list. "
-            "Use that list for active-run questions."
+            "Use that exact list for active-run questions." + backtest_run_context
         )
     else:
         active_strategy = "dynamic" if page_key.endswith("_dynamic") else "main"
@@ -2638,13 +2650,6 @@ def run_custom_query(
         )
         if plan.get("symbol_scope") == "active_universe":
             if is_backtest:
-                backtest_symbols = _parse_backtest_symbols(
-                    query_context.get("symbols")
-                )
-                if not backtest_symbols:
-                    raise ValueError(
-                        "The Backtest page's selected symbol list is empty"
-                    )
                 active_holdings = _load_backtest_universe(
                     market, backtest_symbols, trade_date
                 )
@@ -2681,9 +2686,6 @@ def run_custom_query(
                 )
         elif plan["scope"] in {"holdings", "industries"}:
             if is_backtest:
-                backtest_symbols = _parse_backtest_symbols(query_context.get("symbols"))
-                if not backtest_symbols:
-                    raise ValueError("The Backtest page's selected symbol list is empty")
                 active_holdings = _load_backtest_universe(
                     market, backtest_symbols, trade_date
                 )

@@ -1,5 +1,6 @@
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
@@ -149,6 +150,49 @@ class PeerResearchLimitTest(unittest.TestCase):
         self.assertIn("Fundamental web-research candidates: 12/12", text)
         self.assertIn("limit=300 (explicit user-requested TOP_N)", text)
         self.assertEqual(text.count("| adjusted_return="), 12)
+
+
+class BacktestQueryContextTest(unittest.TestCase):
+    def test_planner_receives_the_exact_backtest_universe(self):
+        raw_plan = plan_data(scope="none", data_sources=[], symbol_scope="strategy_universe")
+        requests = iter([json.dumps(raw_plan), "Analysis complete."])
+
+        def request_llm(_settings, prompt, **_kwargs):
+            return next(requests)
+
+        with (
+            patch.object(custom_query, "load_llm_prompt", return_value="prompt") as prompt_loader,
+            patch.object(custom_query, "get_llm_settings", return_value={}),
+            patch.object(custom_query, "request_llm", side_effect=request_llm),
+            patch("finance.dashreport.backtest_tasks.backtest_log_dir", return_value=Path("/missing-run")),
+            patch.object(custom_query, "_canonical_metric_context", return_value="Canonical metrics."),
+        ):
+            answer = custom_query.run_custom_query(
+                "Review this backtest",
+                "cn",
+                selected_symbol="SH600000",
+                query_context={
+                    "kind": "backtest",
+                    "run_id": "a" * 32,
+                    "market": "cn",
+                    "symbols": ["sh600000", "SZ000001"],
+                    "date": "2026-12-17",
+                },
+            )
+
+        self.assertEqual(answer, "Analysis complete.")
+        page_context = prompt_loader.call_args_list[0].kwargs["page_context"]
+        self.assertIn("run_id=" + "a" * 32, page_context)
+        self.assertIn("cutoff_date=2026-12-17", page_context)
+        self.assertIn("exact_backtest_symbols (2): SH600000, SZ000001", page_context)
+
+    def test_backtest_query_requires_a_nonempty_symbol_list(self):
+        with self.assertRaisesRegex(ValueError, "selected symbol list is empty"):
+            custom_query.run_custom_query(
+                "Review this backtest",
+                "cn",
+                query_context={"kind": "backtest", "market": "cn", "symbols": []},
+            )
 
 
 if __name__ == "__main__":
