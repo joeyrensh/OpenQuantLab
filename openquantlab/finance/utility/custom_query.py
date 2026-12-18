@@ -2634,7 +2634,6 @@ def run_custom_query(
         on_progress("Loading local data for the analysis…")
     data_context = ""
     active_holdings = pd.DataFrame()
-    backtest_symbols = None
     base_snapshot_loaded = False
     trade_date = "unavailable"
     try:

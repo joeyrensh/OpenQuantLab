@@ -1,6 +1,7 @@
 import json
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pandas as pd
@@ -185,6 +186,44 @@ class BacktestQueryContextTest(unittest.TestCase):
         self.assertIn("run_id=" + "a" * 32, page_context)
         self.assertIn("cutoff_date=2026-12-17", page_context)
         self.assertIn("exact_backtest_symbols (2): SH600000, SZ000001", page_context)
+
+    def test_planned_backtest_holdings_load_the_exact_symbols(self):
+        symbols = ["SH600000", "SZ000001"]
+        raw_plan = plan_data(
+            scope="holdings",
+            data_sources=["holdings_snapshot"],
+            symbol_scope="active_universe",
+        )
+        requests = iter([json.dumps(raw_plan), "Analysis complete."])
+
+        with (
+            TemporaryDirectory() as run_dir,
+            patch.object(custom_query, "load_llm_prompt", return_value="prompt"),
+            patch.object(custom_query, "get_llm_settings", return_value={}),
+            patch.object(custom_query, "request_llm", side_effect=lambda *_args, **_kwargs: next(requests)),
+            patch("finance.dashreport.backtest_tasks.backtest_log_dir", return_value=Path(run_dir)),
+            patch.object(custom_query, "_latest_trade_date", return_value="20261217"),
+            patch.object(custom_query, "_load_backtest_universe", return_value=pd.DataFrame({"SYMBOL": symbols})) as load_universe,
+            patch.object(custom_query, "_holdings_context", return_value="All backtest holdings."),
+            patch.object(custom_query, "_planned_strategy_context", return_value=""),
+            patch.object(custom_query, "_canonical_metric_context", return_value="Canonical metrics."),
+        ):
+            answer = custom_query.run_custom_query(
+                "Review all backtest holdings",
+                "cn",
+                query_context={
+                    "kind": "backtest",
+                    "run_id": "a" * 32,
+                    "market": "cn",
+                    "symbols": symbols,
+                    "date": "2026-12-17",
+                },
+            )
+
+        self.assertEqual(answer, "Analysis complete.")
+        self.assertEqual(load_universe.call_count, 2)
+        for call_args in load_universe.call_args_list:
+            self.assertEqual(call_args.args, ("cn", symbols, "20261217"))
 
     def test_backtest_query_requires_a_nonempty_symbol_list(self):
         with self.assertRaisesRegex(ValueError, "selected symbol list is empty"):
