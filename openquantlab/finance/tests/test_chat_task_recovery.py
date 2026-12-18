@@ -12,7 +12,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from finance.dashreport import chat
+from finance.dashreport import chat, gateway
 
 
 ORIGIN = "https://chat.test"
@@ -29,8 +29,8 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         temporary = self.enterContext(TemporaryDirectory())
         self.env = {"OPENQUANT_DASH_AUTH_DB": str(Path(temporary) / "auth.sqlite3")}
         self.enterContext(patch.dict(os.environ, self.env))
-        self.enterContext(patch.object(chat, "connect_mcp", self.connect))
-        self.enterContext(patch.object(chat, "call_tool", self.tool))
+        self.enterContext(patch.object(gateway, "connect_mcp", self.connect))
+        self.enterContext(patch.object(gateway, "call_tool", self.tool))
         self.receipts = {}
         self.writes = []
         self.drop_reply = False

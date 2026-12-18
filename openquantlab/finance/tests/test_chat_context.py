@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pandas as pd
 
-from finance.dashreport import chat
+from finance.dashreport import chat, gateway, guardrails, planner
 from finance.dashreport.chat_context import ConversationStore
 from finance.mcp_service.operations import chart_views
 from finance.utility import app_config
@@ -55,6 +55,11 @@ def research(view=None):
 
 
 class PlanGroundingTest(IsolatedAsyncioTestCase):
+    async def test_chat_compatibility_surface_reexports_the_agent_layers(self):
+        self.assertIs(chat.resolve_plan, planner.resolve_plan)
+        self.assertIs(chat.register_mobile_chat, gateway.register_mobile_chat)
+        self.assertTrue(callable(guardrails.prepare_write_preview))
+
     async def test_retention_settings_load_and_validate(self):
         self.assertEqual(get_positive_config_int("retention", "login_session_seconds", 1), 86400)
         self.assertEqual(get_positive_config_int("retention", "submission_record_seconds", 1), 86400)
@@ -95,23 +100,37 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(actions[0].arguments["query"]["view"], "us_dynamic")
 
-    async def test_list_count_requires_verbatim_evidence_and_matches_verified_symbols(self):
+    async def test_list_count_is_validated_without_quoted_language_evidence(self):
         names = list(NAMED_HOLDINGS.values())
         action = research("cn") | {
-            "symbols": names, "requested_list_count": 2, "list_count_reference": "上述2只股票",
+            "symbols": names, "requested_list_count": 2,
         }
         with self.assertRaisesRegex(chat.InvalidQueryPlan, "different number"):
             await chat.resolve_plan(
                 plan(action), AsyncMock(), CATALOG, role="admin", repair_field=AsyncMock(),
-                text="对比上述2只股票",
+                text="对比" + "、".join(names),
             )
 
-        action["list_count_reference"] = "上述3只股票"
-        with self.assertRaisesRegex(chat.InvalidQueryPlan, "exact user phrase"):
-            await chat.resolve_plan(
-                plan(action), AsyncMock(), CATALOG, role="admin", repair_field=AsyncMock(),
-                text="对比上述2只股票",
-            )
+        action["requested_list_count"] = 3
+        actions = await chat.resolve_plan(
+            plan(action), AsyncMock(), CATALOG, role="admin", repair_field=AsyncMock(),
+            text="对比" + "、".join(names),
+        )
+        self.assertEqual(actions[0].arguments["symbols"], names)
+
+    async def test_backtest_run_artifact_can_scope_ai_research(self):
+        run = chat.BacktestRun("a" * 32, "us", ("AAPL", "NVDA"), "completed", None, 2.5)
+        artifact = chat.Artifact(
+            run.id, "backtest_run", run.market, "backtest", "completed backtest with 2 instruments",
+            run.observed_at, {"symbols": run.symbols}, run,
+        )
+        actions = await chat.resolve_plan(
+            plan(research("us_dynamic") | {"artifact_ref": run.id}),
+            AsyncMock(), CATALOG, role="admin", repair_field=AsyncMock(),
+            text="对这个回测结果中的标的做自定义分析", artifacts=[artifact],
+        )
+        self.assertEqual(actions[0].arguments["symbols"], ["AAPL", "NVDA"])
+        self.assertEqual(actions[0].arguments["view"], "us_dynamic")
 
     def test_planner_receives_runtime_mcp_descriptions_and_schemas(self):
         tool = {
@@ -119,7 +138,7 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
             "description": "Find a verified instrument by its market and name.",
             "schema": {"type": "object", "properties": {"market": {"enum": ["cn", "us"]}}},
         }
-        with patch.object(chat, "request_plan", return_value=plan(reply="Ready")) as request:
+        with patch.object(planner, "request_plan", return_value=plan(reply="Ready")) as request:
             result = chat.build_plan(
                 "Look up a stock", [], [tool], [], [], {}, [], CATALOG, "cn", settings={},
             )
@@ -155,7 +174,7 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
     def test_whole_page_scope_review_needs_a_verbatim_reference(self):
         turns = ("对上述列表执行第一项分析",)
         evidence = chat.WholePageEvidence(scope="whole_page", reference="整页持仓")
-        with patch.object(chat, "request_plan", return_value=evidence):
+        with patch.object(planner, "request_plan", return_value=evidence):
             self.assertFalse(chat.whole_page_requested(turns, "cn", {}))
 
 
@@ -241,12 +260,12 @@ class ConversationContextTest(TestCase):
             self.writes.append((name, arguments))
             self.fail(f"No tool may write while preparing a confirmation: {name}")
 
-        self.enterContext(patch.object(chat, "connect_mcp", connect))
-        self.enterContext(patch.object(chat, "call_tool", call))
-        self.enterContext(patch.object(chat, "get_llm_settings", return_value={"max_iterations": 4}))
-        self.enterContext(patch.object(chat, "run_plan_round", self.planner))
-        self.enterContext(patch.object(chat, "ConversationStore", return_value=self.conversations))
-        self.whole_page = self.enterContext(patch.object(chat, "whole_page_requested", return_value=True))
+        self.enterContext(patch.object(gateway, "connect_mcp", connect))
+        self.enterContext(patch.object(gateway, "call_tool", call))
+        self.enterContext(patch.object(gateway, "get_llm_settings", return_value={"max_iterations": 4}))
+        self.enterContext(patch.object(gateway, "run_plan_round", self.planner))
+        self.enterContext(patch.object(gateway, "ConversationStore", return_value=self.conversations))
+        self.whole_page = self.enterContext(patch.object(gateway, "whole_page_requested", return_value=True))
         app = FastAPI()
         chat.register_mobile_chat(app, lambda: {"role": "admin", "sid": "isolated-session", "user_id": "fixture-user"})
         self.client = self.enterContext(TestClient(app, base_url="https://fixture.test"))
@@ -269,6 +288,10 @@ class ConversationContextTest(TestCase):
         })
         state.listed_group_ids = (result.id,)
         state.instrument_set = chat.InstrumentSet("us", ("Software",), ("NVDA", "MSFT"))
+        run = state.remember_backtest_run({
+            "run_id": BACKTEST_RUN, "market": "us",
+            "symbols": ["INTC"], "status": "completed",
+        })
         first.flush_current()
 
         second = ConversationStore(chat.ChatState())
@@ -276,6 +299,8 @@ class ConversationContextTest(TestCase):
         self.assertEqual(restored.listed_group_ids, (result.id,))
         self.assertEqual(restored.listed_group(1).query, query)
         self.assertEqual(restored.instrument_set.symbols, ("NVDA", "MSFT"))
+        self.assertEqual(restored.artifact(run.id).kind, "backtest_run")
+        self.assertEqual(restored.artifact(run.id).meta["symbols"], ("INTC",))
         second.flush_current()
 
         other_tab = second.get("persistent-owner", "d" * 32)
@@ -294,6 +319,52 @@ class ConversationContextTest(TestCase):
         groups = state.instrument_groups()
         self.assertEqual(len(groups), 6)
         self.assertNotIn(lists[0].id, {group.id for group in groups})
+
+    def test_artifact_view_replaces_identical_query_and_instrument_lists(self):
+        state = self.conversations.get("artifact-owner", CONVERSATION)
+        query = chat.StrategyQuery(view="us_dynamic", steps=[
+            {"op": "table", "table": "detail", "view": None},
+        ])
+        first = state.remember(query, {
+            "view": "us_dynamic", "offset": 0, "total": 1, "rows": [{"SYMBOL": "NVDA"}],
+        })
+        state.listed_group_ids = (first.id,)
+        second = state.remember(query, {
+            "view": "us_dynamic", "offset": 0, "total": 1, "rows": [{"SYMBOL": "NVDA"}],
+        })
+        self.assertEqual(second.id, first.id)
+        self.assertEqual(len(state.instrument_groups()), 1)
+        self.assertEqual(state.listed_group_ids, (first.id,))
+        self.assertEqual(state.artifact(second.id).kind, "query_result")
+        self.assertEqual(state.artifact(second.id).meta["sample_symbols"], ("NVDA",))
+
+        old_set = chat.InstrumentSet("us", ("NVIDIA",), ("NVDA",))
+        state.remember_instrument_set(old_set)
+        latest_set = chat.InstrumentSet("us", ("NVIDIA Corp.",), ("NVDA",))
+        state.remember_instrument_set(latest_set)
+        self.assertEqual(state.instrument_set.id, old_set.id)
+        self.assertEqual(state.instrument_set.terms, ("NVIDIA Corp.",))
+        self.assertEqual(
+            [item.id for item in state.instrument_groups()],
+            [old_set.id, second.id],
+        )
+        self.assertEqual(state.artifact(old_set.id).kind, "instrument_set")
+
+    def test_backtest_runs_are_bounded_artifacts_not_stock_list_groups(self):
+        state = self.conversations.get("backtest-artifact-owner", CONVERSATION)
+        runs = []
+        for index in range(7):
+            run = state.remember_backtest_run({
+                "run_id": f"{index + 1:032x}", "market": "us",
+                "symbols": [f"SYM{index}"], "status": "completed",
+            })
+            runs.append(run)
+
+        artifacts = [item for item in state.artifacts() if item.kind == "backtest_run"]
+        self.assertEqual(len(artifacts), chat.MAX_BACKTEST_RUNS)
+        self.assertNotIn(runs[0].id, {item.id for item in artifacts})
+        self.assertEqual(state.instrument_groups(), [])
+        self.assertEqual(state.artifact(runs[-1].id).reference.symbols, ("SYM6",))
 
     def test_stock_list_limit_is_shared_by_query_results_and_instrument_sets(self):
         state = self.conversations.get("mixed-list-owner", CONVERSATION)
@@ -342,7 +413,7 @@ class ConversationContextTest(TestCase):
 
     def test_mobile_chat_configured_limit_is_applied_and_reported_for_evicted_list(self):
         first_ref = None
-        with patch.object(chat, "get_llm_settings", return_value={
+        with patch.object(gateway, "get_llm_settings", return_value={
             "max_iterations": 4, "max_stock_lists": 2,
         }):
             for index in range(3):
@@ -510,7 +581,7 @@ class ConversationContextTest(TestCase):
 
         self.planner.side_effect = select_preset
         planner_calls = self.planner.await_count
-        with patch.object(chat, "resolve_analysis_list", return_value=("cn", list(NAMED_HOLDINGS))):
+        with patch.object(guardrails, "resolve_analysis_list", return_value=("cn", list(NAMED_HOLDINGS))):
             result = self.message("对第2组执行内置分析第一项",
                                   conversation_id=CONVERSATION, tab_scoped=True)
 
@@ -624,7 +695,7 @@ class ConversationContextTest(TestCase):
 
             with self.subTest(phrase=phrase):
                 self.assertTrue(result["clarification"])
-                self.assertIn("第 N 组", result["reply"])
+                self.assertIn("第 1 组", result["reply"])
                 self.assertNotIn("confirmation", result)
         self.assertEqual(self.planner.await_count, 5)
 
@@ -826,7 +897,7 @@ class ConversationContextTest(TestCase):
             plan(research("us_dynamic") | {"symbols": requested}),
         ]
         with (
-            patch.object(chat, "resolve_analysis_list", return_value=("us", requested)),
+            patch.object(guardrails, "resolve_analysis_list", return_value=("us", requested)),
             patch.object(chat.FileInfo, "latest_instruments", return_value=({symbol: symbol for symbol in requested}, None)),
         ):
             result = self.message("分析美股动态列表中的相关股票", conversation_id=CONVERSATION, tab_scoped=True)
@@ -861,7 +932,7 @@ class ConversationContextTest(TestCase):
         requested = ["NVDA", "MSFT"]
         self.planner.return_value = plan(research("us") | {"symbols": requested})
         with (
-            patch.object(chat, "resolve_analysis_list", return_value=("us", requested)),
+            patch.object(guardrails, "resolve_analysis_list", return_value=("us", requested)),
             patch.object(chat.FileInfo, "latest_instruments", return_value=({symbol: symbol for symbol in requested}, None)),
         ):
             preview = self.message(
@@ -946,6 +1017,34 @@ class ConversationContextTest(TestCase):
             )["confirmation"]
         self.assertEqual(analysis["symbols"], requested)
 
+    def test_completed_backtest_artifact_can_seed_a_new_backtest(self):
+        identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
+        state = self.conversations.get(
+            chat.conversation_owner(identity, CONVERSATION), CONVERSATION,
+        )
+        run = state.remember_backtest_run({
+            "run_id": BACKTEST_RUN, "market": "us",
+            "symbols": ["AAPL", "NVDA"], "status": "completed",
+        })
+        self.planner.return_value = plan({
+            "intent": "backtest", "market": None, "symbols": [],
+            "instrument_set_ref": None, "artifact_ref": run.id,
+            "context_list_reference": True, "list_group_number": None,
+            "result_ref": None, "trade_date": None, "date_reference": None,
+            "parameters_json": None,
+        })
+        with (
+            patch.object(chat.FileInfo, "resolve_backtest_symbols", return_value=["AAPL", "NVDA"]),
+            patch.object(chat.FileInfo, "latest_stock_snapshot", return_value=(None, date(2026, 12, 16))),
+        ):
+            card = self.message(
+                "基于最近回测的标的重新回测",
+                conversation_id=CONVERSATION, tab_scoped=True,
+            )["confirmation"]
+
+        self.assertEqual(card["symbols"], ["AAPL", "NVDA"])
+        self.assertEqual(card["market"], "us")
+
     def test_instrument_search_list_is_cached_for_both_follow_up_actions(self):
         names = list(NAMED_HOLDINGS.values())
         self.planner.return_value = plan(*[
@@ -998,14 +1097,17 @@ class ConversationContextTest(TestCase):
                   "SH600309": "万华化学", "SH688169": "石头科技"}
         names = list(stocks.values())
         question = "对比上述5只股票，结合基本面和近1年走势，选出最佳投资价值股"
-        earlier = "A股名单为" + "、".join(names)
+        identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
+        state = self.conversations.get(
+            chat.conversation_owner(identity, CONVERSATION), CONVERSATION,
+        )
+        saved = chat.InstrumentSet("cn", tuple(names), tuple(stocks))
+        state.remember_instrument_set(saved)
         self.planner.return_value = plan(research() | {
-            "symbols": names, "year_return": True,
-            "context_list_reference": True, "context_list_reference_quote": "上述5只股票",
-            "requested_list_count": 5, "list_count_reference": "上述5只股票",
+            "artifact_ref": saved.id, "year_return": True,
+            "context_list_reference": True, "requested_list_count": 5,
         })
-        with patch.object(chat.FileInfo, "latest_instruments", return_value=(stocks, "20261215")):
-            card = self.message(question, history=[earlier])["confirmation"]
+        card = self.message(question, conversation_id=CONVERSATION, tab_scoped=True)["confirmation"]
 
         self.assertEqual(card["view"], "cn")
         self.assertEqual(card["symbols"], list(stocks))
@@ -1017,15 +1119,22 @@ class ConversationContextTest(TestCase):
 
     def test_prior_named_group_can_be_selected_without_repeating_its_size(self):
         names = list(NAMED_HOLDINGS.values())
-        earlier = "请分析以下A股：" + "、".join(names)
+        identity = self.client.get(chat.PREFIX + "/session").json()["identity"]
+        state = self.conversations.get(
+            chat.conversation_owner(identity, CONVERSATION), CONVERSATION,
+        )
+        saved = chat.InstrumentSet("cn", tuple(names), tuple(NAMED_HOLDINGS))
+        state.remember_instrument_set(saved)
         self.planner.return_value = plan(
             preset("instruments", number=1) | {
-                "view": "cn", "preset": None, "symbols": names,
-                "context_list_reference": True, "context_list_reference_quote": "第1组",
+                "view": "cn", "preset": None, "symbols": None,
+                "artifact_ref": saved.id, "context_list_reference": True,
             },
         )
-        with patch.object(chat, "resolve_analysis_list", return_value=("cn", list(NAMED_HOLDINGS))):
-            card = self.message("对第1组进行内置第一项分析", history=[earlier])["confirmation"]
+        card = self.message(
+            "对已保存的A股列表进行内置第一项分析",
+            conversation_id=CONVERSATION, tab_scoped=True,
+        )["confirmation"]
 
         self.assertEqual(card["preset"], PRESET["label"])
         self.assertEqual(card["symbols"], list(NAMED_HOLDINGS))
@@ -1158,7 +1267,9 @@ class ConversationContextTest(TestCase):
     def test_scoped_analysis_recovers_an_invalid_planner_reference(self):
         self.planner.side_effect = [plan(QUERY)]
         reference = self.message("查询美股动态持仓第一只")["results"][0]["result_ref"]
-        self.planner.side_effect = [plan(preset("result_ref", result_ref="f" * 32)),
+        self.planner.side_effect = [plan(preset("result_ref", result_ref="f" * 32) | {
+                                        "context_list_reference": True,
+                                    }),
                                     plan(preset("result_ref", result_ref=reference))]
         result = self.message("用内置第一项分析刚才筛出的标的")
         self.assertEqual(result["confirmation"]["local_data_count"], 1)

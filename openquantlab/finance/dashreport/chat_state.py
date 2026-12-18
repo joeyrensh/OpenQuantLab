@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -11,6 +12,12 @@ from time import time
 
 from finance.dashreport.accounts import database_path
 from finance.utility.app_config import get_positive_config_int
+
+
+LOG = logging.getLogger(__name__)
+CONVERSATION_SCHEMA_VERSION = 1
+SQLITE_TIMEOUT_SECONDS = 3
+CLEANUP_BATCH_SIZE = 64
 
 
 @dataclass(frozen=True)
@@ -34,6 +41,16 @@ class TrackedJob:
     kind: str
     theme: str
     analysis_kind: str
+
+
+@dataclass(frozen=True)
+class ArtifactRecord:
+    id: str
+    owner: str
+    kind: str
+    payload: dict
+    observed_at: float
+    expires_at: float
 
 
 class ChatState:
@@ -71,6 +88,7 @@ class ChatState:
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS submissions_owner ON submissions (owner, created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS submissions_expiry ON submissions (expires_at)")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS conversations (
                     owner TEXT NOT NULL,
@@ -80,12 +98,55 @@ class ChatState:
                     PRIMARY KEY (owner, conversation_id)
                 )
             """)
+            conn.execute("CREATE INDEX IF NOT EXISTS conversations_expiry ON conversations (expires_at)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    owner TEXT NOT NULL,
+                    artifact_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    observed_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY (owner, artifact_id)
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS artifacts_owner_kind ON artifacts (owner, kind, observed_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS artifacts_expiry ON artifacts (expires_at)")
 
     @contextmanager
     def _connect(self):
-        with closing(sqlite3.connect(self.path, timeout=3)) as conn, conn:
+        with closing(sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_SECONDS)) as conn, conn:
+            conn.execute("PRAGMA busy_timeout = 3000")
             conn.row_factory = sqlite3.Row
             yield conn
+
+    @staticmethod
+    def _trim_conversations(conn, limit):
+        while True:
+            deleted = conn.execute(
+                """DELETE FROM conversations WHERE rowid IN (
+                       SELECT rowid FROM conversations
+                       ORDER BY expires_at DESC, rowid DESC
+                       LIMIT ? OFFSET ?
+                   )""",
+                (CLEANUP_BATCH_SIZE, limit),
+            ).rowcount
+            if deleted < CLEANUP_BATCH_SIZE:
+                break
+
+    @staticmethod
+    def _trim_artifacts(conn, owner, limit):
+        while True:
+            deleted = conn.execute(
+                """DELETE FROM artifacts WHERE rowid IN (
+                       SELECT rowid FROM artifacts WHERE owner = ?
+                       ORDER BY observed_at DESC, rowid DESC
+                       LIMIT ? OFFSET ?
+                   )""",
+                (owner, CLEANUP_BATCH_SIZE, limit),
+            ).rowcount
+            if deleted < CLEANUP_BATCH_SIZE:
+                break
 
     @staticmethod
     def _submission(row):
@@ -97,7 +158,11 @@ class ChatState:
     def start(self, owner, id, action, theme, analysis_kind=""):
         now = time()
         with self._connect() as conn:
-            conn.execute("DELETE FROM submissions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "DELETE FROM submissions WHERE rowid IN "
+                "(SELECT rowid FROM submissions WHERE expires_at <= ? LIMIT ?)",
+                (now, CLEANUP_BATCH_SIZE),
+            )
             created = conn.execute(
                 """INSERT INTO submissions
                    (id, owner, action, theme, analysis_kind, status, created_at, expires_at)
@@ -159,28 +224,111 @@ class ChatState:
         now = time()
         conversation_id = conversation_id or ""
         with self._connect() as conn:
-            conn.execute("DELETE FROM conversations WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "DELETE FROM conversations WHERE rowid IN "
+                "(SELECT rowid FROM conversations WHERE expires_at <= ? LIMIT ?)",
+                (now, CLEANUP_BATCH_SIZE),
+            )
             row = conn.execute(
                 """SELECT payload FROM conversations
                    WHERE owner = ? AND conversation_id = ? AND expires_at > ?""",
                 (owner, conversation_id, now),
             ).fetchone()
-        return json.loads(row["payload"]) if row else None
+        if row is None:
+            return None
+        try:
+            stored = json.loads(row["payload"])
+            if not isinstance(stored, dict):
+                raise ValueError("Conversation payload must be an object.")
+            if "schema_version" not in stored or "data" not in stored:
+                return stored
+            version = stored.get("schema_version")
+            data = stored.get("data")
+            if version != CONVERSATION_SCHEMA_VERSION or not isinstance(data, dict):
+                raise ValueError(f"Unsupported conversation schema version: {version!r}")
+            return data
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            LOG.warning("Discarding invalid conversation state: %s", type(exc).__name__)
+            return None
 
     def save_conversation(self, owner, conversation_id, payload, *, ttl, limit=256):
+        limit = max(1, min(int(limit), 256))
         expires_at = time() + ttl
         conversation_id = conversation_id or ""
         with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM conversations WHERE rowid IN "
+                "(SELECT rowid FROM conversations WHERE expires_at <= ? LIMIT ?)",
+                (time(), CLEANUP_BATCH_SIZE),
+            )
             conn.execute(
                 """INSERT INTO conversations (owner, conversation_id, payload, expires_at)
                    VALUES (?, ?, ?, ?)
                    ON CONFLICT (owner, conversation_id) DO UPDATE SET
                    payload = excluded.payload, expires_at = excluded.expires_at""",
-                (owner, conversation_id, json.dumps(payload, ensure_ascii=False), expires_at),
+                (owner, conversation_id, json.dumps({
+                    "schema_version": CONVERSATION_SCHEMA_VERSION,
+                    "data": payload,
+                }, ensure_ascii=False), expires_at),
+            )
+            self._trim_conversations(conn, limit)
+
+    def save_artifact(self, owner, artifact_id, kind, payload, *, observed_at, ttl, limit=256):
+        limit = max(1, min(int(limit), 256))
+        now = time()
+        expires_at = now + ttl
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM artifacts WHERE rowid IN "
+                "(SELECT rowid FROM artifacts WHERE expires_at <= ? LIMIT ?)",
+                (now, CLEANUP_BATCH_SIZE),
             )
             conn.execute(
-                """DELETE FROM conversations WHERE rowid IN (
-                       SELECT rowid FROM conversations ORDER BY expires_at DESC, rowid DESC LIMIT -1 OFFSET ?
-                   )""",
-                (limit,),
+                """INSERT INTO artifacts (owner, artifact_id, kind, payload, observed_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (owner, artifact_id) DO UPDATE SET
+                   kind = excluded.kind, payload = excluded.payload,
+                   observed_at = excluded.observed_at, expires_at = excluded.expires_at""",
+                (owner, artifact_id, kind, json.dumps(payload, ensure_ascii=False), observed_at, expires_at),
             )
+            self._trim_artifacts(conn, owner, limit)
+
+    @staticmethod
+    def _artifact(row):
+        if row is None:
+            return None
+        return ArtifactRecord(
+            row["artifact_id"], row["owner"], row["kind"], json.loads(row["payload"]),
+            row["observed_at"], row["expires_at"],
+        )
+
+    def load_artifact(self, owner, artifact_id):
+        with self._connect() as conn:
+            return self._artifact(conn.execute(
+                "SELECT * FROM artifacts WHERE owner = ? AND artifact_id = ? AND expires_at > ?",
+                (owner, artifact_id, time()),
+            ).fetchone())
+
+    def list_artifacts(self, owner, *, kinds=None, limit=32):
+        limit = max(1, min(int(limit), 256))
+        with self._connect() as conn:
+            if kinds:
+                placeholders = ",".join("?" for _ in kinds)
+                rows = conn.execute(
+                    f"""SELECT * FROM artifacts WHERE owner = ? AND expires_at > ?
+                        AND kind IN ({placeholders}) ORDER BY observed_at DESC LIMIT ?""",
+                    (owner, time(), *kinds, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM artifacts WHERE owner = ? AND expires_at > ?
+                       ORDER BY observed_at DESC LIMIT ?""",
+                    (owner, time(), limit),
+                ).fetchall()
+        return [self._artifact(row) for row in rows]
+
+    def delete_artifact(self, owner, artifact_id):
+        with self._connect() as conn:
+            return conn.execute(
+                "DELETE FROM artifacts WHERE owner = ? AND artifact_id = ?", (owner, artifact_id),
+            ).rowcount > 0
