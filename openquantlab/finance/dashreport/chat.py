@@ -2930,7 +2930,6 @@ def register_mobile_chat(server, session_claims):
                     session_idle_seconds=session_idle_seconds, max_conversations=max_conversations,
                 )
                 pending_clarification = conversation.clarification
-                continuation = None
                 instrument_evidence = InstrumentEvidence()
                 industry_groups = []
 
@@ -3156,6 +3155,15 @@ def register_mobile_chat(server, session_claims):
                         observations.append({"error": "The plan did not match the declared schema. Return a valid plan."})
                         continue
 
+                    explicit_goal_switch = bool(
+                        pending_analysis
+                        and any(isinstance(action, BacktestIntent) for action in plan.actions)
+                    )
+                    if explicit_goal_switch:
+                        pending_clarification = None
+                        continuation_view = None
+                        conversation.clarification = None
+                        plan = plan.model_copy(update={"clarification_id": None, "clarification": None})
                     continuation = None
                     if plan.clarification_id or (pending_clarification and market_answer(text)):
                         if pending_clarification and plan.clarification_id in (None, pending_clarification.id):
@@ -3208,6 +3216,8 @@ def register_mobile_chat(server, session_claims):
                             else:
                                 reply = ""
                         return clarify(reply, plan.clarification)
+                    if plan.outcome == "respond" and not plan.actions:
+                        return {"reply": plan.reply[:600]}
                     if continuation and plan.outcome == "respond":
                         has_preset = any(isinstance(action, AnalysisPresetIntent) for action in plan.actions)
                         explicit_preset = has_preset and any(
@@ -3346,6 +3356,14 @@ def register_mobile_chat(server, session_claims):
                     except ClarificationNeeded as exc:
                         proposal = exc.proposal if isinstance(exc, AnalysisMarketNeeded) else None
                         industry = exc.lookup if isinstance(exc, IndustryMarketNeeded) else None
+                        if remaining > 1 and proposal is None and industry is None:
+                            observations.append({
+                                "error_code": "planning_clarification",
+                                "error": str(exc),
+                                "instruction": "Replan using the available structured context. "
+                                               "If the request is self-contained, proceed; otherwise ask one terminal question.",
+                            })
+                            continue
                         if emit and industry:
                             summary = (f"查询「{industry.query}」相关行业及成分股前，需要确认市场。" if chinese else
                                        f"The industry lookup for {industry.query} needs a market.")

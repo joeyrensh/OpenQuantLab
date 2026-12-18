@@ -538,7 +538,38 @@ class ConversationContextTest(TestCase):
         self.assertEqual(confirmation["view"], "us_dynamic")
         self.assertIn(initial, confirmation["prompt"])
         self.assertIn("美国股票", confirmation["prompt"])
-        self.assertEqual(self.planner.await_count, 1)
+
+    def test_explicit_goal_switch_unlocks_pending_analysis_to_backtest(self):
+        initial = "给美股动态组合做估值研判"
+        backtest = {
+            "intent": "backtest",
+            "market": "us",
+            "symbols": ["NVDA"],
+            "instrument_set_ref": None,
+            "context_list_reference": False,
+            "context_list_reference_quote": None,
+            "list_group_number": None,
+            "result_ref": None,
+            "trade_date": None,
+            "date_reference": None,
+            "parameters_json": None,
+        }
+        async def switch_plan(_emit, _round, text, *args, **kwargs):
+            if text == initial:
+                return plan(
+                    outcome="clarify",
+                    reply="请确认要分析的市场。",
+                    clarification={"missing": "market", "strategy": "dynamic", "action": research("us")},
+                )
+            return plan(backtest)
+
+        self.planner.side_effect = switch_plan
+        self.assertTrue(self.message(initial)["clarification"])
+        with patch.object(chat.FileInfo, "resolve_backtest_symbols", return_value=["NVDA"]):
+            result = self.message("不执行分析，只执行回测NVDA", conversation_id=CONVERSATION, tab_scoped=True)
+        self.assertIn("confirmation", result)
+        self.assertEqual(result["confirmation"]["tool"], "submit_backtest")
+        self.assertEqual(result["confirmation"]["symbols"], ["NVDA"])
 
     def test_market_reply_to_read_only_screen_stays_read_only(self):
         query = {**QUERY, "page_reference": "美国股票"}
