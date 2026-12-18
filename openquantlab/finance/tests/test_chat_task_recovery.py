@@ -2,10 +2,12 @@
 
 from contextlib import asynccontextmanager
 from inspect import getclosurevars
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from finance.dashreport import chat, gateway
+from finance.utility.task_stream import CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX
 
 
 ORIGIN = "https://chat.test"
@@ -22,6 +25,40 @@ SECOND_PREVIEW = "c" * 32
 ANALYSIS = "d" * 32
 FIRST_TAB = "1" * 32
 SECOND_TAB = "2" * 32
+
+
+class ScheduledLogStreamingTest(unittest.TestCase):
+    def test_scheduled_watch_forwards_running_state_and_log_before_completion(self):
+        running = {"task": "cn_stock", "source": "cn.log", "status": "running"}
+        snapshot = {"offset": 42, "text": "doing task: 15%"}
+        complete = {**running, "status": "done"}
+
+        async def call_tool(name, arguments, *, read_timeout_seconds, progress_callback):
+            self.assertEqual((name, arguments), ("watch_scheduled_strategy_log", {"task": "cn_stock"}))
+            await progress_callback(1, None, SCHEDULED_LOG_STATE_PREFIX + json.dumps(running))
+            await progress_callback(2, None, CRON_LOG_PREFIX + json.dumps(snapshot))
+            return SimpleNamespace(is_error=False, structured_content=complete)
+
+        @asynccontextmanager
+        async def connect(role):
+            self.assertEqual(role, "admin")
+            yield SimpleNamespace(call_tool=call_tool)
+
+        with TemporaryDirectory() as root, patch.dict(
+            os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(root) / "auth.sqlite3")},
+        ), patch.object(gateway, "connect_mcp", connect):
+            app = FastAPI()
+            gateway.register_mobile_chat(app, lambda: {"role": "admin", "sid": "log-test"})
+            with TestClient(app, base_url=ORIGIN) as browser:
+                response = browser.get(chat.PREFIX + "/scheduled-logs/cn_stock/events")
+
+        self.assertEqual(response.status_code, 200)
+        events = []
+        for block in response.text.strip().split("\n\n"):
+            event, data = block.splitlines()
+            if event != "event: tool":
+                events.append((event.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
+        self.assertEqual(events, [("state", running), ("cron_log", snapshot), ("complete", complete)])
 
 
 class ChatTaskRecoveryTests(unittest.TestCase):

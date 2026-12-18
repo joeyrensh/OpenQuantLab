@@ -363,6 +363,10 @@ class BacktestIntent(BaseModel):
     list_group_number: int | None = Field(
         default=None, ge=1, description="1-based group number from the most recently displayed stock-list groups.",
     )
+    list_prefix_count: int | None = Field(
+        default=None, ge=1, le=INSTRUMENT_LIMIT,
+        description="Take this many instruments from the start of the selected saved list, in its existing order.",
+    )
     result_ref: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{32}$",
         description="Verified filtered holdings result ID from this conversation.",
@@ -1893,6 +1897,10 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 ask(*unavailable_context_list_message())
             if intent.result_ref and (intent.symbols or intent.instrument_set_ref or not chosen_result):
                 ask(*unavailable_context_list_message())
+            prefix_count = intent.list_prefix_count
+            if prefix_count is not None and not (chosen_result or chosen_set or chosen_run):
+                ask("要取哪份已保存股票名单的前几只？请指定列表或组号。",
+                    "Which saved stock list should I take the first instruments from? Specify a list or group number.")
             result_market = chosen_result.query.view.split("_", 1)[0] if chosen_result else None
             market = intent.market or (
                 chosen_set.market if chosen_set else chosen_run.market if chosen_run else result_market
@@ -1911,12 +1919,18 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 if chosen_result.total <= 0:
                     ask("筛选列表没有匹配的股票，无法回测。请先调整筛选条件。",
                         "The filtered list has no matching instruments. Adjust the filter before backtesting.")
-                if chosen_result.total > ANALYSIS_SCOPE_PAGE_SIZE:
+                if prefix_count is None and chosen_result.total > ANALYSIS_SCOPE_PAGE_SIZE:
                     ask("筛选列表超过单次回测可核验的 200 只上限，请先缩小筛选范围。",
                         "The filtered list exceeds the 200-instrument backtest limit. Narrow the filter first.")
+                # Verify the saved sample even when fewer instruments are requested.
+                limit = ANALYSIS_SCOPE_PAGE_SIZE if prefix_count is None else max(
+                    prefix_count, len(chosen_result.sample_symbols),
+                )
+                expected_rows = min(chosen_result.total, limit)
+                next_offset = limit if limit < chosen_result.total else None
                 data = await call("query_strategy_data", {
                     "query": chosen_result.query.model_dump(mode="json"),
-                    "offset": 0, "limit": ANALYSIS_SCOPE_PAGE_SIZE,
+                    "offset": 0, "limit": limit,
                 })
                 rows = data.get("rows") or []
                 symbols = [row.get("SYMBOL") for row in rows]
@@ -1925,8 +1939,8 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 if (
                     data.get("view") != chosen_result.query.view or data.get("offset") != 0
                     or data.get("table") != source_table
-                    or data.get("next_offset") is not None or data.get("total") != chosen_result.total
-                    or as_of != chosen_result.as_of or len(symbols) != chosen_result.total
+                    or data.get("next_offset") != next_offset or data.get("total") != chosen_result.total
+                    or as_of != chosen_result.as_of or len(symbols) != expected_rows
                     or any(not isinstance(symbol, str) or not symbol.strip() for symbol in symbols)
                     or len(set(symbols)) != len(symbols)
                     or tuple(symbols[:len(chosen_result.sample_symbols)]) != chosen_result.sample_symbols
@@ -1947,6 +1961,11 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 symbols = list(chosen_run.symbols)
             elif not chosen_result:
                 symbols = intent.symbols
+            if prefix_count is not None:
+                if len(symbols) < prefix_count:
+                    ask(f"所选名单只有 {len(symbols)} 只，少于要求的 {prefix_count} 只。请指定更小的数量。",
+                        f"The saved list contains only {len(symbols)} instruments. Request fewer than {prefix_count}.")
+                symbols = symbols[:prefix_count]
             if chosen_set and chosen_set.industry_source:
                 try:
                     verified = await asyncio.to_thread(FileInfo.resolve_analysis_symbols, market, symbols)

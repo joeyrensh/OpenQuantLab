@@ -1744,3 +1744,38 @@ class ConversationContextTest(TestCase):
 
         self.assertEqual(confirmation["symbols"], symbols)
         self.assertEqual(self.query_calls[0]["steps"], self.query_calls[1]["steps"])
+
+    def test_backtest_uses_only_the_ordered_prefix_of_a_numbered_group(self):
+        symbols = ["SH600583", "SZ300191", "SH601808", "SH600036", "SH600519"]
+        self.query_result_rows = [
+            {"SYMBOL": symbol} for symbol in symbols + [f"SH{601000 + i}" for i in range(200)]
+        ]
+        original_query = {
+            "intent": "composed_query", "view": "cn_dynamic", "page_reference": "A股动态",
+            "limit": 3, "steps": [{"op": "table", "table": "detail", "view": None}],
+        }
+        backtest = {
+            "intent": "backtest", "market": None, "symbols": [], "list_group_number": 1,
+            "list_prefix_count": 5, "trade_date": None, "date_reference": None, "parameters_json": None,
+        }
+        self.planner.side_effect = [
+            plan(original_query), plan({"intent": "list_instrument_groups"}), plan(backtest), plan(backtest),
+        ]
+        tab = {"conversation_id": CONVERSATION, "tab_scoped": True}
+        self.message("查询A股动态持仓", **tab)
+        listing = self.message("会话中保存了哪些列表", **tab)
+        self.assertIn("第 1 组", listing["reply"])
+        with (
+            patch.object(chat.FileInfo, "resolve_backtest_symbols", side_effect=lambda _market, items: items) as resolve,
+            patch.object(chat.FileInfo, "latest_stock_snapshot", return_value=(None, date(2026, 12, 16))),
+        ):
+            result = self.message("对第1组前5只执行回测", **tab)
+
+        self.assertEqual(result["confirmation"]["symbols"], symbols)
+        resolve.assert_called_once_with("cn", symbols)
+        self.assertEqual(self.query_calls[-1], self.query_calls[0])
+
+        self.query_result_rows[0], self.query_result_rows[1] = self.query_result_rows[1], self.query_result_rows[0]
+        result = self.message("对第1组前5只执行回测", **tab)
+        self.assertNotIn("confirmation", result)
+        self.assertIn("筛选结果已变化", result["reply"])
