@@ -1,5 +1,6 @@
 """Exercise the Chat HTTP routes with an isolated MCP transport and state."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from inspect import getclosurevars
 import json
@@ -59,6 +60,66 @@ class ScheduledLogStreamingTest(unittest.TestCase):
             if event != "event: tool":
                 events.append((event.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
         self.assertEqual(events, [("state", running), ("cron_log", snapshot), ("complete", complete)])
+
+    def test_missing_watch_id_does_not_follow_a_later_run(self):
+        with TemporaryDirectory() as root, patch.dict(
+            os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(root) / "auth.sqlite3")},
+        ), patch.object(gateway, "connect_mcp") as connect:
+            app = FastAPI()
+            gateway.register_mobile_chat(app, lambda: {"role": "admin", "sid": "log-test"})
+            with TestClient(app, base_url=ORIGIN) as browser:
+                response = browser.get(
+                    chat.PREFIX + "/scheduled-logs/cn_stock/events",
+                    params={"watch_id": "f" * 32, "after": 2},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("event: unavailable", response.text)
+        connect.assert_not_called()
+
+
+class ScheduledLogResumeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_replays_only_events_after_the_cursor(self):
+        finish_run = asyncio.Event()
+        initial_log = asyncio.Event()
+        watch_calls = []
+        received = []
+
+        async def watch(emit):
+            watch_calls.append(True)
+            await emit("state", {"status": "running"})
+            await emit("cron_log", {"text": "first"})
+            await finish_run.wait()
+            await emit("cron_log", {"text": "second"})
+            await emit("complete", {"status": "done"})
+
+        async def collect(event, data):
+            received.append((event, data))
+            if event == "cron_log":
+                initial_log.set()
+
+        subscription = gateway.ScheduledLogWatch(watch, lambda: None)
+        try:
+            client = asyncio.create_task(subscription.replay(0, collect))
+            await asyncio.wait_for(initial_log.wait(), 1)
+            client.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await client
+            self.assertFalse(subscription.task.done())
+
+            finish_run.set()
+            await asyncio.wait_for(subscription.task, 1)
+            await asyncio.wait_for(subscription.replay(received[-1][1]["cursor"], collect), 1)
+            self.assertEqual(received, [
+                ("state", {"status": "running", "cursor": 1}),
+                ("cron_log", {"text": "first", "cursor": 2}),
+                ("cron_log", {"text": "second", "cursor": 3}),
+                ("complete", {"status": "done", "cursor": 4}),
+            ])
+            self.assertEqual(len(watch_calls), 1)
+        finally:
+            subscription.expiry.cancel()
+            subscription.task.cancel()
 
 
 class ChatTaskRecoveryTests(unittest.TestCase):

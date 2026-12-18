@@ -576,15 +576,16 @@ def get_scheduled_strategy_status(task: ScheduledTask) -> ScheduledRunStatus:
 
 
 @admin_server.tool(annotations=READ)
-async def watch_scheduled_strategy_log(task: ScheduledTask, ctx: Context) -> dict[str, Any]:
+async def watch_scheduled_strategy_log(task: ScheduledTask, ctx: Context, stream_deltas: bool = False) -> dict[str, Any]:
     """SUPERADMIN. Follow new output from the current run of an allowlisted scheduled task.
 
     Select the strategy, proxy refresh, or corporate-actions job by its task ID. The watch ends when the current
-    writer stops. Use get_scheduled_strategy_status for a summary of an existing log. Never launches a task.
+    writer stops. With stream_deltas, progress contains only newly read lines instead of overlapping recent tails.
+    Use get_scheduled_strategy_status for a summary of an existing log. Never launches a task.
     """
     admin()
     step = 0
-    async with aclosing(follow_scheduled_log(FINANCE_ROOT, task)) as states:
+    async with aclosing(follow_scheduled_log(FINANCE_ROOT, task, stream_deltas=stream_deltas)) as states:
         async for state in states:
             if state["status"] == "running" and step == 0:
                 step += 1

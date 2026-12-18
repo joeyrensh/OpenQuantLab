@@ -831,12 +831,12 @@
     log.tabIndex = 0;
     log.setAttribute("aria-label", "Recent execution log");
     let logOffset = -1;
-    function renderLog(snapshot) {
+    function renderLog(snapshot, append = false) {
       if (!snapshot || snapshot.offset < logOffset) return;
       execution.hidden = false;
       const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 24;
-      if (snapshot.text && snapshot.text !== log.textContent) {
-        log.textContent = snapshot.text;
+      if (snapshot.text && (append || snapshot.text !== log.textContent)) {
+        log.textContent = append && logOffset >= 0 ? log.textContent + "\n" + snapshot.text : snapshot.text;
         if (atBottom) log.scrollTop = log.scrollHeight;
       }
       logOffset = snapshot.offset;
@@ -852,8 +852,13 @@
     const source = node("p", undefined, parent);
     source.hidden = true;
     const {execution, renderLog} = executionLog(parent);
-    const stream = new EventSource(`${prefix}/scheduled-logs/${encodeURIComponent(task)}/events`);
-    scheduledStreams.set(task, stream);
+    const path = `${prefix}/scheduled-logs/${encodeURIComponent(task)}`;
+    let watchId;
+    let stream;
+    let connectedBefore = false;
+    let cursor = 0;
+    let retryTimer;
+    let retries = 0;
     const labels = {
       running: "Running",
       done: "Complete",
@@ -863,7 +868,6 @@
       unavailable: "The execution log is unavailable.",
       disconnected: "The connection closed. The run's final status is unknown.",
     };
-    const isCurrent = () => scheduledStreams.get(task) === stream;
     function render(data) {
       current.textContent = labels[data.status] || "Awaiting status";
       if (data.source) {
@@ -871,26 +875,81 @@
         source.textContent = `Source · ${data.source}`;
       }
       if (data.status === "running") execution.hidden = false;
-      renderLog(data.cron_log);
+    }
+    function close() {
+      clearTimeout(retryTimer);
+      stream?.close();
+      stream = undefined;
     }
     function finish(data) {
-      if (!isCurrent()) return;
       render(data);
       if (data.error) node("p", data.error, parent);
-      // Opening a new subscription could watch a later run of the same task.
-      stream.close();
+      close();
       scheduledStreams.delete(task);
     }
-    stream.addEventListener("state", event => {
-      if (isCurrent()) render(JSON.parse(event.data));
+    function connect() {
+      if (!watchId || document.hidden || stream || scheduledStreams.get(task) !== subscription) return;
+      const params = new URLSearchParams({watch_id: watchId});
+      if (connectedBefore) {
+        params.set("after", String(cursor));
+        current.textContent = "Reconnecting…";
+      }
+      connectedBefore = true;
+      const connection = new EventSource(`${path}/events?${params}`);
+      stream = connection;
+      function listen(event, receive) {
+        connection.addEventListener(event, message => {
+          if (stream !== connection) return;
+          const data = JSON.parse(message.data);
+          if (data.cursor != null) {
+            if (data.cursor <= cursor) return;
+            cursor = data.cursor;
+          }
+          retries = 0;
+          receive(data);
+        });
+      }
+      listen("state", render);
+      listen("cron_log", data => {
+        render({status: "running"});
+        renderLog(data, true);
+      });
+      listen("complete", finish);
+      listen("unavailable", data => finish({...data, status: "unavailable"}));
+      connection.onopen = () => {
+        if (stream === connection && cursor) render({status: "running"});
+      };
+      connection.onerror = () => {
+        if (stream !== connection) return;
+        close();
+        if (document.hidden) return;
+        if (retries >= 3) {
+          render({status: "disconnected"});
+          return;
+        }
+        current.textContent = "Reconnecting…";
+        retryTimer = setTimeout(connect, 500 * 2 ** retries++);
+      };
+    }
+    const subscription = {close, onVisibilityChange() {
+      if (document.hidden) close();
+      else {
+        retries = 0;
+        connect();
+      }
+    }};
+    scheduledStreams.set(task, subscription);
+    api(`${path}/watch`, {}).then(data => {
+      watchId = data.watch_id;
+      connect();
+    }).catch(error => {
+      if (scheduledStreams.get(task) === subscription) finish({status: "unavailable", error: error.message});
     });
-    stream.addEventListener("cron_log", event => {
-      if (isCurrent()) renderLog(JSON.parse(event.data));
-    });
-    stream.addEventListener("complete", event => finish(JSON.parse(event.data)));
-    stream.addEventListener("unavailable", () => finish({status: "unavailable"}));
-    stream.onerror = () => finish({status: "disconnected"});
   }
+
+  document.addEventListener("visibilitychange", () => {
+    for (const subscription of scheduledStreams.values()) subscription.onVisibilityChange();
+  });
 
   function watch(jobId, kind, snapshot) {
     if (displayedJobs.has(jobId)) return;

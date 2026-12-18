@@ -1,6 +1,7 @@
 """Same-origin mobile chat gateway for the existing Dash and MCP services."""
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 import json
@@ -15,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx2
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -51,6 +52,56 @@ from finance.dashreport.planner import (
 )
 from finance.dashreport.planner import _view_schedule_task
 from finance.dashreport import guardrails
+
+
+SCHEDULED_LOG_TERMINAL = {"complete", "unavailable"}
+
+
+class ScheduledLogWatch:
+    """Keep the original MCP watch alive while the browser is disconnected."""
+
+    def __init__(self, watch, expire):
+        self.events = deque()
+        self.characters = 0
+        self.cursor = 0
+        self.changed = asyncio.Event()
+        self.subscribers = 0
+        self.expire = expire
+        self.task = asyncio.create_task(watch(self.emit))
+        self.expiry = asyncio.get_running_loop().call_later(3600, expire)
+
+    async def emit(self, event, data):
+        if event not in {"state", "cron_log", *SCHEDULED_LOG_TERMINAL}:
+            return
+        self.cursor += 1
+        size = len(data.get("text", ""))
+        self.events.append((self.cursor, event, data, size))
+        self.characters += size
+        while len(self.events) > 512 or self.characters > 512 * 1024:
+            self.characters -= self.events.popleft()[3]
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def replay(self, after, emit):
+        self.expiry.cancel()
+        self.subscribers += 1
+        try:
+            while True:
+                changed = self.changed
+                if after > self.cursor or (self.events and after < self.events[0][0] - 1):
+                    await emit("unavailable", {"error": "The missing log range is no longer available."})
+                    return
+                for cursor, event, data, _ in tuple(self.events):
+                    if cursor > after:
+                        await emit(event, {**data, "cursor": cursor})
+                        after = cursor
+                        if event in SCHEDULED_LOG_TERMINAL:
+                            return
+                await changed.wait()
+        finally:
+            self.subscribers -= 1
+            if not self.subscribers:
+                self.expiry = asyncio.get_running_loop().call_later(3600, self.expire)
 
 
 @asynccontextmanager
@@ -187,6 +238,7 @@ def conversation_owner(login_owner, conversation_id):
 def register_mobile_chat(server, session_claims):
     # Each conversation owns its previews and recoverable submissions.
     pending: dict[str, Pending] = {}
+    scheduled_logs = {}
     state = ChatState()
     planner_slots = asyncio.Semaphore(2)
     conversations = ConversationStore(state)
@@ -1491,22 +1543,56 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(502, "Task status is temporarily unavailable.") from None
         return JSONResponse(await format_job_state(job, state), headers={"Cache-Control": "no-store"})
 
-    @server.get(PREFIX + "/scheduled-logs/{task}/events")
-    async def scheduled_log_events(request: Request, task: ScheduledTask):
-        role, _ = authorize(request)
+    async def follow_log(role, task, emit, *, replayable=False):
+        arguments = {"task": task}
+        if replayable:
+            arguments["stream_deltas"] = True
+        try:
+            async with connect_mcp(role) as session:
+                state = await call_tool(session, SCHEDULED_LOG_WATCH, arguments, emit=emit, watch=True)
+                if replayable:
+                    state = {key: value for key, value in state.items() if key != "cron_log"}
+                await emit("complete", state)
+        except Exception as exc:
+            LOG.warning("Scheduled log watch failed: %s", type(exc).__name__)
+            await emit("unavailable", {})
+
+    @server.post(PREFIX + "/scheduled-logs/{task}/watch")
+    async def create_scheduled_log_watch(request: Request, task: ScheduledTask):
+        role, owner = authorize(request, post=True)
         if role != "admin":
             raise HTTPException(403, "Only super admins can watch scheduled execution logs.")
+        if len(scheduled_logs) >= 32:
+            raise HTTPException(503, "Too many scheduled logs are being watched.")
+        watch_id = uuid4().hex
+        key = owner, task, watch_id
+
+        def expire():
+            expired = scheduled_logs.pop(key, None)
+            if expired:
+                expired.task.cancel()
+
+        scheduled_logs[key] = ScheduledLogWatch(lambda emit: follow_log(role, task, emit, replayable=True), expire)
+        return JSONResponse({"watch_id": watch_id}, headers={"Cache-Control": "no-store"})
+
+    @server.get(PREFIX + "/scheduled-logs/{task}/events")
+    async def scheduled_log_events(request: Request, task: ScheduledTask, watch_id: ConversationId | None = None,
+                                   after: Annotated[int, Query(ge=0)] = 0):
+        role, owner = authorize(request)
+        if role != "admin":
+            raise HTTPException(403, "Only super admins can watch scheduled execution logs.")
+        subscription = scheduled_logs.get((owner, task, watch_id))
 
         async def watch(emit):
-            try:
-                async with connect_mcp(role) as session:
-                    state = await call_tool(session, SCHEDULED_LOG_WATCH, {"task": task}, emit=emit, watch=True)
-                    await emit("complete", state)
-            except Exception as exc:
-                LOG.warning("Scheduled log watch failed: %s", type(exc).__name__)
-                await emit("unavailable", {})
+            if watch_id is None:
+                await follow_log(role, task, emit)
+                return
+            if subscription is None:
+                await emit("unavailable", {"error": "The original log watch is no longer available."})
+                return
+            await subscription.replay(after, emit)
 
-        return stream_events(watch, {"complete", "unavailable"}, session_claims)
+        return stream_events(watch, SCHEDULED_LOG_TERMINAL, session_claims)
 
     @server.get(PREFIX + "/jobs/{job_id}/events")
     async def events(request: Request, job_id: str, conversation_id: ConversationId | None = None):

@@ -236,7 +236,7 @@ def _open_log(path):
     return log
 
 
-async def follow_scheduled_log(root: Path, task: ScheduledTask):
+async def follow_scheduled_log(root: Path, task: ScheduledTask, *, stream_deltas=False):
     """Follow new output from the current writer, stopping when that run ends."""
     source = LOG_NAMES[task]
     base = {"task": task, "source": source}
@@ -272,6 +272,7 @@ async def follow_scheduled_log(root: Path, task: ScheduledTask):
         writer, _ = writers[0]
         discard_partial = bool(anchor and not anchor.endswith((b"\r", b"\n")))
         recent = deque(maxlen=24)
+        pending_lines = []
         partial = b""
         last_marker = None
         saw_progress = False
@@ -303,12 +304,16 @@ async def follow_scheduled_log(root: Path, task: ScheduledTask):
             scrubbed = clean_cron_log_line(text)
             if scrubbed and (not recent or recent[-1] != scrubbed):
                 recent.append(scrubbed)
+                if stream_deltas:
+                    pending_lines.append(scrubbed)
             return True
 
         def snapshot(status, error=None):
             state = {**base, "status": status}
-            if recent:
-                state["cron_log"] = {"offset": offset, "text": "\n".join(recent)}
+            lines = pending_lines if stream_deltas else recent
+            if lines:
+                state["cron_log"] = {"offset": offset, "text": "\n".join(lines)}
+                pending_lines.clear()
             if error:
                 state["error"] = error
             return state
@@ -328,8 +333,9 @@ async def follow_scheduled_log(root: Path, task: ScheduledTask):
                 return interrupted("This run's log now has a different writer.", active)
             if end < offset or checkpoint(offset) != anchor:
                 return interrupted("The log was truncated during this run.", active)
-            while offset < end:
-                chunk = os.pread(log.fileno(), min(end - offset, TAIL_BYTES), offset)
+            read_until = min(end, offset + TAIL_BYTES) if stream_deltas else end
+            while offset < read_until:
+                chunk = os.pread(log.fileno(), min(read_until - offset, TAIL_BYTES), offset)
                 if not chunk or checkpoint(offset) != anchor:
                     return interrupted("The log was truncated during this run.", active)
                 offset += len(chunk)
@@ -351,7 +357,7 @@ async def follow_scheduled_log(root: Path, task: ScheduledTask):
                     # scripts. Once the writer exits, it bounds the final read.
                     if strategy and not active and last_marker == "done":
                         return snapshot("done")
-            if active:
+            if active or offset < end:
                 return snapshot("running")
             if partial and not discard_partial:
                 add_line(partial)
