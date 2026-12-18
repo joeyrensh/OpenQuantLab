@@ -424,6 +424,7 @@
         }
       });
     }
+    return grid;
   }
 
   const percentColumns = new Set(["MAX DD", "WIN RATE", "PNL RATIO", "TOTAL PNL RATIO", "LRATIO"]);
@@ -1417,12 +1418,32 @@
         node("p", "Confirm to save the active settings JSON and update the system crontab.", parent);
       }
     } else if (isBacktest) {
-      table(parent, ["Backtest parameters", "Value"], [
+      const grid = table(parent, ["Backtest parameters", "Value"], [
         ["Market", preview.market === "us" ? "US" : "A-shares"],
         ["Symbols", preview.symbols.join(", ")],
         ...(preview.industry_source ? [["Instruments", preview.symbols.length]] : []),
         ["Date", preview.trade_date],
       ]);
+      const symbolsRow = [...grid.querySelectorAll("tbody tr")]
+        .find(row => row.cells[0]?.textContent === "Symbols");
+      if (symbolsRow) {
+        const input = symbolsRow.cells[1];
+        input.contentEditable = "plaintext-only";
+        input.setAttribute("role", "textbox");
+        input.setAttribute("aria-label", "Symbols");
+        input.spellcheck = false;
+        input.classList.add("editable-confirmation-value");
+        const form = node("form", undefined, parent);
+        form.className = "inline-confirmation-form";
+        form.insertBefore(grid.closest(".table"), form.firstChild);
+        editor = {
+          form,
+          input,
+          values() {
+            return input.textContent.split(/[,，;；、\n]+/).map(value => value.trim()).filter(Boolean);
+          },
+        };
+      }
       showIndustrySource(parent, preview.industry_source);
       if (preview.parameter_overrides) details(parent, "Run-only overrides", preview.parameter_overrides);
       node("p", "Returns, drawdown, and trade charts will appear when the backtest finishes.", parent);
@@ -1438,29 +1459,44 @@
         ["Price history", preview.year_return ? "Adjusted rolling-year return" : null],
         ["Run ID", preview.run_id],
       ].filter(([, value]) => value);
-      table(parent, ["Analysis parameters", "Value"], rows);
+      const grid = table(parent, ["Analysis parameters", "Value"], rows);
       showIndustrySource(parent, preview.industry_source);
       if (preview.view !== "backtest" && (Array.isArray(preview.symbols) || typeof preview.symbol === "string")) {
         const isList = Array.isArray(preview.symbols);
         const form = node("form", undefined, parent);
-        form.className = "analysis-symbol-form";
-        const label = node("label", isList ? "Symbols" : "Symbol or company name", form);
-        const input = node("input", undefined, label);
-        input.type = "text";
-        input.required = true;
-        input.maxLength = isList ? 16000 : 160;
-        input.autocapitalize = "none";
-        input.spellcheck = false;
-        input.value = isList ? preview.symbols.join(", ") : preview.symbol;
-        if (isList) input.placeholder = "Separate names or symbols with commas";
-        node("small", "Review or edit the proposed instruments. Editing requires a fresh confirmation.", form);
+        form.className = "inline-confirmation-form";
+        form.insertBefore(grid.closest(".table"), form.firstChild);
+        const symbolRow = [...grid.querySelectorAll("tbody tr")]
+          .find(row => row.cells[0]?.textContent === "Symbols");
+        const input = symbolRow?.cells[1];
+        if (input) {
+          input.contentEditable = "plaintext-only";
+          input.setAttribute("role", "textbox");
+          input.setAttribute("aria-label", isList ? "Symbols" : "Symbol or company name");
+          input.spellcheck = false;
+          input.classList.add("editable-confirmation-value");
+        }
+        const promptRow = preview.kind === "custom_query"
+          ? [...grid.querySelectorAll("tbody tr")].find(row => row.cells[0]?.textContent === "Custom question")
+          : null;
+        const promptInput = promptRow?.cells[1];
+        if (promptInput) {
+          promptInput.contentEditable = "plaintext-only";
+          promptInput.setAttribute("role", "textbox");
+          promptInput.setAttribute("aria-label", "Custom question");
+          promptInput.spellcheck = false;
+          promptInput.classList.add("editable-confirmation-value");
+        }
         editor = {
           form,
           input,
           values() {
             return isList
-              ? input.value.split(/[,，;；、\n]+/).map(value => value.trim()).filter(Boolean)
-              : input.value.trim();
+              ? input.textContent.split(/[,，;；、\n]+/).map(value => value.trim()).filter(Boolean)
+              : input.textContent.trim();
+          },
+          prompt() {
+            return promptInput?.textContent.trim() || null;
           },
         };
       }
@@ -1469,7 +1505,7 @@
     }
     const actions = node("div", undefined, editor?.form || parent);
     actions.className = "actions";
-    const review = editor && node("button", isAnalysis ? "Review symbols" : "Review parameters", actions);
+    const review = editor && node("button", "Review", actions);
     const button = node("button", "Confirm", actions);
     const cancel = node("button", "Cancel", actions);
     button.type = cancel.type = "button";
@@ -1478,17 +1514,22 @@
       feedback.setAttribute("role", "status");
       feedback.className = isAnalysis ? "analysis-feedback" : "cron-feedback";
       button.disabled = Boolean(preview.needs_review);
+      if (review) review.disabled = true;
       if (isAnalysis) {
         review.type = "submit";
-        review.disabled = true;
         editor.form.addEventListener("input", () => {
           button.disabled = true;
           review.disabled = false;
-          feedback.textContent = "Review the updated symbols before confirming.";
+          feedback.textContent = "Review the updated instruments or question before confirming.";
         });
       } else {
+        if (isBacktest) {
+          review.type = "button";
+          review.addEventListener("click", () => editor.form.requestSubmit());
+        }
         function changed() {
           button.disabled = true;
+          review.disabled = false;
           feedback.textContent = "Review the updated parameters before confirming.";
         }
         editor.form.addEventListener("input", changed);
@@ -1503,9 +1544,13 @@
         try {
           const body = isAnalysis
             ? {id: preview.id, conversation_id: conversationId,
-              ...(Array.isArray(values) ? {symbols: values} : {symbol: values})}
-            : {id: preview.id, args: values, conversation_id: conversationId};
-          const endpoint = isAnalysis ? "/analysis-preview" : "/cron-preview";
+              ...(Array.isArray(values) ? {symbols: values} : {symbol: values}),
+              ...(editor.prompt?.() ? {prompt: editor.prompt()} : {})}
+            : isBacktest
+              ? {id: preview.id, symbols: values, conversation_id: conversationId}
+              : {id: preview.id, args: values, conversation_id: conversationId};
+          const endpoint = isAnalysis ? "/analysis-preview"
+            : isBacktest ? "/backtest-preview" : "/cron-preview";
           const result = await api(prefix + endpoint, body);
           parent.remove();
           confirm(result.confirmation, onSettled).focus();

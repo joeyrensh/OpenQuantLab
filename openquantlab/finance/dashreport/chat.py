@@ -596,6 +596,7 @@ class AnalysisPreviewRequest(Confirmation):
     symbols: list[Annotated[str, Field(min_length=1, max_length=160)]] | None = Field(
         default=None, min_length=1, max_length=100,
     )
+    prompt: str | None = Field(default=None, min_length=1, max_length=8000)
 
     @model_validator(mode="after")
     def require_one_symbol_field(self):
@@ -606,6 +607,12 @@ class AnalysisPreviewRequest(Confirmation):
 
 class CronPreviewRequest(Confirmation):
     args: dict
+
+
+class BacktestPreviewRequest(Confirmation):
+    symbols: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(
+        min_length=1, max_length=100,
+    )
 
 
 class AccountConfirmation(Confirmation):
@@ -3639,8 +3646,67 @@ def register_mobile_chat(server, session_claims):
             preview.update(symbol=symbol, symbol_count=1)
         else:
             raise HTTPException(422, "This analysis does not have an editable instrument.")
+        if change.prompt is not None:
+            if arguments.get("kind") != "custom_query":
+                raise HTTPException(422, "Only a custom query has an editable question.")
+            arguments["prompt"] = change.prompt
+            preview.update(prompt=change.prompt)
+        if isinstance(symbols := arguments.get("symbols"), list):
+            conversation = conversations.get(owner, change.conversation_id)
+            conversation.remember_instrument_set(InstrumentSet(
+                market, tuple(symbols), tuple(symbols), industry_source=preview.get("industry_source"),
+            ))
+        elif isinstance(symbol := arguments.get("symbol"), str):
+            conversation = conversations.get(owner, change.conversation_id)
+            conversation.remember_instrument_set(InstrumentSet(
+                market, (symbol,), (symbol,), industry_source=preview.get("industry_source"),
+            ))
+        if change.conversation_id:
+            conversation = conversations.get(owner, change.conversation_id)
+            if conversation.clarification and conversation.clarification.analysis is not None:
+                clarification_analysis = dict(conversation.clarification.analysis)
+                if isinstance(symbols := arguments.get("symbols"), list):
+                    clarification_analysis["symbols"] = symbols
+                elif isinstance(symbol := arguments.get("symbol"), str):
+                    clarification_analysis["symbol"] = symbol
+                if change.prompt is not None:
+                    clarification_analysis["prompt"] = change.prompt
+                conversation.clarification = Clarification(
+                    **{**conversation.clarification.prompt_fields(), "analysis": clarification_analysis}
+                )
         if pending_for(owner) is not item:
             raise HTTPException(409, "This analysis preview has changed. Review the latest preview.")
+        updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme)
+        pending[owner] = updated
+        return {"confirmation": updated.confirmation()}
+
+    @server.post(PREFIX + "/backtest-preview")
+    async def review_backtest(request: Request, change: BacktestPreviewRequest):
+        role, owner = authorize(request, post=True, conversation_id=change.conversation_id)
+        item = pending_for(owner)
+        if not item or item.id != change.id or item.name != BACKTEST:
+            raise HTTPException(409, "This backtest preview has expired. Start a new request.")
+        market = item.arguments.get("market")
+        if market not in {"cn", "us"}:
+            raise HTTPException(422, "This backtest does not have an editable instrument list.")
+        try:
+            symbols = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, change.symbols)
+        except AmbiguousBacktestSymbol as exc:
+            raise HTTPException(422, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if len(symbols) != len(change.symbols):
+            raise HTTPException(422, "Enter distinct stock symbols or company names.")
+        arguments = item.arguments.copy()
+        arguments["symbols"] = symbols
+        preview = item.preview.copy()
+        preview.update(symbols=symbols)
+        conversation = conversations.get(owner, change.conversation_id)
+        conversation.remember_instrument_set(InstrumentSet(
+            market, tuple(symbols), tuple(symbols), industry_source=preview.get("industry_source"),
+        ))
+        if pending_for(owner) is not item:
+            raise HTTPException(409, "This backtest preview has changed. Review the latest preview.")
         updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme)
         pending[owner] = updated
         return {"confirmation": updated.confirmation()}
