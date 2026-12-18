@@ -266,7 +266,8 @@ class ToolKit:
     def get_cn_trade_date_by_delta(offset, trade_date) -> str | None:
         if offset == 0:
             return trade_date
-        f = open(FINANCE_ROOT / "cnstockinfo" / "marketclosed.config").readlines()
+        with open(FINANCE_ROOT / "cnstockinfo" / "marketclosed.config") as market_closed:
+            f = market_closed.readlines()
         x = []
         for i in f:
             x.append(i.split(",")[0].strip())
