@@ -261,6 +261,11 @@ def _parse_ratio_string_or_number(value):
 
 
 def _normalize_ratio_filter(step, *, require_ratio_units):
+    import logging
+    logging.getLogger(__name__).warning(
+        "norm_ratio field=%s op=%s val=%r type=%s req=%s",
+        step.field, step.operator, step.value, type(step.value).__name__, require_ratio_units,
+    )
     ratio_field = step.field in RATIO_FIELDS
     if ratio_field and step.operator == "contains":
         raise InvalidRatioFilter(

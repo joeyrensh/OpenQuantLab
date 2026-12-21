@@ -574,7 +574,10 @@ def validation_error_signature(error: Exception, query: StrategyQuery | None = N
     view = query.view if query else None
     step_op = getattr(error, "step", None)
     field = getattr(error, "field", None) or getattr(error, "attribute", None)
+    code = getattr(error, "code", None)
     value = getattr(error, "value", None)
+    if code:
+        return (type(error).__name__, view, step_op, field, code, repr(value))
     return (type(error).__name__, view, step_op, field, repr(value))
 
 
@@ -589,16 +592,18 @@ def build_validation_feedback(
     prev_sig = tuple(prior_feedback.get("signature", ())) if prior_feedback else ()
     repeat_count = (prior_feedback.get("repeat_count", 0) + 1) if prev_sig == sig else 1
     field = getattr(error, "field", None) or getattr(error, "attribute", None)
+    code = getattr(error, "code", None)
     allowed_fields = sorted(set(PERCENT_RATIO_FIELDS) | set(RATIO_FIELDS))
     hint = (
-        "若用户已给出明确数值与单位（如 -0.05 小数或 -5%），请检查字段是否属于比例/回撤字段及单位换算，不要原样重复同一 filter；"
-        "若确实缺单位或存在歧义，请直接 outcome='clarify' 提问。"
+        "若用户已给出明确百分数（如 30%、50%），请使用 RatioValue(amount=..., unit='percent') 或对齐底层量纲，"
+        "不要退化成裸数字触发 missing_unit；仅在确实无法判断单位或存在歧义时才返回 outcome='clarify'。"
         if chinese else
-        "If a numeric threshold and unit are already stated, check field/unit compatibility instead of repeating the filter; "
-        "if unit/ambiguity is genuinely missing, return outcome='clarify'."
+        "If the user stated an explicit percentage (e.g. 30%, 50%), keep RatioValue(..., unit='percent') "
+        "instead of falling back to a bare number; return outcome='clarify' only when truly ambiguous."
     )
     return {
         "error_type": type(error).__name__,
+        "code": code,
         "message": str(error),
         "field": field,
         "signature": list(sig),
@@ -609,26 +614,45 @@ def build_validation_feedback(
 
 
 def _infer_ratio_scale_fix(query: StrategyQuery, text: str) -> StrategyQuery | None:
-    """Bounded, deterministic fix: if user explicitly wrote decimal (e.g. -0.05) vs percent."""
-    has_percent = ("%" in text) or ("百分" in text)
-    if has_percent:
-        return None
+    """Bounded, deterministic fix for explicit percent vs decimal ratio values."""
+    normalized_text = normalize("NFKC", text)
+    percent_matches = re.findall(r"([+-]?\d+(?:\.\d+)?)\s*(?:%|个百分点|百分点)", normalized_text)
+    has_percent = bool(percent_matches) or ("百分" in normalized_text)
+
     changed = False
     new_steps = []
     for step in query.steps:
         step_dict = step.model_dump(mode="json")
         if step_dict.get("op") == "filter":
             field = step_dict.get("field")
-            val = step_dict.get("value")
-            if field in PERCENT_RATIO_FIELDS and isinstance(val, (int, float)):
-                token = f"{val:g}"
-                if token in text and abs(val) <= 1.0 and step_dict.get("unit") == "percent":
-                    step_dict["unit"] = "ratio"
-                    changed = True
+            value = step_dict.get("value")
+            if field in PERCENT_RATIO_FIELDS and field != "SORTINO RATIO":
+                if isinstance(value, dict) and "amount" in value:
+                    amount = value.get("amount")
+                    unit = value.get("unit")
+                    if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+                        if not has_percent and unit == "percent" and abs(amount) <= 1.0:
+                            step_dict["value"] = {"amount": amount, "unit": "ratio"}
+                            changed = True
+                        elif has_percent and unit == "ratio" and f"{amount * 100:g}" in normalized_text:
+                            step_dict["value"] = {"amount": amount * 100, "unit": "percent"}
+                            changed = True
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    if has_percent and f"{value:g}" in normalized_text:
+                        step_dict["value"] = {"amount": float(value), "unit": "percent"}
+                        changed = True
+                elif isinstance(value, str) and value.strip().endswith("%"):
+                    raw_num = value.strip()[:-1].strip()
+                    try:
+                        step_dict["value"] = {"amount": float(raw_num), "unit": "percent"}
+                        changed = True
+                    except ValueError:
+                        pass
         new_steps.append(step_dict)
+
     if not changed:
         return None
-    return StrategyQuery.model_validate({**query.model_dump(mode="json"), "steps": new_steps})     
+    return StrategyQuery.model_validate({**query.model_dump(mode="json"), "steps": new_steps}) 
 
 
 @dataclass(frozen=True)
@@ -1540,7 +1564,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                        listed_group_ids=(), validation_feedback=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
-    chinese = bool(re.search(r"[\u3400-\u9fff]", text))
+    chinese = bool(re.search(r"[㐀-鿿]", text))
 
     def ask(zh, en):
         raise ClarificationNeeded(zh if chinese else en)
@@ -2449,11 +2473,11 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                     if fixed is not None:
                         try:
                             query = validate_query_fields(fixed, fields, require_ratio_units=True)
-                        except InvalidRatioFilter:
-                            feedback = build_validation_feedback(exc, query, prior_feedback=validation_feedback, chinese=chinese)
+                        except InvalidRatioFilter as fixed_exc:
+                            feedback = build_validation_feedback(fixed_exc, fixed, prior_feedback=validation_feedback, chinese=chinese)
                             if feedback["repeat_count"] >= 2:
-                                raise ValidationLoopExhausted(str(exc)) from exc
-                            raise
+                                raise ValidationLoopExhausted(str(fixed_exc)) from fixed_exc
+                            raise fixed_exc
                     else:
                         feedback = build_validation_feedback(exc, query, prior_feedback=validation_feedback, chinese=chinese)
                         if feedback["repeat_count"] >= 2:

@@ -666,7 +666,7 @@ def register_mobile_chat(server, session_claims):
                     if isinstance(candidate, (StrategyResearchIntent, AnalysisPresetIntent)):
                         completed_analysis = candidate.model_copy(update={"view": continuation_view})
 
-                def record_retry_error(sig, *, feedback=None):
+                def record_retry_error(sig, *, feedback=None, threshold=2):
                     nonlocal last_error_sig, repeat_error_count, validation_feedback
                     if feedback is not None:
                         validation_feedback = feedback
@@ -675,7 +675,7 @@ def register_mobile_chat(server, session_claims):
                     else:
                         last_error_sig = sig
                         repeat_error_count = 1
-                    return repeat_error_count >= 2
+                    return repeat_error_count >= threshold
 
                 for remaining in range(iterations, 0, -1):
                     observed_lookup = instrument_evidence.lookup()
@@ -955,13 +955,25 @@ def register_mobile_chat(server, session_claims):
                                        "Which dataset and filters should I use for this analysis?")
                     except (InvalidDateFilter, InvalidRatioFilter) as exc:
                         sig = validation_error_signature(exc)
+                        field = getattr(exc, "field", None)
+                        code = getattr(exc, "code", None)
+                        hint = getattr(exc, "hint", None)
                         feedback = {
                             "error_type": type(exc).__name__,
+                            "field": field,
+                            "code": code,
                             "message": str(exc),
+                            "hint": hint,
                             "signature": list(sig),
                         }
-                        observations.append({"error": str(exc)})
-                        if remaining > 1 and not record_retry_error(sig, feedback=feedback):
+                        observations.append({
+                            "error": str(exc),
+                            "field": field,
+                            "code": code,
+                            "hint": hint or "Use RatioValue(amount=..., unit='percent'|'ratio') when matching explicit user units.",
+                        })
+                        threshold = 3 if isinstance(exc, InvalidRatioFilter) else 2
+                        if remaining > 1 and not record_retry_error(sig, feedback=feedback, threshold=threshold):
                             continue
                         if isinstance(exc, InvalidRatioFilter):
                             return clarify("请明确筛选阈值及其单位（百分比或小数比例）。" if chinese else
@@ -1217,7 +1229,7 @@ def register_mobile_chat(server, session_claims):
             ) from None
         except Exception as exc:
             LOG.warning("Mobile chat request failed: %s", type(exc).__name__)
-            raise HTTPException(502, "The assistant could not process this message. Try again shortly.") from None
+            raise HTTPException(502, "The assistant could not process this message.Try again shortly.") from None
 
     @server.post(PREFIX + "/cancel")
     async def cancel(request: Request, confirmation: Confirmation):
