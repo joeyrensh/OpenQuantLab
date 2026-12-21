@@ -85,9 +85,9 @@ PUBLIC_SUMMARY_LIMIT = 600
 OBSERVATION_FIELDS = {
     "get_dashboard": ("view", "as_of", "currency", "latest", "previous"),
     "get_trade_date": ("market", "offset", "as_of", "trade_date"),
-    "query_table": ("view", "table", "title", "as_of", "total", "offset", "next_offset", "rows"),
+    "query_table": ("view", "table", "title", "as_of", "total", "offset", "next_offset", "rows", "filters", "sort", "columns"),
     "query_strategy_data": ("view", "table", "as_of", "market_as_of", "holdings_as_of", "scope",
-                            "currency", "trade_date_windows", "total", "offset", "next_offset", "rows"),
+                            "currency", "trade_date_windows", "total", "offset", "next_offset", "rows", "filters", "sort", "columns"),
     "search_instruments": ("market", "query", "kind", "as_of", "total", "offset", "next_offset", "rows"),
     "list_industries": ("market", "source", "classification", "as_of"),
     "get_industry_constituents": ("market", "source", "industry", "as_of", "total", "complete"),
@@ -1258,6 +1258,19 @@ async def run_plan_round(emit, round_number, text, *args, validation_feedback=No
             sent = summary
             await emit("planning_summary", {"round": round_number, "text": sent})
 
+    def describe_actions(actions):
+        parts = []
+        for action in actions[:3]:
+            name = getattr(action, "name", None) or getattr(action, "intent", "action")
+            details = []
+            for attr in ("view", "table", "symbol", "market", "query"):
+                val = getattr(action, attr, None)
+                if val:
+                    details.append(f"{attr}={val}")
+            parts.append(f"{name}({', '.join(details)})" if details else str(name))
+        joined = "、".join(parts) if chinese else ", ".join(parts)
+        return (f"本轮执行：{joined}。" if chinese else f"Planned actions: {joined}.")
+
     if validation_feedback:
         err_msg = validation_feedback.get("message") or "校验未通过"
         update(
@@ -1284,11 +1297,14 @@ async def run_plan_round(emit, round_number, text, *args, validation_feedback=No
                 update("正在核对行业查询范围。" if chinese else "Checking the scope of the industry lookup.")
         elif complete_sentence(plan.public_summary):
             update(plan.public_summary)
+        elif plan.actions:
+            update(describe_actions(plan.actions))
+        elif plan.outcome == "clarify":
+            update("需要补充信息才能继续。" if chinese else "More information is needed to continue.")
+        elif plan.reply:
+            update("已整理本轮说明，无需提交新动作。" if chinese else "Prepared response with no additional action.")
         elif summary or plan.public_summary:
-            if plan.outcome == "clarify":
-                update("需要补充信息才能继续。" if chinese else "More information is needed to continue.")
-            else:
-                update("已生成本轮规划。" if chinese else "The plan for this round is ready.")
+            update("未生成可执行动作。" if chinese else "No executable action was produced.")
         await flush()
         return plan
     except Exception:
