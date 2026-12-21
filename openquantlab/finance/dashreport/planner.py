@@ -34,7 +34,7 @@ from finance.utility.llm_client import (
     LLMOutputLimitError, LLMResponseError, configure_structured_output, get_llm_settings, request_llm,
 )
 from finance.utility.strategy_query import (
-    ANALYSIS_SCOPE_PAGE_SIZE, RATIO_FIELDS,
+    ANALYSIS_SCOPE_PAGE_SIZE, PERCENT_RATIO_FIELDS, RATIO_FIELDS,
     FilterStep, IndustryMembersStep, InvalidDateFilter, InvalidRatioFilter,
     QueryStep, StrategyQuery, StrategyTable, StrategyView, TableStep, UnknownQueryField,
     query_field_catalog, validate_query_fields,
@@ -860,7 +860,7 @@ def analysis_scope_summary(query, result, chinese):
                 value = step["value"]
                 if isinstance(value, dict) and "amount" in value:
                     value = f"{value['amount']:g}{'%' if value['unit'] == 'percent' else ''}"
-                elif step["field"] in RATIO_FIELDS and type(value) in (int, float):
+                elif step["field"] in PERCENT_RATIO_FIELDS and type(value) in (int, float):
                     value = f"{value * 100:g}%"
                 elif isinstance(value, list):
                     value = ", ".join(str(item) for item in value)

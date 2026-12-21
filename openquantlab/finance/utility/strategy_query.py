@@ -18,11 +18,13 @@ DATE_FIELDS = {
     "CLOSE DATE": "Position closing date (YYYY-MM-DD). Supports recent_trade_days, date_month, and date comparisons.",
 }
 RATIO_FIELDS = {
-    "MAX DD": "Maximum drawdown (最大回撤), stored as a signed ratio of zero or less",
+    "MAX DD": "Maximum drawdown (最大回撤), stored as a signed ratio of zero or less; keep explicit negative thresholds and operators literal",
     "PNL RATIO": "Strategy profit or loss rate (策略盈亏比率)",
+    "SORTINO RATIO": "Sortino ratio (索提诺比率), return relative to downside risk; a unitless ratio that may be positive or negative",
     "WIN RATE": "Winning trades divided by all trades (胜率), from 0 to 1",
     "TOTAL PNL RATIO": "Total strategy profit or loss rate (总盈亏比率)",
 }
+PERCENT_RATIO_FIELDS = frozenset(RATIO_FIELDS) - {"SORTINO RATIO"}
 
 
 class QueryModel(BaseModel):
@@ -153,8 +155,14 @@ def query_field_catalog():
 
     descriptions = {
         **DATE_FIELDS,
-        **{name: f"{description}. Values are decimal ratios; use percent or ratio units for literal filters."
-           for name, description in RATIO_FIELDS.items()},
+        **{
+            name: (
+                f"{description}. Use ratio units, not percent, for literal filters."
+                if name == "SORTINO RATIO"
+                else f"{description}. Values are decimal ratios; use percent or ratio units for literal filters."
+            )
+            for name, description in RATIO_FIELDS.items()
+        },
         "IDX": "Existing zero-based display rank on this strategy table",
         "IND": "Industry name",
         "SYMBOL": "Canonical stock or ETF symbol",
@@ -223,6 +231,8 @@ def _normalize_ratio_filter(step, *, require_ratio_units):
         if isinstance(value, RatioValue):
             if not ratio_field:
                 raise InvalidRatioFilter(f"{step.field} does not take percent or ratio filter units.")
+            if step.field == "SORTINO RATIO" and value.unit != "ratio":
+                raise InvalidRatioFilter("Use ratio units, not percent, for SORTINO RATIO.")
             amount = float(Decimal(str(value.amount)).scaleb(-2)) if value.unit == "percent" else value.amount
             normalized.append(amount)
         else:

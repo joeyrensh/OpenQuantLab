@@ -174,6 +174,93 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
             await chat.resolve_plan(plan(action), AsyncMock(), CATALOG, role="admin",
                                     text="A股主策略行业按胜率排名，取第一", repair_field=AsyncMock())
 
+    async def test_max_drawdown_filters_keep_signed_threshold_semantics(self):
+        cases = (
+            ("A股主策略 ETF 持仓中最大回撤小于 -5%", "lt"),
+            ("A股主策略 ETF 持仓中回撤幅度不超过 5%", "gte"),
+        )
+        for text, operator in cases:
+            with self.subTest(text=text):
+                action = {
+                    "intent": "composed_query",
+                    "view": "cn",
+                    "page_reference": "A股主策略",
+                    "steps": [
+                        {"op": "table", "table": "cn_etf", "view": None},
+                        {
+                            "op": "filter",
+                            "field": "MAX DD",
+                            "operator": operator,
+                            "value": {"amount": -5, "unit": "percent"},
+                        },
+                    ],
+                    "limit": 10,
+                }
+                calls = await chat.resolve_plan(
+                    plan(action), AsyncMock(), CATALOG, role="admin", text=text,
+                    repair_field=AsyncMock(),
+                )
+
+                query = calls[0].arguments["query"]
+                self.assertEqual(query["steps"][1]["operator"], operator)
+                self.assertEqual(query["steps"][1]["value"], -0.05)
+
+    async def test_sortino_filters_require_and_preserve_unitless_ratio_values(self):
+        action = {
+            "intent": "composed_query",
+            "view": "us_dynamic",
+            "page_reference": "美股动态持仓",
+            "steps": [
+                {"op": "table", "table": "detail", "view": None},
+                {
+                    "op": "filter",
+                    "field": "SORTINO RATIO",
+                    "operator": "gt",
+                    "value": {"amount": -1.5, "unit": "ratio"},
+                },
+            ],
+            "limit": 10,
+        }
+        calls = await chat.resolve_plan(
+            plan(action), AsyncMock(), CATALOG, role="admin",
+            text="筛选美股动态持仓中 Sortino Ratio 大于 -1.5",
+            repair_field=AsyncMock(),
+        )
+        self.assertEqual(calls[0].arguments["query"]["steps"][1]["value"], -1.5)
+
+        action["steps"][1]["value"] = {"amount": 1.5, "unit": "percent"}
+        with self.assertRaisesRegex(planner.InvalidRatioFilter, "SORTINO RATIO"):
+            await chat.resolve_plan(
+                plan(action), AsyncMock(), CATALOG, role="admin",
+                text="筛选美股动态持仓中 Sortino Ratio 大于 1.5%",
+                repair_field=AsyncMock(),
+            )
+
+        summary = planner.analysis_scope_summary(
+            chat.StrategyQuery.model_validate(calls[0].arguments["query"]),
+            {},
+            chinese=False,
+        )
+        self.assertIn("SORTINO RATIO > -1.5", summary)
+        self.assertNotIn("%", summary)
+
+    def test_signed_max_drawdown_filters_select_different_sides_of_the_threshold(self):
+        frame = pd.DataFrame({
+            "SYMBOL": ["ETF1", "ETF2", "ETF3"],
+            "MAX DD": [-0.01, -0.05, -0.08],
+        })
+        cases = (
+            ("lt", ["ETF3"]),
+            ("gte", ["ETF1", "ETF2"]),
+        )
+        for operator, expected in cases:
+            with self.subTest(operator=operator):
+                filtered = _filter(
+                    frame,
+                    FilterStep(op="filter", field="MAX DD", operator=operator, value=-0.05),
+                    -0.05,
+                )
+                self.assertEqual(filtered["SYMBOL"].tolist(), expected)
 
     def test_whole_page_scope_review_needs_a_verbatim_reference(self):
         turns = ("对上述列表执行第一项分析",)
