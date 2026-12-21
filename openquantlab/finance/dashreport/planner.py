@@ -489,11 +489,12 @@ async def run_tool_round(emit, round_number, chinese, messages, tools, *, settin
     llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
     turn = await asyncio.to_thread(request_tool_turn, llm_settings, messages, tools)
     if emit:
-        summary = (turn.reasoning_summary or "").strip()[:PUBLIC_SUMMARY_LIMIT]
-        if not summary and turn.tool_calls:
+        if turn.tool_calls:
             summary = _describe_tool_calls(turn.tool_calls, chinese)
-        elif not summary and turn.text:
+        elif turn.text:
             summary = "已整理回复。" if chinese else "Prepared response."
+        else:
+            summary = ""
         if summary:
             await emit("planning_summary", {"round": round_number, "text": summary})
     return turn

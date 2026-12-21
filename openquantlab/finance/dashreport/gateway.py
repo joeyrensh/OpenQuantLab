@@ -494,6 +494,7 @@ def register_mobile_chat(server, session_claims):
                         )
                     else:
                         conversation.clarification = Clarification(text, question)
+                    conversation.record_turn(text, f"[Asked clarification] {question}")
                     return {"reply": question, "clarification": True,
                             **instrument_evidence.response_fields()}
 
@@ -684,12 +685,25 @@ def register_mobile_chat(server, session_claims):
                     }
 
                 chat_messages = [{"role": "system", "content": build_system_prompt(build_runtime_context())}]
-                for prior in message.history[-6:]:
-                    if prior and prior.strip():
-                        chat_messages.append({"role": "user", "content": prior[:1500]})
-                if message.last_clarification:
-                    chat_messages.append({"role": "assistant", "content": message.last_clarification[:600]})
+                if conversation.turns:
+                    for past in conversation.turns[-6:]:
+                        chat_messages.append({"role": "user", "content": past["user"]})
+                        chat_messages.append({"role": "assistant", "content": past["assistant"]})
+                elif message.history:
+                    # Pair legacy client-only history entries with explicit completion markers
+                    # so the model never mistakes earlier turns for unexecuted requests.
+                    priors = [p[:1500] for p in message.history[-6:] if p and p.strip()]
+                    for idx, prior in enumerate(priors):
+                        chat_messages.append({"role": "user", "content": prior})
+                        is_last = idx == len(priors) - 1
+                        assistant_note = (
+                            message.last_clarification[:600]
+                            if is_last and message.last_clarification
+                            else "[Completed in an earlier turn; do not re-run.]"
+                        )
+                        chat_messages.append({"role": "assistant", "content": assistant_note})
                 chat_messages.append({"role": "user", "content": text})
+                executed_tool_names = []
 
                 for remaining in range(iterations, 0, -1):
                     round_number = iterations - remaining + 1
@@ -715,6 +729,8 @@ def register_mobile_chat(server, session_claims):
                         if industry_groups and not reply:
                             count = sum(len(g.get("rows") or ()) for g in industry_groups)
                             reply = f"已查到 {count} 只成分股。" if chinese else f"Found {count} constituents."
+                        tools_tag = f"[Completed tools: {', '.join(executed_tool_names)}] " if executed_tool_names else ""
+                        conversation.record_turn(text, f"{tools_tag}{reply or 'Displayed requested results.'}")
                         return {
                             "reply": reply,
                             "results": collected_outputs,
@@ -759,6 +775,7 @@ def register_mobile_chat(server, session_claims):
                         if write_call.name == "run_cron_task" and raw_args.pop("dry_run", False) is True:
                             data, _ = await preview_cron(call, raw_args)
                             conversation.clarification = None
+                            conversation.record_turn(text, f"[Previewed cron task {raw_args.get('name')}] {turn.text[:300]}")
                             return {"reply": turn.text[:600], "results": [*collected_outputs, {"tool": "cron_preview", "data": data}]}
 
                         try:
@@ -817,6 +834,9 @@ def register_mobile_chat(server, session_claims):
                             uuid4().hex, canonical_action, normalized_args, now + 300, card_data, message.theme,
                         )
                         conversation.clarification = None
+                        conversation.record_turn(
+                            text, f"[Prepared confirmation card for {write_call.name}] {turn.text[:300]}",
+                        )
                         return {
                             "reply": turn.text[:600],
                             "confirmation": item.confirmation(),
@@ -859,6 +879,7 @@ def register_mobile_chat(server, session_claims):
                                 "content": {"error": str(exc.detail)[:320]},
                             })
                         else:
+                            executed_tool_names.append(tc.name)
                             chat_messages.append({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
@@ -882,6 +903,9 @@ def register_mobile_chat(server, session_claims):
                     )
                     if only_watches:
                         conversation.clarification = None
+                        conversation.record_turn(
+                            text, f"[Started live watch: {', '.join(executed_tool_names)}] {turn.text[:300]}",
+                        )
                         return {
                             "reply": turn.text[:600],
                             "results": collected_outputs,
@@ -892,6 +916,7 @@ def register_mobile_chat(server, session_claims):
 
                 if collected_outputs or collected_watches or collected_scheduled_watches or streamed_charts:
                     conversation.clarification = None
+                    conversation.record_turn(text, f"[Completed tools: {', '.join(executed_tool_names)}]")
                     return {
                         "reply": "",
                         "results": collected_outputs,

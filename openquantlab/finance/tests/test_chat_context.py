@@ -565,3 +565,43 @@ class ConversationContextTest(TestCase):
         other = self.message("对刚才的列表执行预设分析", conversation_id="d" * 32, tab_scoped=True)
         self.assertTrue(other.get("clarification"))
 
+    def test_prior_history_turns_are_paired_with_assistant_completions_never_bare_user_backlog(self):
+        captured_messages = []
+
+        def capture_round(_emit, round_num, _zh, messages, _tools, **kwargs):
+            captured_messages.append([dict(m) for m in messages])
+            if round_num == 1:
+                return turn(("query_table", {"view": "cn_dynamic", "table": "detail"}))
+            return turn(text="已展示 A 股动态持仓。")
+
+        # Case 1: Legacy client sends `history` before server `turns` exist
+        self.planner.side_effect = capture_round
+        self.message(
+            "A股动态持仓中，近10日开仓的股票",
+            conversation_id=CONVERSATION,
+            tab_scoped=True,
+            history=["查A股主策略持仓", "查看A股调度日志"],
+        )
+        first_round = captured_messages[0]
+        roles = [m["role"] for m in first_round]
+        self.assertEqual(roles, ["system", "user", "assistant", "user", "assistant", "user"])
+        self.assertEqual(first_round[-1]["content"], "A股动态持仓中，近10日开仓的股票")
+
+        # Case 2: Subsequent turn uses server-recorded completed turns paired with tool completion tags
+        captured_messages.clear()
+        def capture_second(_emit, _round_num, _zh, messages, _tools, **kwargs):
+            captured_messages.append([dict(m) for m in messages])
+            return turn(text="收到。")
+
+        self.planner.side_effect = capture_second
+        self.message(
+            "谢谢",
+            conversation_id=CONVERSATION,
+            tab_scoped=True,
+            history=["查A股主策略持仓", "查看A股调度日志", "A股动态持仓中，近10日开仓的股票"],
+        )
+        next_round = captured_messages[0]
+        self.assertEqual([m["role"] for m in next_round], ["system", "user", "assistant", "user"])
+        self.assertIn("Completed tools: query_table", next_round[2]["content"])
+        self.assertEqual(next_round[-1]["content"], "谢谢")
+

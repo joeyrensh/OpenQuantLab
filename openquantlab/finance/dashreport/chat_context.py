@@ -117,8 +117,17 @@ class Conversation:
     instrument_set: InstrumentSet | None = None
     industry_catalogs: dict[tuple[str, str], dict] = field(default_factory=dict)
     listed_group_ids: tuple[str, ...] = ()
+    turns: list[dict[str, str]] = field(default_factory=list)
     last_activity: float = field(default_factory=monotonic)
     max_stock_lists: int = MAX_STOCK_LISTS
+
+    def record_turn(self, user_text: str, assistant_summary: str, *, max_turns: int = 6):
+        self.turns.append({
+            "user": str(user_text or "")[:1500],
+            "assistant": str(assistant_summary or "Completed.")[:600],
+        })
+        if len(self.turns) > max_turns:
+            self.turns = self.turns[-max_turns:]
 
     def artifacts(self):
         group_map = {artifact_id: idx for idx, artifact_id in enumerate(self.listed_group_ids, 1)}
@@ -393,6 +402,7 @@ class ConversationStore:
                 for key, value in state.industry_catalogs.items()
             ],
             "listed_group_ids": state.listed_group_ids,
+            "turns": state.turns[-6:],
         }
 
     @staticmethod
@@ -445,6 +455,11 @@ class ConversationStore:
                     for item in payload.get("industry_catalogs", [])
                 },
                 listed_group_ids=tuple(payload.get("listed_group_ids", ())),
+                turns=[
+                    {"user": str(t["user"])[:1500], "assistant": str(t["assistant"])[:600]}
+                    for t in payload.get("turns", [])
+                    if isinstance(t, dict) and isinstance(t.get("user"), str) and isinstance(t.get("assistant"), str)
+                ][-6:],
             )
         except Exception as exc:
             LOG.warning("Discarding invalid mobile chat context payload: %s", type(exc).__name__)
