@@ -49,7 +49,7 @@ from finance.dashreport.planner import (
     complete_sentence, conversation_limit, industry_market, industry_read_summary,
     industry_scope_prompts, instrument_group_label, mentions, planner_observation,
     repair_query_field, resolve_plan, run_plan_round, session_idle_limit, setting_paths,
-    stock_list_limit, validate_context_list_query, whole_page_requested,
+    stock_list_limit, validate_context_list_query, whole_page_requested, ValidationLoopExhausted, validation_error_signature,
 )
 from finance.dashreport.planner import _view_schedule_task
 from finance.dashreport import guardrails
