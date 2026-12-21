@@ -12,6 +12,7 @@ import pandas as pd
 import numpy as np
 import hashlib
 import os
+from finance.dashreport.table_presentation import TABLE_COLUMN_LABELS, TABLE_HIDDEN_COLUMNS, TABLE_PINNED_COLUMNS
 from finance.utility.toolkit import ToolKit
 from finance import FINANCE_ROOT
 
@@ -523,7 +524,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
         "STRATEGY CNT",
         "STRATEGY",
     ]
-    has_all_required_cols = all(col in df.columns for col in required_cols)
+    score_holdings = table_name == "detail" and all(col in df.columns for col in required_cols)
     if market in ("us", "us_special", "us_dynamic"):
         trade_date_l5 = get_us_specific_trade_date(4)
     elif market in ("cn", "cn_dynamic"):
@@ -533,10 +534,9 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
     # 如果有IND列，先生成辅助列
     if "ERP" in df.columns:
         df["ERP"] = pd.to_numeric(df["ERP"], errors="coerce")
-        df["ERP"] = df["ERP"].fillna(-99999)
 
     tooltip_data = []
-    if has_all_required_cols:
+    if score_holdings:
         column_map_default = {
             "symbol": "SYMBOL",
             "name": "NAME",
@@ -629,7 +629,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
     highlight_cols = ["SYMBOL", "NAME"]
 
     if (
-        has_all_required_cols
+        score_holdings
         and selected_symbols
         and market in ("us", "cn", "us_special")
     ):
@@ -655,53 +655,9 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             ]
         )
 
-    HEADER_NAME_MAP = {
-        # --- 基础标识 & 分类 ---
-        "IDX": "Idx",
-        "SYMBOL": "Symbol",
-        "NAME": "Name",
-        "IND": "Industry",
-        "INDUSTRY": "Industry",
-        "STRATEGY": "Strat",
-        "STRATEGY CNT": "Strat Count",
-        # --- 价格 & 资产价值 ---
-        "TOTAL VALUE": "Mkt Cap",
-        "BASE": "Cost",
-        "PRICE": "Cost",
-        "ADJBASE": "Last",
-        "OPEN": "Open Pos",
-        "L5 OPEN": "5d Opens",
-        "L5 CLOSE": "5d Closes",
-        "TYPE": "Type",
-        "VOLUME": "Volume",
-        # --- 估值 & 风险指标 ---
-        "PE": "P/E",
-        "ERP": "ERP",
-        "SHARPE RATIO": "Sharpe",
-        "SORTINO RATIO": "Sortino",
-        "MAX DD": "Max DD (%)",
-        # --- 收益 & 盈亏指标 ---
-        "PNL": "Pnl",
-        "PROFIT": "Pnl",
-        "PNL RATIO": "Pnl (%)",
-        "TOTAL PNL RATIO": "Cum Pnl (%)",
-        "DAILY RETURN": "1d Ret (%)",
-        "PROFIT TREND": "Trend",
-        # --- 交易统计 & 胜率 ---
-        "WIN RATE": "Win Rate (%)",
-        "LRATIO": "Ind Ratio (%)",
-        "AVG TRANS": "Trades",
-        "AVG DAYS": "Hold Days",
-        "HIS DAYS": "Hist Days",
-        # --- 日期 ---
-        "DATE": "Date",
-        "OPEN DATE": "Open Date",
-        "CLOSE DATE": "Close Date",
-    }
-
     columns = [
         {
-            "name": HEADER_NAME_MAP.get(col, col),
+            "name": TABLE_COLUMN_LABELS.get(col, col),
             "id": col,
             "type": (
                 "numeric"
@@ -739,11 +695,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             ),
         }
         for col in df.columns
-        if col
-        not in [
-            "DAILY RETURN",
-            "STRATEGY CNT",
-        ]
+        if col not in TABLE_HIDDEN_COLUMNS
     ]
     # Keep case-insensitive text search at table level, but use case-sensitive
     # filtering for numeric columns so relational operators compare numbers.
@@ -762,7 +714,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
     # These columns are used above for scoring but are not displayed or needed
     # by table callbacks, so keep them out of the DataTable row payload.
     payload_excluded_cols = [
-        col for col in ("DAILY RETURN", "STRATEGY CNT") if col in df.columns
+        col for col in df.columns if col in TABLE_HIDDEN_COLUMNS
     ]
     data = df.drop(columns=payload_excluded_cols).to_dict("records")
 
@@ -779,6 +731,9 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
 
     for row in data:
         for key in list(row.keys()):
+            if pd.api.types.is_scalar(row[key]) and pd.isna(row[key]):
+                row[key] = None
+                continue
             if key.endswith("_o"):
                 continue  # 跳过副本列
 
@@ -1022,13 +977,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             )
         )
 
-    mobile_pinned_column = {
-        "category": "IND",
-        "detail": "NAME",
-        "cn_etf": "NAME",
-        "detail_short": "NAME",
-        "trade": "NAME",
-    }.get(table_name)
+    mobile_pinned_column = TABLE_PINNED_COLUMNS.get(table_name)
 
     table_id = {
         "type": "auto-table",

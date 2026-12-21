@@ -102,7 +102,7 @@
     },
     "schedule_settings": {
         "cn_stock_cron": "20 15 * * *",
-        "us_stock_cron": "30 06 * * *",
+        "us_stock_cron": "20 06 * * *",
         "cn_proxy_cron": "5 7 * * *",
         "oversea_proxy_cron": "0 8 * * *",
         "cn_actions_cron": "0 6 * * 0",

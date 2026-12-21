@@ -3168,6 +3168,8 @@ class ChartBuilder:
         symbol=None,
         theme="light",
         client_width=1440,
+        *,
+        stock_valuation=None,
     ):
         """
         绘制K线图（含成交量和买卖点）
@@ -3180,6 +3182,7 @@ class ChartBuilder:
             symbol: str, 股票代码（仅用于图例名称）
             theme: str, 'light' 或 'dark'
             client_width: int, 客户端宽度
+            stock_valuation: 市值和 PE 的回测日期快照
 
         Returns:
             plotly.graph_objects.Figure
@@ -3332,6 +3335,11 @@ class ChartBuilder:
         legend_name = (
             f"<b>{symbol}</b> ({name} / <i>{industry}</i>)" if name else symbol
         )
+        if stock_valuation is None:
+            total_value = next((t["total_value"] for t in reversed(trades) if t.get("total_value")), None)
+            pe = next((t["pe"] for t in reversed(trades) if t.get("pe")), None)
+        else:
+            total_value, pe = stock_valuation.get("total_value"), stock_valuation.get("pe")
         trades = [
             t for t in trades if pd.to_datetime(t["date"]) >= df["datetime"].min()
         ]
@@ -3389,18 +3397,15 @@ class ChartBuilder:
         # 当 close >= open 时取 long 颜色，否则取 short 颜色
         colors = np.where(df["close"] >= df["open"], cfg["long"], cfg["short"])
         # 安全获取并格式化数值（纯文本格式）
-        total_value = next(
-            (t["total_value"] for t in reversed(trades) if t.get("total_value")), None
-        )
-        pe = next((t["pe"] for t in reversed(trades) if t.get("pe")), None)
-
         val_str = (
             f"{total_value:.0f}"
             if isinstance(total_value, (int, float))
             else (total_value or "-")
         )
         pe_str = f"{pe:.0f}" if isinstance(pe, (int, float)) else (pe or "-")
-        legend_name_volume = f"(Cap: {val_str} | PE: {pe_str})" if name else symbol
+        legend_name_volume = (
+            f"(Cap: {val_str} | PE: {pe_str})" if name or stock_valuation is not None else symbol
+        )
 
         fig.add_trace(
             go.Bar(

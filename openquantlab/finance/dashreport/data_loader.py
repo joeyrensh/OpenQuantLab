@@ -10,6 +10,9 @@ from finance import FINANCE_ROOT
 from finance.utility.toolkit import ToolKit
 
 
+ETF_EXCLUDED_COLUMNS = frozenset({"IND", "PE", "ERP"})
+
+
 class ReportDataLoader:
     """
     Dash 报告页面数据统一加载器（mtime-aware LRU）
@@ -70,7 +73,6 @@ class ReportDataLoader:
             "SHARPE RATIO",
             "SORTINO RATIO",
             "MAX DD",
-            "STRATEGY CNT",
             "DAILY RETURN",
             "OPEN DATE",
             "BASE",
@@ -81,6 +83,7 @@ class ReportDataLoader:
             "AVG DAYS",
             "WIN RATE",
             "TOTAL PNL RATIO",
+            "STRATEGY CNT",
             "STRATEGY",
         ],
         "formats": {
@@ -99,6 +102,7 @@ class ReportDataLoader:
             "SHARPE RATIO": ("float",),
             "SORTINO RATIO": ("float",),
             "MAX DD": ("ratio",),
+            "STRATEGY CNT": ("int",),
         },
     }
 
@@ -133,34 +137,14 @@ class ReportDataLoader:
     }
 
     CNETF_SCHEMA = {
-        "columns": [
-            "IDX",
-            "SYMBOL",
-            "NAME",
-            "TOTAL VALUE",
-            "OPEN DATE",
-            "BASE",
-            "ADJBASE",
-            "PNL",
-            "PNL RATIO",
-            "AVG TRANS",
-            "AVG DAYS",
-            "WIN RATE",
-            "TOTAL PNL RATIO",
-            "STRATEGY",
-        ],
-        "formats": {
-            "BASE": ("float",),
-            "ADJBASE": ("float",),
-            "PNL": ("int", "format"),
-            "AVG TRANS": ("int",),
-            "AVG DAYS": ("float",),
-            "PNL RATIO": ("ratio", "format"),
-            "WIN RATE": ("ratio", "format"),
-            "TOTAL PNL RATIO": ("ratio", "format"),
-            "OPEN DATE": ("date", "format"),
-            "TOTAL VALUE": ("float",),
-        },
+        "columns": [column for column in DETAIL_SCHEMA["columns"] if column not in ETF_EXCLUDED_COLUMNS],
+        "formats": {column: spec for column, spec in DETAIL_SCHEMA["formats"].items()
+                    if column not in ETF_EXCLUDED_COLUMNS},
+    }
+
+    TABLE_SCHEMAS = {
+        "category": CATEGORY_SCHEMA, "detail": DETAIL_SCHEMA,
+        "detail_short": DETAIL_SHORT_SCHEMA, "cn_etf": CNETF_SCHEMA,
     }
 
     @staticmethod
@@ -171,16 +155,7 @@ class ReportDataLoader:
         - 列裁剪 / 顺序
         - 返回 df + columns + formats
         """
-        if df.empty:
-            return {
-                "df": df,
-                "columns": schema["columns"],
-                "formats": schema["formats"],
-            }
-
-        df["IDX"] = df.index
-
-        df = df[schema["columns"]]
+        df = df.assign(IDX=df.index).reindex(columns=schema["columns"])
 
         return {
             "df": df,
@@ -476,7 +451,7 @@ class ReportDataLoader:
 
         df = pd.read_csv(
             path,
-            usecols=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16],
+            usecols=lambda column: column != "IDX" and column in ReportDataLoader.CATEGORY_SCHEMA["columns"],
             dtype={
                 "IND": "string",
                 "OPEN": "int64",
@@ -501,16 +476,17 @@ class ReportDataLoader:
 
     @staticmethod
     def _load_detail(prefix: str) -> Dict[str, object]:
-        path = ReportDataLoader.DATA_PATH / f"{prefix}_stockdetail.csv"
+        return ReportDataLoader._load_holdings(f"{prefix}_stockdetail.csv", ReportDataLoader.DETAIL_SCHEMA)
+
+    @staticmethod
+    def _load_holdings(filename: str, schema: dict) -> Dict[str, object]:
+        path = ReportDataLoader.DATA_PATH / filename
         if not path.exists():
-            return ReportDataLoader._apply_schema(
-                pd.DataFrame(),
-                ReportDataLoader.DETAIL_SCHEMA,
-            )
+            return ReportDataLoader._apply_schema(pd.DataFrame(), schema)
 
         df = pd.read_csv(
             path,
-            usecols=range(1, 22),
+            usecols=lambda column: column != "IDX" and column in schema["columns"],
             dtype={
                 "SYMBOL": "string",
                 "IND": "string",
@@ -536,10 +512,7 @@ class ReportDataLoader:
             },
         )
 
-        return ReportDataLoader._apply_schema(
-            df,
-            ReportDataLoader.DETAIL_SCHEMA,
-        )
+        return ReportDataLoader._apply_schema(df, schema)
 
     @staticmethod
     def _load_detail_short(prefix: str) -> Dict[str, object]:
@@ -552,7 +525,7 @@ class ReportDataLoader:
 
         df = pd.read_csv(
             path,
-            usecols=range(1, 15),
+            usecols=lambda column: column != "IDX" and column in ReportDataLoader.DETAIL_SHORT_SCHEMA["columns"],
             dtype={
                 "SYMBOL": "string",
                 "IND": "string",
@@ -578,34 +551,4 @@ class ReportDataLoader:
 
     @staticmethod
     def _load_cnetf(prefix: str) -> Dict[str, object]:
-        path = ReportDataLoader.DATA_PATH / f"{prefix}etf.csv"
-        if not path.exists():
-            return ReportDataLoader._apply_schema(
-                pd.DataFrame(),
-                ReportDataLoader.CNETF_SCHEMA,
-            )
-
-        df = pd.read_csv(
-            path,
-            usecols=range(1, 14),
-            dtype={
-                "SYMBOL": str,
-                "NAME": str,
-                "TOTAL VALUE": float,
-                "OPEN DATE": str,
-                "BASE": float,
-                "ADJBASE": float,
-                "PNL": float,
-                "PNL RATIO": float,
-                "AVG TRANS": float,
-                "AVG DAYS": float,
-                "WIN RATE": float,
-                "TOTAL PNL RATIO": float,
-                "STRATEGY": str,
-            },
-        )
-
-        return ReportDataLoader._apply_schema(
-            df,
-            ReportDataLoader.CNETF_SCHEMA,
-        )
+        return ReportDataLoader._load_holdings(f"{prefix}etf.csv", ReportDataLoader.CNETF_SCHEMA)

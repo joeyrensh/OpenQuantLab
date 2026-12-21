@@ -133,6 +133,9 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
 .query-table tbody tr { --row-surface: var(--surface); }
 .query-table tbody tr:nth-child(even) { --row-surface: var(--background); }
 .query-table td { background: var(--row-surface); }
+.strategy-query-table .pinned-column { position: sticky; left: 0; box-shadow: 1px 0 var(--line); }
+.strategy-query-table td.pinned-column { z-index: 1; }
+.strategy-query-table th.pinned-column { z-index: 3; }
 .query-table tbody tr:last-child td { border-bottom: 0; }
 .query-table td { white-space: nowrap; }
 .query-table .numeric { text-align: right; white-space: nowrap; font-family: var(--font-family-number); font-variant-numeric: tabular-nums; }
@@ -354,9 +357,9 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   .message .query-table { max-height: 20rem; }
   .query-table :is(td, th) { padding: .28rem .45rem; }
   .query-table td.instrument-name { min-width: 7.5rem; max-width: 9rem; white-space: normal; overflow-wrap: anywhere; }
-  .query-table :is(td, th):first-child { position: sticky; left: 0; box-shadow: 1px 0 var(--line); }
-  .query-table td:first-child { z-index: 1; }
-  .query-table th:first-child { z-index: 3; }
+  .query-table:not(.strategy-query-table) :is(td, th):first-child { position: sticky; left: 0; box-shadow: 1px 0 var(--line); }
+  .query-table:not(.strategy-query-table) td:first-child { z-index: 1; }
+  .query-table:not(.strategy-query-table) th:first-child { z-index: 3; }
 
   .task-activity-scroll ul, .task-reasoning :is(p, .planning-summary-preview) { font-size: .8rem; }
   .task-reasoning h3, .planning-summary > summary { font-size: .8125rem; }

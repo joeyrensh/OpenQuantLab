@@ -173,10 +173,8 @@ def query_field_catalog():
         "PROFIT": "Industry strategy profit or loss amount",
         "COUNT": "Number of rows from a count step, after prior filters and limits",
     }
-    schemas = {"category": ReportDataLoader.CATEGORY_SCHEMA, "detail": ReportDataLoader.DETAIL_SCHEMA,
-               "detail_short": ReportDataLoader.DETAIL_SHORT_SCHEMA, "cn_etf": ReportDataLoader.CNETF_SCHEMA}
     fields = {name: [field for field in schema["columns"] if field not in PRESENTATION_FIELDS]
-              for name, schema in schemas.items()}
+              for name, schema in ReportDataLoader.TABLE_SCHEMAS.items()}
     fields["industry_members"] = ["SYMBOL", "NAME", "IND", "CLOSE", "MARKET CAP", "PE", "HELD", "STRATEGY VALUE", *(
         field for field in fields["detail"] if field not in {"IDX", "SYMBOL", "NAME", "IND", "PE", "TOTAL VALUE"}
     )]
@@ -447,7 +445,8 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
         frame = data["df"]
         if frame.empty:
             frame = frame.reindex(columns=data["columns"])
-        cleaned = frame.drop(columns=list(PRESENTATION_FIELDS), errors="ignore").copy()
+        # Trend sparklines stay in category results for display, outside the queryable schema.
+        cleaned = frame.drop(columns=["DAILY RETURN"], errors="ignore").copy()
         if "IND" in cleaned:
             cleaned["IND"] = cleaned["IND"].map(_industry_name, na_action="ignore")
         if "SYMBOL" in cleaned:

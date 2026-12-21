@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.chat_state import ChatState
+from finance.dashreport.table_presentation import strategy_table_presentation
 from finance.dashreport.chat_context import (
     Clarification, ConversationStore, InstrumentSet, market_answer,
 )
@@ -344,7 +345,9 @@ def register_mobile_chat(server, session_claims):
     @server.get(PREFIX + "/session")
     async def whoami(request: Request):
         role, owner = authorize(request)
-        return JSONResponse({"role": role, "identity": owner}, headers={"Cache-Control": "no-store"})
+        return JSONResponse({
+            "role": role, "identity": owner, "table_presentation": strategy_table_presentation(),
+        }, headers={"Cache-Control": "no-store"})
 
     def pending_for(owner):
         item = pending.get(owner)

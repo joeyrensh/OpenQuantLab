@@ -1572,7 +1572,6 @@ class StockProposal:
             "low",
             "volume",
             "total_value",
-            "pe",
             "date",
         ]
         spark_latest_stock_info = spark.read.csv(
@@ -1736,7 +1735,10 @@ class StockProposal:
             )
             SELECT t1.symbol
                 , t1.name
-                , ROUND(t1.total_value / 100000000, 1) AS total_value            
+                , ROUND(t1.total_value / 100000000, 1) AS total_value
+                , t3.sharpe_ratio
+                , t3.sortino_ratio
+                , t3.max_drawdown
                 , t1.buy_date
                 , t1.price
                 , t1.adjbase
@@ -1746,6 +1748,7 @@ class StockProposal:
                 , COALESCE(t2.his_days, 0) / t2.his_trade_cnt AS avg_days
                 , (t1.pos_cnt + COALESCE(t2.pos_cnt,0)) / ( COALESCE(t2.pos_cnt,0) + COALESCE(t2.neg_cnt,0) + t1.pos_cnt + t1.neg_cnt) AS win_rate
                 , (COALESCE(t2.his_pnl,0) + (t1.adjbase - t1.price) * t1.size) / (COALESCE(t2.his_base_price,0) + t1.price * t1.size) AS total_pnl_ratio
+                , t3.strategy_cnt
                 , COALESCE(t3.strategy, t2.buy_strategy) AS buy_strategy
             FROM (
                 SELECT symbol
@@ -1811,6 +1814,10 @@ class StockProposal:
                 "total_pnl_ratio": "TOTAL PNL RATIO",
                 "name": "NAME",
                 "total_value": "TOTAL VALUE",
+                "sharpe_ratio": "SHARPE RATIO",
+                "sortino_ratio": "SORTINO RATIO",
+                "max_drawdown": "MAX DD",
+                "strategy_cnt": "STRATEGY CNT",
                 "buy_strategy": "STRATEGY",
             },
             inplace=True,

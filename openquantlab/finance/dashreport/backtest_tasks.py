@@ -21,6 +21,7 @@ from uuid import uuid4
 import psutil
 
 from finance import FINANCE_ROOT
+from finance.utility.fileinfo import FileInfo
 
 
 _RESULT_TTL = 24 * 60 * 60
@@ -30,6 +31,38 @@ _NAMESPACE = hashlib.sha256(str(FINANCE_ROOT.resolve()).encode()).hexdigest()[:1
 _UID = os.getuid() if hasattr(os, "getuid") else "local"
 _TASK_DIR = Path(gettempdir()) / f"openquantlab-backtest-v1-{_UID}-{_NAMESPACE}"
 _DB = _TASK_DIR / "tasks.sqlite3"
+
+
+def read_backtest_snapshot(stocks, trade_date, market):
+    import pandas as pd
+
+    columns = ["symbol", "name", "total_value", "pe", "close"]
+    day = str(trade_date).replace("-", "")
+    if market not in ("cn", "us") or not re.fullmatch(r"[0-9]{8}", day):
+        return pd.DataFrame(columns=columns)
+    try:
+        snapshot = pd.read_csv(FileInfo(day, market).get_file_path_latest, usecols=columns, dtype=str)
+    except FileNotFoundError:
+        return pd.DataFrame(columns=columns)
+    snapshot = snapshot[snapshot["symbol"].isin(stocks)].copy()
+    snapshot["total_value"] = (pd.to_numeric(snapshot["total_value"], errors="coerce") / 100000000).round(2)
+    snapshot["pe"] = pd.to_numeric(snapshot["pe"], errors="coerce").round(2)
+    return snapshot
+
+
+def snapshot_valuations(snapshot):
+    fields = snapshot[["symbol", "total_value", "pe"]].drop_duplicates("symbol")
+    return fields.set_index("symbol").fillna("-").to_dict("index")
+
+
+def backtest_valuations(result):
+    valuations = result.get("stock_valuations")
+    if valuations is not None:
+        return valuations
+    # Results saved before valuations were embedded still use their own cutoff date.
+    return snapshot_valuations(read_backtest_snapshot(
+        result.get("s", []), result.get("date"), result.get("market", "cn"),
+    ))
 
 
 def _connect():

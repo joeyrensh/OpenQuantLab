@@ -18,6 +18,7 @@ from operations import VIEWS_CHARTS, backtest_result, dashboard, validate_view
 def make_figure(view, kind, run_id, symbol, industries, theme, days):
     import pandas as pd
 
+    from finance.dashreport.backtest_tasks import backtest_valuations
     from finance.dashreport.chart_builder import ChartBuilder
     from finance.dashreport.data_loader import ReportDataLoader
     from finance.utility.toolkit import ToolKit
@@ -60,6 +61,7 @@ def make_figure(view, kind, run_id, symbol, industries, theme, days):
                 pos_detail=[row for row in result["pos_detail"] if row.get("symbol") == symbol],
                 actions=[row for row in result["actions"] if row.get("symbol") == symbol],
                 market=result["market"], symbol=symbol, theme=theme, client_width=width,
+                stock_valuation=backtest_valuations(result).get(symbol),
             )
         else:
             raise ValueError("Backtest charts support annual_return and kline")

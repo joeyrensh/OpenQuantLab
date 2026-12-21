@@ -27,6 +27,7 @@
   const turnHeadings = new WeakMap();
   const scheduledStreams = new Map();
   let identity = null;
+  let tablePresentation = {};
   let sessionController = new AbortController();
   let conversationId = newConversationId();
   const tabName = window.name || (window.name = `openquant-chat:${newConversationId()}`);
@@ -399,6 +400,7 @@
     const wrapper = node("div", undefined, parent);
     wrapper.className = presentation ? "table query-table" : "table";
     if (presentation) {
+      if (presentation.strategyTable) wrapper.classList.add("strategy-query-table");
       wrapper.tabIndex = 0;
       wrapper.setAttribute("role", "region");
       wrapper.setAttribute("aria-label", "Query results table");
@@ -409,6 +411,7 @@
       const cell = node("th", heading, row);
       cell.scope = "col";
       if (presentation?.numeric[index]) cell.classList.add("numeric");
+      if (presentation && presentation.pinnedColumn === presentation.keys[index]) cell.classList.add("pinned-column");
     });
     const body = node("tbody", undefined, grid);
     for (const record of records) {
@@ -418,7 +421,8 @@
         if (presentation) {
           if (presentation.numeric[index]) cell.classList.add("numeric");
           if (presentation.keys[index] === "NAME") cell.classList.add("instrument-name");
-          showQueryCell(cell, presentation.keys[index], value);
+          if (presentation.keys[index] === presentation.pinnedColumn) cell.classList.add("pinned-column");
+          showQueryCell(cell, presentation.keys[index], value, presentation.numberFormats?.[presentation.keys[index]]);
         } else {
           cell.textContent = value == null ? "—" : String(value);
         }
@@ -430,10 +434,17 @@
   const percentColumns = new Set(["MAX DD", "WIN RATE", "PNL RATIO", "TOTAL PNL RATIO", "LRATIO"]);
   const decimal = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
   const percent = new Intl.NumberFormat("en-US", {style: "percent", maximumFractionDigits: 2});
+  const strategyNumberFormats = {
+    int: new Intl.NumberFormat("en-US", {useGrouping: false, maximumFractionDigits: 0}),
+    float: new Intl.NumberFormat("en-US", {useGrouping: false, minimumFractionDigits: 2, maximumFractionDigits: 2}),
+    ratio: new Intl.NumberFormat("en-US", {
+      useGrouping: false, style: "percent", minimumFractionDigits: 2, maximumFractionDigits: 2,
+    }),
+  };
   const isNumeric = value => typeof value === "number"
     || typeof value === "string" && /^[-+]?\d+(?:\.\d+)?$/.test(value);
 
-  function showQueryCell(cell, key, value) {
+  function showQueryCell(cell, key, value, numberFormat) {
     if (value == null || value === "") {
       cell.textContent = "—";
     } else if (key === "DAILY RETURN") {
@@ -450,7 +461,8 @@
         cell.textContent = "—";
       }
     } else if (cell.classList.contains("numeric") && isNumeric(value)) {
-      cell.textContent = (percentColumns.has(key) ? percent : decimal).format(Number(value));
+      const formatter = strategyNumberFormats[numberFormat] || (percentColumns.has(key) ? percent : decimal);
+      cell.textContent = formatter.format(Number(value));
       cell.title = String(value);
     } else {
       // Dash adds presentational markup to labels such as industry and rank.
@@ -460,15 +472,23 @@
 
   function showQueryTable(parent, data) {
     const rows = data.rows || [];
-    const fields = Object.keys(rows[0] || {});
-    const leading = ["SYMBOL", "NAME", "IND"].filter(key => fields.includes(key));
+    const layout = !data.scope && tablePresentation.tables?.[data.table];
+    const hidden = layout ? (layout.hidden_columns || tablePresentation.hidden_columns) : [];
+    const fields = Object.keys(rows[0] || {}).filter(key => !hidden.includes(key));
+    const leading = (layout?.columns || ["SYMBOL", "NAME", "IND"]).filter(key => fields.includes(key));
     const keys = [...leading, ...fields.filter(key => !leading.includes(key))];
-    const numeric = keys.map(key => !leading.includes(key) && rows.some(row => isNumeric(row[key]))
-      && rows.every(row => row[key] == null || ["", "-"].includes(row[key]) || isNumeric(row[key])));
+    const numeric = keys.map(key => {
+      if (layout?.number_formats[key]) return true;
+      return !["SYMBOL", "NAME", "IND"].includes(key) && rows.some(row => isNumeric(row[key]))
+        && rows.every(row => row[key] == null || ["", "-"].includes(row[key]) || isNumeric(row[key]));
+    });
     const headings = {"IND": "Industry", "IDX": "Idx", "SHARPE RATIO": "Sharpe",
-      "SORTINO RATIO": "Sortino", "STRATEGY CNT": "Strategy Count"};
-    table(parent, keys.map(key => headings[key] || key), rows.map(row => keys.map(key => row[key])),
-      {keys, numeric});
+      "SORTINO RATIO": "Sortino", "STRATEGY CNT": "Strat Int"};
+    const labels = layout ? tablePresentation.labels : headings;
+    table(parent, keys.map(key => labels[key] || key), rows.map(row => keys.map(key => row[key])), {
+      keys, numeric, strategyTable: Boolean(layout), pinnedColumn: layout?.pinned_column,
+      numberFormats: layout?.number_formats,
+    });
     if (rows.length && data.total != null) {
       const offset = data.offset || 0;
       const caption = node("p", `Showing ${decimal.format(offset + 1)}–${decimal.format(offset + rows.length)} of ${decimal.format(data.total)}`, parent);
@@ -1731,6 +1751,7 @@
     const nextIdentity = session.identity || session.role;
     if (identity && identity !== nextIdentity) resetConversation();
     identity = nextIdentity;
+    tablePresentation = session.table_presentation || {};
     const current = sessionController.signal;
     sendButton.disabled = true;
     const resumed = await resumeConversation(current);

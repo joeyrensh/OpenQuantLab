@@ -10,7 +10,10 @@ import numpy as np
 from datetime import datetime
 
 from finance.dashreport.asgi import session_role
-from finance.dashreport.backtest_tasks import start_backtest_task, stream_backtest
+from finance.dashreport.backtest_tasks import (
+    backtest_valuations, read_backtest_snapshot, snapshot_valuations,
+    start_backtest_task, stream_backtest,
+)
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.utils import Header, make_dash_format_table
@@ -122,7 +125,8 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None)
     pnl, c, tv = run_bt(
         stock_list, date_str, market, on_progress=on_progress, log_dir=log_dir,
     )
-    tr, pos_detail_df = load_logs(stock_list, date_str, market, log_dir=log_dir)
+    snapshot = read_backtest_snapshot(stock_list, date_str, market)
+    tr, pos_detail_df = load_logs(stock_list, date_str, market, log_dir=log_dir, snapshot=snapshot)
     if on_progress:
         observations = 0 if pnl is None else len(pnl)
         on_progress(
@@ -158,6 +162,7 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None)
     return {
         "pnl": pnl_data,
         "tr": tr,
+        "stock_valuations": snapshot_valuations(snapshot),
         "pos_detail": (
             pos_detail_df.to_dict("records") if not pos_detail_df.empty else []
         ),
@@ -186,7 +191,7 @@ def run_bt(stocks, dt, m, *, on_progress=None, log_dir=None):
     ).run_strategy(on_progress=on_progress)
 
 
-def load_logs(stocks, dt, m, *, log_dir=None):
+def load_logs(stocks, dt, m, *, log_dir=None, snapshot=None):
     log_paths = FileInfo(dt, f"{m}_backtest", log_dir=log_dir)
     f = log_paths.get_file_path_trade
     logs = []
@@ -205,21 +210,8 @@ def load_logs(stocks, dt, m, *, log_dir=None):
         df_industry = df_industry[df_industry["symbol"].isin(stocks)]
     else:
         df_industry = pd.DataFrame(columns=["symbol", "industry"])
-    # 最新股票信息
-    f_latest_info = FINANCE_ROOT / (
-        f"cnstockinfo/stock_{dt}.csv" if m == "cn" else f"usstockinfo/stock_{dt}.csv"
-    )
-    if f_latest_info.exists():
-        df_latest = pd.read_csv(
-            f_latest_info,
-            usecols=["symbol", "name", "total_value", "pe", "close"],
-            dtype=str,
-        )
-        df_latest = df_latest[df_latest["symbol"].isin(stocks)]
-    else:
-        df_latest = pd.DataFrame(
-            columns=["symbol", "name", "total_value", "pe", "close"]
-        )
+    if snapshot is None:
+        snapshot = read_backtest_snapshot(stocks, dt, m)
     if not df_logs.empty:
         df_logs = df_logs.rename(
             columns={
@@ -235,15 +227,10 @@ def load_logs(stocks, dt, m, *, log_dir=None):
             df_logs["type"].map({"buy": "Buy", "sell": "Sell"}).fillna(df_logs["type"])
         )
         df_logs = df_logs.merge(df_industry, on="symbol", how="left")
-        df_logs = df_logs.merge(df_latest, on="symbol", how="left")
+        df_logs = df_logs.merge(snapshot, on="symbol", how="left")
         df_logs["industry"] = df_logs["industry"].fillna("-")
-        df_logs["total_value"] = (
-            pd.to_numeric(df_logs["total_value"], errors="coerce") / 100000000
-        ).round(2)
         df_logs["total_value"] = df_logs["total_value"].fillna("-")
-        df_logs["pe"] = (
-            pd.to_numeric(df_logs["pe"], errors="coerce").round(2).fillna("-")
-        )
+        df_logs["pe"] = df_logs["pe"].fillna("-")
         # 1. 先将 close 和 price 强制转换为数值类型
         df_logs["close"] = pd.to_numeric(df_logs["close"], errors="coerce")
         df_logs["price"] = pd.to_numeric(df_logs["price"], errors="coerce")
@@ -712,6 +699,7 @@ class BacktestPage:
             all_tr = d.get("tr", [])
             all_pos = d.get("pos_detail", [])
             all_actions = d.get("actions", [])
+            valuations = backtest_valuations(d)
 
             width = client_width or 1440
             kline_limit = ToolKit.get_config("chart_display.kline_limit", default=10)
@@ -786,6 +774,7 @@ class BacktestPage:
                     symbol=symbol,
                     theme=theme,
                     client_width=width,
+                    stock_valuation=valuations.get(symbol),
                 )
 
                 charts.append(
