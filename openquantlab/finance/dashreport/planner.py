@@ -314,6 +314,7 @@ class AnalysisSelection(BaseModel):
     @classmethod
     def remove_legacy_scope_quotes(cls, value):
         return _strip_legacy_scope_evidence(value)
+       
 
 
 class StrategyResearchIntent(AnalysisSelection):
@@ -564,6 +565,70 @@ class InstrumentEvidence:
 
 class ClarificationNeeded(ValueError):
     """The user must supply a value before the action can be prepared."""
+
+class ValidationLoopExhausted(ClarificationNeeded):
+    """Raised when the same query validation error repeats across retries."""
+
+
+def validation_error_signature(error: Exception, query: StrategyQuery | None = None) -> tuple:
+    view = query.view if query else None
+    step_op = getattr(error, "step", None)
+    field = getattr(error, "field", None) or getattr(error, "attribute", None)
+    value = getattr(error, "value", None)
+    return (type(error).__name__, view, step_op, field, repr(value))
+
+
+def build_validation_feedback(
+    error: Exception,
+    query: StrategyQuery | None,
+    *,
+    prior_feedback: dict | None = None,
+    chinese: bool = True,
+) -> dict:
+    sig = validation_error_signature(error, query)
+    prev_sig = tuple(prior_feedback.get("signature", ())) if prior_feedback else ()
+    repeat_count = (prior_feedback.get("repeat_count", 0) + 1) if prev_sig == sig else 1
+    field = getattr(error, "field", None) or getattr(error, "attribute", None)
+    allowed_fields = sorted(set(PERCENT_RATIO_FIELDS) | set(RATIO_FIELDS))
+    hint = (
+        "若用户已给出明确数值与单位（如 -0.05 小数或 -5%），请检查字段是否属于比例/回撤字段及单位换算，不要原样重复同一 filter；"
+        "若确实缺单位或存在歧义，请直接 outcome='clarify' 提问。"
+        if chinese else
+        "If a numeric threshold and unit are already stated, check field/unit compatibility instead of repeating the filter; "
+        "if unit/ambiguity is genuinely missing, return outcome='clarify'."
+    )
+    return {
+        "error_type": type(error).__name__,
+        "message": str(error),
+        "field": field,
+        "signature": list(sig),
+        "repeat_count": repeat_count,
+        "ratio_fields": allowed_fields,
+        "hint": hint,
+    }
+
+
+def _infer_ratio_scale_fix(query: StrategyQuery, text: str) -> StrategyQuery | None:
+    """Bounded, deterministic fix: if user explicitly wrote decimal (e.g. -0.05) vs percent."""
+    has_percent = ("%" in text) or ("百分" in text)
+    if has_percent:
+        return None
+    changed = False
+    new_steps = []
+    for step in query.steps:
+        step_dict = step.model_dump(mode="json")
+        if step_dict.get("op") == "filter":
+            field = step_dict.get("field")
+            val = step_dict.get("value")
+            if field in PERCENT_RATIO_FIELDS and isinstance(val, (int, float)):
+                token = f"{val:g}"
+                if token in text and abs(val) <= 1.0 and step_dict.get("unit") == "percent":
+                    step_dict["unit"] = "ratio"
+                    changed = True
+        new_steps.append(step_dict)
+    if not changed:
+        return None
+    return StrategyQuery.model_validate({**query.model_dump(mode="json"), "steps": new_steps})     
 
 
 @dataclass(frozen=True)
@@ -1165,7 +1230,7 @@ def industry_market(text, continuation, strategy_view, market, source=None):
     return market or ("cn" if source == "online" else None)
 
 
-async def run_plan_round(emit, round_number, text, *args, **kwargs):
+async def run_plan_round(emit, round_number, text, *args, validation_feedback=None, **kwargs):
     if emit is None:
         return await asyncio.to_thread(build_plan, text, *args, **kwargs)
 
@@ -1176,22 +1241,31 @@ async def run_plan_round(emit, round_number, text, *args, **kwargs):
     sent = ""
     closed = False
 
-    def update(text):
+    def update(value):
         nonlocal summary
-        if not closed and text != summary:
-            summary = text
+        if not closed and value != summary:
+            summary = value
             changed.set()
 
-    def publish(text):
+    def publish(value):
         if not closed:
             with suppress(RuntimeError):
-                loop.call_soon_threadsafe(update, text)
+                loop.call_soon_threadsafe(update, value)
 
     async def flush():
         nonlocal sent
         if summary != sent:
             sent = summary
             await emit("planning_summary", {"round": round_number, "text": sent})
+
+    if validation_feedback:
+        err_msg = validation_feedback.get("message") or "校验未通过"
+        update(
+            f"上一轮查询未通过校验（{err_msg}），正在调整查询条件。"
+            if chinese else
+            f"Previous query failed validation ({err_msg}); adjusting the plan."
+        )
+        await flush()
 
     planner = asyncio.create_task(asyncio.to_thread(
         build_plan, text, *args, **kwargs, on_public_summary=publish,
@@ -1442,13 +1516,12 @@ def context_stock_list_candidates(artifacts, observed_refs=(), *, view=None, mar
         matched.append(artifact)
     return matched
 
-
 async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strategy_view=None,
                        history=(), last_scheduled_task=None, observed_lookup=None, continuation=None,
                        filtered_results=None, observed_result_refs=(), instrument_set=None,
                        instrument_sets=None, observed_instruments=(), industry_catalogs=None,
                        artifacts=(), max_stock_lists=MAX_STOCK_LISTS,
-                       listed_group_ids=()):
+                       listed_group_ids=(), validation_feedback=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
     chinese = bool(re.search(r"[\u3400-\u9fff]", text))
@@ -1630,8 +1703,6 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         return bind_stock_list(intent, artifact)
 
     def check_view(view_id, reference=None):
-        # The current request outranks the previous view. A market-only answer
-        # keeps the strategy dimension of the verified clarification request.
         if view_conflicts(view_id, text) or (reference and view_conflicts(view_id, reference)):
             ask("策略页面与指定的市场或策略不一致。请确认要使用哪个页面。",
                 "The page conflicts with the specified market or strategy. Which page should I use?")
@@ -1648,7 +1719,6 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 "The planned market conflicts with the request. Confirm A-shares or US equities.")
 
     async def analysis_instruments(intent):
-        """Ground literal terms in the request or resolve a server-owned lookup list."""
         count = verified_list_count(intent)
         artifact = available_artifacts.get(intent.artifact_ref) if intent.artifact_ref else None
         if artifact and artifact.kind == "backtest_run":
@@ -1922,7 +1992,6 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 if prefix_count is None and chosen_result.total > ANALYSIS_SCOPE_PAGE_SIZE:
                     ask("筛选列表超过单次回测可核验的 200 只上限，请先缩小筛选范围。",
                         "The filtered list exceeds the 200-instrument backtest limit. Narrow the filter first.")
-                # Verify the saved sample even when fewer instruments are requested.
                 limit = ANALYSIS_SCOPE_PAGE_SIZE if prefix_count is None else max(
                     prefix_count, len(chosen_result.sample_symbols),
                 )
@@ -2271,6 +2340,17 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 raise InvalidQueryPlan("Keep the strategy page of the verified holdings result.")
             intent = intent.model_copy(update={"view": source_result.query.view})
         if isinstance(intent, ComposedQueryIntent):
+            if intent.context_list_reference and not intent.result_ref and not intent.artifact_ref:
+                candidates = context_stock_list_candidates(
+                    list(available_artifacts.values()),
+                    observed_result_refs,
+                    view=intent.view,
+                    allow_all=True,
+                )
+                if len(candidates) > 1:
+                    raise ScopeBindingNeeded(Ambiguous(tuple(candidates)))
+                if not candidates:
+                    raise ScopeBindingNeeded(Missing(*unavailable_context_list_message()))
             if source_result:
                 check_view(source_result.query.view, intent.page_reference)
                 view = views.get(source_result.query.view)
@@ -2307,6 +2387,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
         if isinstance(intent, (ComposedQueryIntent, StrategyResearchIntent)):
             if isinstance(intent, StrategyResearchIntent) and role != "admin":
                 raise HTTPException(403, "Only super admins can run AI research.")
+            query = None
             try:
                 if source_result:
                     query = source_result.query.model_copy(update={
@@ -2347,7 +2428,22 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 except UnknownQueryField:
                     ask("这张表没有可用的对应字段。你想按哪个指标筛选或排序？",
                         "This table has no matching field. Which metric should I use to filter or sort?")
-                except (InvalidDateFilter, InvalidRatioFilter):
+                except InvalidRatioFilter as exc:
+                    fixed = _infer_ratio_scale_fix(query, text)
+                    if fixed is not None:
+                        try:
+                            query = validate_query_fields(fixed, fields, require_ratio_units=True)
+                        except InvalidRatioFilter:
+                            feedback = build_validation_feedback(exc, query, prior_feedback=validation_feedback, chinese=chinese)
+                            if feedback["repeat_count"] >= 2:
+                                raise ValidationLoopExhausted(str(exc)) from exc
+                            raise
+                    else:
+                        feedback = build_validation_feedback(exc, query, prior_feedback=validation_feedback, chinese=chinese)
+                        if feedback["repeat_count"] >= 2:
+                            raise ValidationLoopExhausted(str(exc)) from exc
+                        raise
+                except InvalidDateFilter:
                     raise
                 except ValueError as exc:
                     raise InvalidQueryPlan(str(exc)) from exc
@@ -2375,7 +2471,6 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                 arguments["symbols"] = symbols
             if query:
                 arguments["local_query"] = query.model_dump()
-            # Holdings Custom Queries already derive price windows from the original question.
             if intent.year_return and (intent.symbol or symbols):
                 arguments["year_return"] = True
             scope = "instruments" if symbols else "result_ref" if filtered_research else None
