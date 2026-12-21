@@ -1564,7 +1564,7 @@ async def resolve_plan(plan, call, catalog, *, role, text, repair_field, strateg
                        listed_group_ids=(), validation_feedback=None):
     """Map semantic intents to validated calls before any operation is prepared."""
     calls = []
-    chinese = bool(re.search(r"[㐀-鿿]", text))
+    chinese = bool(re.search(r"[\u3400-\u9fff]", text))
 
     def ask(zh, en):
         raise ClarificationNeeded(zh if chinese else en)
