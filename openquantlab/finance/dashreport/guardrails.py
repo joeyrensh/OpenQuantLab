@@ -11,20 +11,24 @@ from pydantic import ValidationError
 
 from finance.dashreport.pages.cron_manager import CronManager
 from finance.dashreport.planner import (
-    ACCOUNT_WRITE, ADMIN_READ, ADMIN_WRITE, ANALYSIS, BACKTEST, ClarificationNeeded,
-    SCHEDULE_JOBS, analysis_scope_summary, mentions, resolve_analysis_list, setting_changes,
+    ACCOUNT_WRITE, ADMIN_READ, ADMIN_WRITE, ANALYSIS, ANALYSIS_TOOLS, BACKTEST,
+    ClarificationNeeded, SCHEDULE_JOBS, SESSION_READ, analysis_scope_summary,
+    query_field_catalog, resolve_analysis_list, setting_changes, validate_context_list_query,
 )
-from finance.utility.fileinfo import AmbiguousBacktestSymbol, CN_SYMBOL, FileInfo
+from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
 from finance.utility.strategy_query import (
     ANALYSIS_SCOPE_PAGE_SIZE, StrategyQuery, analysis_scope_symbols, validate_analysis_scope_query,
+    validate_query_fields,
 )
 
 
-def enforce_tool_access(actions, role, allowed, offered):
-    if any(action.name in ADMIN_READ | ADMIN_WRITE and action.name not in allowed for action in actions):
-        raise HTTPException(403, "Your role does not have access to this tool.")
-    if any(action.name not in offered for action in actions):
-        raise HTTPException(502, "The assistant selected a tool that MCP does not provide.")
+def enforce_tool_access(tool_calls, role, allowed, offered):
+    available = offered | SESSION_READ
+    for call in tool_calls:
+        if call.name in ADMIN_READ | ADMIN_WRITE and call.name not in allowed:
+            raise HTTPException(403, "Your role does not have access to this tool.")
+        if call.name not in available:
+            raise ClarificationNeeded(f"Unknown or unavailable tool: {call.name}")
 
 
 def write_actions(actions, write_names):
@@ -35,207 +39,254 @@ def confirmation_requires_single_action(actions):
     return len(actions) != 1
 
 
-async def prepare_write_preview(call, action, arguments, role, owner, tracked_job, backtest_in_conversation, preview_cron, *, message, observed_lookup=None,
-                  observed_instrument_ambiguous=False, observed_instruments=(), scope_result=None,
-                  requested_list_count=None):
-    if action in ACCOUNT_WRITE:
-        return arguments, arguments
+def resolve_conversation_artifact(conversation, artifact_id: str, *, chinese: bool):
+    """Look up a saved conversation artifact by exact ID or 1-based listed group number."""
+    ref = str(artifact_id).strip()
+    if ref.isdigit():
+        idx = int(ref)
+        if 1 <= idx <= len(conversation.listed_group_ids):
+            ref = conversation.listed_group_ids[idx - 1]
+    artifact = conversation.artifact(ref)
+    if artifact is None:
+        limit = conversation.max_stock_lists
+        raise ClarificationNeeded(
+            f"这份股票列表引用（{artifact_id}）当前不可用。会话最多保存 {limit} 组列表，请重新查询或筛选后再试。"
+            if chinese else
+            f"Artifact {artifact_id!r} is unavailable (up to {limit} stock lists are retained). Query or filter the list again."
+        )
+    return artifact
 
-    if action == ANALYSIS:
-        allowed = {"view", "kind", "symbol", "symbols", "prompt", "preset", "run_id", "local_query", "year_return"}
-        arguments = {key: value for key, value in arguments.items() if value is not None}
-        kind, view = arguments.get("kind"), arguments.get("view")
-        term, prompt, preset = (arguments.get(key) for key in ("symbol", "prompt", "preset"))
-        if set(arguments) - allowed or kind not in ("stock_analysis", "custom_query"):
-            raise HTTPException(422, "Choose stock analysis or a custom query.")
+
+def _normalize_preset_selector(raw_preset, presets):
+    if raw_preset is None:
+        return None
+    text = normalize("NFKC", str(raw_preset)).strip()
+    if text.isdigit():
+        idx = int(text)
+        if 1 <= idx <= len(presets):
+            return presets[idx - 1]
+    folded = text.casefold()
+    for item in presets:
+        if folded in {item["value"].casefold(), normalize("NFKC", item["label"]).casefold()}:
+            return item
+    return None
+
+
+async def prepare_write_preview(
+    call,
+    action,
+    arguments,
+    role,
+    owner,
+    tracked_job,
+    backtest_in_conversation,
+    preview_cron,
+    *,
+    message,
+    conversation=None,
+):
+    """Validate a write tool call and return (canonical_action, preview_card, mcp_arguments)."""
+    chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
+    arguments = {key: value for key, value in (arguments or {}).items() if value is not None}
+
+    if action in ACCOUNT_WRITE:
+        username = str(arguments.get("username") or "").strip()
+        clean = {"username": username} if 1 <= len(username) <= 128 and username.isprintable() else {}
+        return action, clean, clean
+
+    if action == "update_cron_schedule":
+        task = arguments.get("task")
+        time_str = arguments.get("time")
+        cron_str = arguments.get("cron")
+        if not task:
+            raise ClarificationNeeded("请指定要修改调度的任务名称。" if chinese else "Specify which scheduled task to update.")
+        if bool(time_str) == bool(cron_str):
+            raise ClarificationNeeded(
+                "请提供每日执行时间（如 15:30）或完整的 5 段 cron 表达式（二选一）。"
+                if chinese else "Supply either a 24-hour time (HH:MM) or a 5-field cron expression."
+            )
+        jobs = {job["name"]: job["schedule"] for job in (await call("list_cron_tasks"))["jobs"]}
+        if task not in jobs:
+            raise HTTPException(422, f"No active crontab entry was found for {task}.")
+        if time_str:
+            cleaned = normalize("NFKC", str(time_str)).strip().replace("：", ":").replace(".", ":")
+            cleaned = ":".join(part.strip() for part in cleaned.split(":"))
+            match = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", cleaned)
+            if not match:
+                raise ClarificationNeeded("请提供有效的 24 小时时间（00:00–23:59）。" if chinese else "Enter a valid 24-hour time (00:00–23:59).")
+            hour, minute = int(match.group(1)), int(match.group(2))
+            cron_str = " ".join([str(minute), str(hour), *jobs[task].split()[2:]])
+        schedule_key = next((key for key, name in SCHEDULE_JOBS.items() if name == task), f"{task}_cron")
+        action = "update_settings"
+        arguments = {"patch": {"schedule_settings": {schedule_key: cron_str}}}
+
+    if action in ANALYSIS_TOOLS:
+        scope_result = None
+        industry_source = None
+        artifact_id = arguments.pop("artifact_id", None)
+
+        if action == "submit_stock_analysis":
+            kind = "stock_analysis"
+        else:
+            kind = arguments.get("kind", "custom_query")
+
+        view = arguments.get("view")
+        term = arguments.get("symbol")
+        terms = arguments.get("symbols")
+        prompt = arguments.get("prompt")
+        preset = arguments.get("preset")
+        run_id = arguments.get("run_id")
+
+        if artifact_id:
+            if conversation is None:
+                raise ClarificationNeeded("当前会话没有可用的已保存列表。" if chinese else "No saved artifacts are available in this session.")
+            if term or terms or "local_query" in arguments:
+                raise ClarificationNeeded(
+                    "不能同时指定已保存列表（artifact_id）和其他标的筛选参数。"
+                    if chinese else "Choose either artifact_id or explicit symbols/local_query, not both."
+                )
+            artifact = resolve_conversation_artifact(conversation, artifact_id, chinese=chinese)
+            if artifact.kind == "query_result":
+                scope_result = artifact.reference
+                if view and view != scope_result.query.view:
+                    raise ClarificationNeeded(
+                        "所选策略页面与已保存筛选结果的页面不一致。"
+                        if chinese else "The specified view conflicts with the saved query result's view."
+                    )
+                view = scope_result.query.view
+            elif artifact.kind == "instrument_set":
+                inst_set = artifact.reference
+                if view and view.split("_", 1)[0] != inst_set.market:
+                    raise ClarificationNeeded(
+                        "所选策略页面与已保存股票列表的市场不一致。"
+                        if chinese else "The specified view conflicts with the saved instrument list's market."
+                    )
+                view = view or inst_set.market
+                terms = list(inst_set.symbols)
+                industry_source = inst_set.industry_source
+            elif artifact.kind == "backtest_run":
+                bt_run = artifact.reference
+                if len(bt_run.symbols) > 100:
+                    raise ClarificationNeeded(
+                        "该回测包含超过 100 个标的，请先缩小范围。"
+                        if chinese else "This backtest has more than 100 instruments; narrow the list first."
+                    )
+                if view and view != "backtest" and view.split("_", 1)[0] != bt_run.market:
+                    raise ClarificationNeeded(
+                        "所选策略页面与回测标的的市场不一致。"
+                        if chinese else "The specified view conflicts with the backtest run's market."
+                    )
+                view = view if view and view != "backtest" else bt_run.market
+                terms = list(bt_run.symbols)
+
         if view not in (None, "cn", "us", "cn_dynamic", "us_dynamic", "backtest"):
-            raise HTTPException(422, "Choose a strategy view.")
+            raise HTTPException(422, "Choose a valid strategy view.")
         market = view.split("_", 1)[0] if view and view != "backtest" else None
+
         symbols = None
-        if (terms := arguments.get("symbols")) is not None:
-            if (kind != "custom_query" or view == "backtest" or term is not None
-                    or scope_result is not None or "local_query" in arguments):
+        if terms is not None:
+            if kind != "custom_query" or view == "backtest" or term is not None or scope_result is not None or "local_query" in arguments:
                 raise HTTPException(422, "Use one explicit instrument list with Custom Query.")
             try:
                 market, symbols = await asyncio.to_thread(resolve_analysis_list, terms, market)
             except ValueError as exc:
                 raise ClarificationNeeded(str(exc)) from None
-            if requested_list_count is not None and len(symbols) != requested_list_count:
-                raise ClarificationNeeded("核验后的标的数量和引用的名单不一致，请确认完整名单。"
-                                          if re.search(r"[\u3400-\u9fff]", message.text)
-                                          else "The verified instrument count differs from the referenced list.")
-            arguments["symbols"] = symbols
+
         if view == "backtest":
-            run_id = arguments.get("run_id")
             if tracked_job(role, owner, run_id).kind != "backtest":
                 raise HTTPException(422, "Choose a backtest from this session.")
             if term is not None:
                 market = (await call("get_backtest", {"run_id": run_id})).get("market")
                 if market not in {"cn", "us"}:
                     raise HTTPException(422, "Wait for the backtest to finish before analyzing its instruments.")
-        elif arguments.get("run_id"):
+        elif run_id:
             raise HTTPException(422, "Supply a run ID only for backtest analysis.")
 
-        last = None if message.last_instrument_ambiguous else message.last_instrument
-        if term == {"source": "last_backtest"}:
-            chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
-
-            def ask(zh, en):
-                raise ClarificationNeeded(zh if chinese else en)
-
-            run_id = message.last_backtest_id
-            if not backtest_in_conversation(owner, run_id):
-                ask("当前对话没有可引用的已完成回测。请指定公司名称或代码。",
-                    "There is no completed backtest to reference in this conversation. Specify a company name or ticker.")
-            result = await call("get_backtest", {"run_id": run_id})
-            if result.get("status") != "done":
-                ask("该回测尚无已完成的结果。请指定公司名称或代码。",
-                    "That backtest has no completed result yet. Specify a company name or ticker.")
-            result_market = result.get("market")
-            symbols = list(dict.fromkeys(result.get("symbols") or []))
-            if result_market not in {"cn", "us"} or not symbols:
-                ask("这次回测没有可分析的标的。请指定公司名称或代码。",
-                    "This backtest has no instrument to analyze. Specify a company name or ticker.")
-            if market and market != result_market:
-                ask("指定市场与回测标的的市场不同。请指定要分析的公司名称或代码。",
-                    "The requested market differs from the backtest market. Specify a company name or ticker.")
-            if len(symbols) != 1:
-                choices = ", ".join(symbols)
-                ask(f"这次回测包含多个标的（{choices}）。你要分析哪一只？",
-                    f"This backtest contains several instruments ({choices}). Which should I analyze?")
-            term, market = symbols[0], result_market
-        elif term in ({"source": "last_lookup"}, {"source": "observed_lookup"}):
-            ambiguous = message.last_instrument_ambiguous
-            if term["source"] == "observed_lookup":
-                last = observed_lookup
-                ambiguous = observed_instrument_ambiguous
-            if ambiguous:
-                raise ClarificationNeeded("上一步有多个候选标的，请指定要分析的股票名称或代码。"
-                                          if re.search(r"[\u3400-\u9fff]", message.text) else
-                                          "The previous query has multiple candidates. Which company or ticker should I analyze?")
-            if last is None:
-                raise ClarificationNeeded("上一步没有查到唯一标的，请指定公司名称或代码。"
-                                          if re.search(r"[\u3400-\u9fff]", message.text) else
-                                          "The previous lookup has no unique match. Enter a company name or symbol.")
-            if market and market != last.market:
-                raise ClarificationNeeded("The previous instrument belongs to a different market. Specify a matching strategy view.")
-            term, market = last.symbol, last.market
-        elif isinstance(term, str):
-            target = normalize("NFKC", term).strip()
-            turns = (message.text, *message.history) if message.last_clarification else (message.text,)
-            mentioned = any(mentions(turn, target, whole_symbol=True) for turn in turns)
-            if not mentioned and CN_SYMBOL.fullmatch(target.upper()) and any(
-                mentions(turn, target[-6:], whole_symbol=True) for turn in turns
-            ):
-                term, mentioned = target[-6:], True
-            if not mentioned:
-                resolved_from_last = False
-                if last and not (market and market != last.market):
-                    try:
-                        _, previous_symbol = await asyncio.to_thread(
-                            FileInfo.resolve_analysis_instrument, term, last.market,
-                        )
-                    except ValueError:
-                        previous_symbol = None
-                    if previous_symbol == last.symbol.upper():
-                        term, market = previous_symbol, last.market
-                        resolved_from_last = True
-                if not resolved_from_last:
-                    observed_matches = set()
-                    candidate_markets = {
-                        candidate_market for candidate_market, _ in observed_instruments
-                        if not market or candidate_market == market
-                    }
-                    for candidate_market in candidate_markets:
-                        candidate_symbols = {
-                            candidate_symbol for observed_market, candidate_symbol in observed_instruments
-                            if observed_market == candidate_market
-                        }
-                        if target.upper() in candidate_symbols:
-                            observed_matches.add((candidate_market, target.upper()))
-                            continue
-                        try:
-                            resolved_market, resolved_symbol = await asyncio.to_thread(
-                                FileInfo.resolve_analysis_instrument, term, candidate_market,
-                            )
-                        except ValueError:
-                            continue
-                        if (resolved_market, resolved_symbol.upper()) in observed_instruments:
-                            observed_matches.add((resolved_market, resolved_symbol.upper()))
-                    if len(observed_matches) == 1:
-                        market, term = next(iter(observed_matches))
-                    else:
-                        raise ClarificationNeeded(
-                            "Specify one stock symbol or company name for this analysis."
-                        )
         symbol = None
         if term is not None:
             try:
                 market, symbol = await asyncio.to_thread(
-                    FileInfo.resolve_analysis_instrument, term, market, allow_unlisted=view == "backtest",
+                    FileInfo.resolve_analysis_instrument, str(term), market, allow_unlisted=view == "backtest",
                 )
             except AmbiguousBacktestSymbol:
                 raise
             except ValueError as exc:
                 raise ClarificationNeeded(str(exc)) from None
-            arguments["symbol"] = symbol
+
         if view is None:
             if not market:
-                raise ClarificationNeeded("Specify the strategy page for this analysis.")
-            view = arguments["view"] = market
-        if kind == "stock_analysis" and arguments.get("year_return") is True and view != "backtest":
-            kind, prompt = "custom_query", message.text
-            arguments.update(kind=kind, prompt=prompt)
-        if kind == "stock_analysis" and arguments.get("year_return") is False:
-            arguments.pop("year_return")
+                raise ClarificationNeeded(
+                    "请指定要分析的市场或策略页面（A 股或美股）。" if chinese else "Specify the market or strategy page for this analysis."
+                )
+            view = market
+
+        chosen = None
+        if action == "submit_preset_analysis" or preset is not None:
+            presets = (await call("list_analysis_presets"))["presets"]
+            chosen = _normalize_preset_selector(preset, presets)
+            if not chosen:
+                raise ClarificationNeeded(
+                    "请确认要执行的分析预设名称或编号。" if chinese else "Choose a valid analysis preset name or number."
+                )
+            preset = chosen["value"]
+            prompt = None
+            if chosen.get("requires_symbol", False) and not (symbol or (symbols and len(symbols) == 1)):
+                raise ClarificationNeeded(
+                    "这个分析预设需要指定单只股票。请输入股票名称或代码。"
+                    if chinese else "Enter a single stock symbol for this analysis preset."
+                )
+
         if kind == "stock_analysis" and not symbol:
-            raise ClarificationNeeded("Enter a company name or symbol for stock analysis.")
-        if kind == "stock_analysis" and (prompt or preset):
-            raise HTTPException(422, "Choose Custom query to enter your own prompt.")
+            raise ClarificationNeeded("请输入要分析的股票名称或代码。" if chinese else "Enter a company name or symbol for stock analysis.")
         if kind == "custom_query" and (
             bool(prompt) == bool(preset) or (prompt and (not isinstance(prompt, str) or len(prompt) > 8000))
         ):
             raise HTTPException(422, "Choose a preset or enter a custom question.")
+
+        mcp_args = {"view": view, "kind": kind}
+        if symbol:
+            mcp_args["symbol"] = symbol
+        if symbols:
+            mcp_args["symbols"] = symbols
+        if prompt:
+            mcp_args["prompt"] = prompt
         if preset:
-            if not isinstance(preset, str):
-                raise HTTPException(422, "Choose a valid analysis preset.")
-            presets = (await call("list_analysis_presets"))["presets"]
-            chosen = next((item for item in presets if item["value"] == preset), None)
-            if not chosen:
-                raise HTTPException(422, "That analysis preset is unavailable.")
-            if chosen.get("requires_symbol", False) and not (symbol or (symbols and len(symbols) == 1)):
-                raise ClarificationNeeded(
-                    "这个分析预设需要一个标的。请输入股票名称或代码。"
-                    if re.search(r"[\u3400-\u9fff]", message.text)
-                    else "Enter a stock symbol for this analysis preset."
-                )
+            mcp_args["preset"] = preset
+        if run_id:
+            mcp_args["run_id"] = run_id
+
         research = {}
-        chinese = bool(re.search(r"[\u3400-\u9fff]", message.text))
         scope_query = scope_result.query if scope_result is not None else None
         query = None
-        if scope_result is not None and (kind != "custom_query" or "local_query" in arguments
-                                         or "year_return" in arguments):
-            raise HTTPException(422, "Use only the observed holdings filter for this analysis.")
-        if "local_query" in arguments or "year_return" in arguments:
-            if (kind != "custom_query" or view == "backtest"
-                    or (arguments.get("year_return") is True and not (symbol or symbols))):
+        year_return = bool(arguments.get("year_return", False))
+        if "local_query" in arguments or year_return:
+            if kind != "custom_query" or view == "backtest":
                 raise HTTPException(422, "Use a strategy Custom Query and choose a stock for a rolling-year return.")
-            if "year_return" in arguments and type(arguments["year_return"]) is not bool:
-                raise HTTPException(422, "Invalid rolling-year return option.")
+            if year_return and not (symbol or symbols):
+                year_return = False
             if "local_query" in arguments:
                 try:
-                    query = StrategyQuery.model_validate(arguments["local_query"])
-                except ValidationError:
-                    raise HTTPException(422, "Invalid local query for the AI summary.") from None
-                if not arguments.get("year_return"):
+                    raw_q = arguments["local_query"]
+                    if isinstance(raw_q, dict) and not raw_q.get("view"):
+                        raw_q = {**raw_q, "view": view}
+                    query = StrategyQuery.model_validate(raw_q)
+                    query = validate_query_fields(query, query_field_catalog(), require_ratio_units=True)
+                except (ValidationError, ValueError) as exc:
+                    raise ClarificationNeeded(str(exc)) from exc
+                mcp_args["local_query"] = query.model_dump(mode="json")
+                if not year_return:
                     with suppress(ValueError):
                         scope_query = validate_analysis_scope_query(query, view)
-            research["year_return"] = arguments.get("year_return", False)
+            if year_return:
+                mcp_args["year_return"] = True
+                research["year_return"] = True
+
         if symbols:
             research.update(symbol_count=len(symbols),
                             scope_summary="指定标的名单" if chinese else "Selected instruments")
         elif preset and scope_query is None:
             research["scope_summary"] = ("预设默认范围" if chinese else "Default preset scope")
+
         if scope_query is not None:
             data = await call("query_strategy_data", {
                 "query": scope_query.model_dump(mode="json"), "limit": ANALYSIS_SCOPE_PAGE_SIZE,
@@ -244,7 +295,7 @@ async def prepare_write_preview(call, action, arguments, role, owner, tracked_jo
                 raise ClarificationNeeded("没有持仓符合筛选条件，未生成分析确认卡。" if chinese else
                                           "No holdings match the filter. No analysis preview was prepared.")
             try:
-                symbols = analysis_scope_symbols(data)
+                verified_symbols = analysis_scope_symbols(data)
             except ValueError as exc:
                 raise ClarificationNeeded("无法确定完整的分析标的，请缩小持仓筛选范围。" if chinese else
                                           "Unable to verify all matching instruments. Narrow the holdings filter.") from exc
@@ -255,27 +306,96 @@ async def prepare_write_preview(call, action, arguments, role, owner, tracked_jo
                         or current_sample != scope_result.sample_symbols):
                     raise ClarificationNeeded("这组持仓筛选结果已更新。请重新查询后再分析。" if chinese else
                                               "The filtered holdings have changed. Query them again before analyzing.")
-            if symbol and symbols != [symbol]:
+            if symbol and verified_symbols != [symbol]:
                 raise ClarificationNeeded("所选分析需要单只股票，请将筛选范围缩小到该股票。" if chinese else
                                           "Select a filter that matches only the stock requested for this analysis.")
-            arguments.update(local_query=scope_query.model_dump(mode="json"), scope_symbols=symbols)
-            research.update(local_data_count=len(symbols), scope_summary=analysis_scope_summary(scope_query, data, chinese))
+            mcp_args.update(local_query=scope_query.model_dump(mode="json"), scope_symbols=verified_symbols)
+            research.update(
+                local_data_count=len(verified_symbols),
+                scope_summary=analysis_scope_summary(scope_query, data, chinese),
+            )
         elif query is not None:
-            data = await call("query_strategy_data", {"query": query.model_dump(), "limit": 1})
+            data = await call("query_strategy_data", {"query": query.model_dump(mode="json"), "limit": 1})
             research["local_data_count"] = data["total"]
-        data = {key: value for key, value in arguments.items() if key not in {"local_query", "year_return", "scope_symbols"}}
-        return ({**data, **research, "preset": chosen["label"]} if preset else {**data, **research}), arguments
+
+        if industry_source:
+            research["industry_source"] = industry_source
+        preview_data = {key: value for key, value in mcp_args.items() if key not in {"local_query", "year_return", "scope_symbols"}}
+        card = {**preview_data, **research, **({"preset": chosen["label"]} if chosen else {})}
+        return ANALYSIS, card, mcp_args
+
     if action == BACKTEST:
-        allowed = {"market", "symbols", "trade_date", "parameter_overrides"}
+        artifact_id = arguments.pop("artifact_id", None)
+        prefix_count = arguments.pop("prefix_count", None)
         market, symbols = arguments.get("market"), arguments.get("symbols")
-        if set(arguments) - allowed or market not in ("cn", "us") or not isinstance(symbols, list):
-            raise HTTPException(422, "Specify a market and stock symbols for the backtest.")
+        industry_source = None
+
+        if artifact_id:
+            if conversation is None:
+                raise ClarificationNeeded("当前会话没有可用的已保存列表。" if chinese else "No saved artifacts are available in this session.")
+            if symbols:
+                raise ClarificationNeeded("不能同时指定列表（artifact_id）和单独的回测标的。" if chinese else "Choose either artifact_id or explicit symbols.")
+            artifact = resolve_conversation_artifact(conversation, artifact_id, chinese=chinese)
+            if artifact.kind == "query_result":
+                chosen_result = artifact.reference
+                result_market = chosen_result.query.view.split("_", 1)[0]
+                if market and market != result_market:
+                    raise ClarificationNeeded("所选市场与筛选列表的市场不一致。" if chinese else "The market differs from the saved query result.")
+                market = result_market
+                if prefix_count is None and chosen_result.total > ANALYSIS_SCOPE_PAGE_SIZE:
+                    raise ClarificationNeeded("筛选列表超过单次回测 200 只上限，请先缩小筛选范围。" if chinese else "The filtered list exceeds the 200-instrument backtest limit.")
+                limit = ANALYSIS_SCOPE_PAGE_SIZE if prefix_count is None else max(prefix_count, len(chosen_result.sample_symbols))
+                expected_rows = min(chosen_result.total, limit)
+                next_offset = limit if limit < chosen_result.total else None
+                data = await call("query_strategy_data", {
+                    "query": chosen_result.query.model_dump(mode="json"), "offset": 0, "limit": limit,
+                })
+                rows = data.get("rows") or []
+                symbols = [row.get("SYMBOL") for row in rows]
+                as_of = data.get("holdings_as_of") or data.get("as_of")
+                if (
+                    data.get("view") != chosen_result.query.view or data.get("offset") != 0
+                    or data.get("next_offset") != next_offset or data.get("total") != chosen_result.total
+                    or as_of != chosen_result.as_of or len(symbols) != expected_rows
+                    or any(not isinstance(s, str) or not s.strip() for s in symbols)
+                    or tuple(symbols[:len(chosen_result.sample_symbols)]) != chosen_result.sample_symbols
+                ):
+                    raise ClarificationNeeded("这组筛选结果已变化，请重新筛选后再回测。" if chinese else "The filtered result changed; re-run the filter before backtesting.")
+            elif artifact.kind == "instrument_set":
+                chosen_set = artifact.reference
+                if market and market != chosen_set.market:
+                    raise ClarificationNeeded("所选市场与已保存股票列表的市场不一致。" if chinese else "The market differs from the saved instrument list.")
+                market = chosen_set.market
+                symbols = list(chosen_set.symbols)
+                industry_source = chosen_set.industry_source
+            elif artifact.kind == "backtest_run":
+                chosen_run = artifact.reference
+                if market and market != chosen_run.market:
+                    raise ClarificationNeeded("所选市场与历史回测的市场不一致。" if chinese else "The market differs from the saved backtest run.")
+                market = chosen_run.market
+                symbols = list(chosen_run.symbols)
+
+        if prefix_count is not None:
+            if not symbols:
+                raise ClarificationNeeded("请指定要截取前几只的已保存股票列表。" if chinese else "Specify a saved stock list for prefix_count.")
+            if len(symbols) < prefix_count:
+                raise ClarificationNeeded(
+                    f"所选名单只有 {len(symbols)} 只，少于要求的 {prefix_count} 只。"
+                    if chinese else f"The saved list contains only {len(symbols)} instruments, fewer than {prefix_count}."
+                )
+            symbols = symbols[:prefix_count]
+
+        if market not in ("cn", "us") or not isinstance(symbols, list) or not symbols:
+            raise ClarificationNeeded(
+                "请指定回测市场（A 股或美股）以及股票代码或名称。"
+                if chinese else "Specify a market ('cn' or 'us') and stock symbols for the backtest."
+            )
         try:
             symbols = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, symbols)
         except AmbiguousBacktestSymbol:
             raise
         except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise ClarificationNeeded(str(exc)) from None
         trade_date = arguments.get("trade_date")
         if not trade_date:
             _, available_date = await asyncio.to_thread(FileInfo.latest_stock_snapshot, market)
@@ -292,10 +412,12 @@ async def prepare_write_preview(call, action, arguments, role, owner, tracked_jo
             if not isinstance(overrides, dict):
                 raise HTTPException(422, "Invalid backtest overrides.")
             resolved["parameter_overrides"] = overrides
-        return resolved, resolved
+        preview_card = {**resolved, **({"industry_source": industry_source} if industry_source else {})}
+        return BACKTEST, preview_card, resolved
 
     if action == "run_cron_task":
-        return await preview_cron(call, arguments)
+        card, raw = await preview_cron(call, arguments)
+        return "run_cron_task", card, raw
 
     patch = arguments.get("patch")
     if set(arguments) != {"patch"} or not isinstance(patch, dict) or not patch:
@@ -325,7 +447,7 @@ async def prepare_write_preview(call, action, arguments, role, owner, tracked_jo
                 changes.append({"path": f"crontab · {name}", "old": jobs[name], "new": value})
     if not changes:
         raise HTTPException(422, "This setting already has the requested value.")
-    return {"changes": changes, "previous_schedules": previous_schedules}, {
+    return "update_settings", {"changes": changes, "previous_schedules": previous_schedules}, {
         "patch": patch, "expected_revision": current["revision"],
     }
 

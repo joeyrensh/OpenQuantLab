@@ -10,8 +10,7 @@ import os
 from pathlib import Path
 import re
 from time import monotonic
-from typing import Annotated, Literal
-from unicodedata import normalize
+from typing import Annotated
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -26,32 +25,25 @@ from pydantic import ValidationError
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.chat_state import ChatState
 from finance.dashreport.table_presentation import strategy_table_presentation
-from finance.dashreport.chat_context import (
-    Clarification, ConversationStore, InstrumentSet, market_answer,
-)
+from finance.dashreport.chat_context import Clarification, ConversationStore, InstrumentSet
 from finance.mcp_service.scheduled_runs import ScheduledTask
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
 from finance.utility.llm_client import LLMOutputLimitError, LLMResponseError, get_llm_settings
-from finance.utility.strategy_query import InvalidDateFilter, InvalidRatioFilter, StrategyQuery
+from finance.utility.strategy_query import StrategyQuery, query_field_catalog, validate_query_fields
 from finance.utility.task_stream import (
     ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
 )
 from finance.dashreport.planner import (
     ACCOUNT_CONFIRM_PATH, ACCOUNT_WRITE, ACTIVE, ADMIN_READ, ADMIN_WRITE, ANALYSIS, ASSETS, BACKTEST, AccountConfirmation,
-    AnalysisClarification, AnalysisMarketNeeded, AnalysisPresetIntent, AnalysisPreviewRequest,
-    BacktestIntent, BacktestPreviewRequest, CHAT_ASSETS, ChatMessage, ClarificationNeeded,
+    AnalysisPreviewRequest, BacktestPreviewRequest, CHAT_ASSETS, ChatMessage, ClarificationNeeded,
     Confirmation, ConversationId, CronPreviewRequest, INDUSTRY_DISPLAY_PAGE, INSTRUMENT_LIMIT,
-    IndustryLookupIntent, IndustryMarketNeeded, InstrumentEvidence, InvalidPlan,
-    InvalidPresetSelector, InvalidQueryPlan, JOB_ID, LOG, MATHJAX_ASSETS, MCPServiceError,
-    Ambiguous, Conflict, Missing, ModelPlan, OBSERVATION_FIELDS, OUTPUT_CONTRACTS, PAGINATED_OUTPUTS, PREFIX,
-    Pending, READ, SCHEDULED_LOG_WATCH, ScopeBindingNeeded, SessionIntent,
-    StrategyResearchIntent, TablePageRequest, WRITE, agent_iteration_limit,
-    complete_sentence, conversation_limit, industry_market, industry_read_summary,
-    industry_scope_prompts, instrument_group_label, mentions, planner_observation,
-    repair_query_field, resolve_plan, run_plan_round, session_idle_limit, setting_paths,
-    stock_list_limit, validate_context_list_query, whole_page_requested, ValidationLoopExhausted, validation_error_signature,
+    InstrumentEvidence, JOB_ID, LOG, MATHJAX_ASSETS, MCPServiceError,
+    OUTPUT_CONTRACTS, PAGINATED_OUTPUTS, PREFIX, Pending, READ, SCHEDULED_LOG_WATCH,
+    TablePageRequest, WRITE, _view_schedule_task, agent_iteration_limit,
+    build_system_prompt, conversation_limit, instrument_group_label, planner_observation,
+    run_tool_round, select_llm_tools, session_idle_limit, setting_paths,
+    stock_list_limit, validate_context_list_query,
 )
-from finance.dashreport.planner import _view_schedule_task
 from finance.dashreport import guardrails
 
 
@@ -304,15 +296,10 @@ def register_mobile_chat(server, session_claims):
             "needs_review": not (reviewed or args),
         }, raw
 
-    async def preview(call, action, arguments, role, owner, *, message, observed_lookup=None,
-                      observed_instrument_ambiguous=False, observed_instruments=(), scope_result=None,
-                      requested_list_count=None):
+    async def preview(call, action, arguments, role, owner, *, message, conversation=None):
         return await guardrails.prepare_write_preview(
             call, action, arguments, role, owner, tracked_job, backtest_in_conversation,
-            preview_cron, message=message, observed_lookup=observed_lookup,
-            observed_instrument_ambiguous=observed_instrument_ambiguous,
-            observed_instruments=observed_instruments, scope_result=scope_result,
-            requested_list_count=requested_list_count,
+            preview_cron, message=message, conversation=conversation,
         )
 
     @server.get(PREFIX)
@@ -410,7 +397,7 @@ def register_mobile_chat(server, session_claims):
     async def execute_message(role, owner, message, emit=None):
         allowed = READ | {BACKTEST} | (ADMIN_WRITE | ADMIN_READ if role == "admin" else set())
         try:
-            text = message.text.strip().strip("。！!?？")
+            text = message.text.strip()
             chinese = bool(re.search(r"[㐀-鿿]", text))
             llm_settings = await asyncio.to_thread(get_llm_settings, "mobile_chat")
             try:
@@ -448,17 +435,23 @@ def register_mobile_chat(server, session_claims):
                     listed = await session.list_tools()
                 except Exception as exc:
                     raise MCPServiceError("Could not list MCP tools.") from exc
-                tools = [
+                mcp_tools = [
                     {"name": tool.name, "description": tool.description, "schema": tool.input_schema}
                     for tool in listed.tools if tool.name in allowed
                 ]
-                offered = {tool["name"] for tool in tools}
+                offered = {tool["name"] for tool in mcp_tools}
+                llm_tools = select_llm_tools(mcp_tools)
                 catalog = await call("list_views") if "list_views" in offered else None
                 analysis_presets = []
                 if "list_analysis_presets" in offered:
                     analysis_presets = [
-                        {"value": item["value"], "label": item["label"], "requires_symbol": item.get("requires_symbol", False)}
-                        for item in (await call("list_analysis_presets"))["presets"]
+                        {
+                            "number": idx,
+                            "value": item["value"],
+                            "label": item["label"],
+                            "requires_symbol": item.get("requires_symbol", False),
+                        }
+                        for idx, item in enumerate((await call("list_analysis_presets"))["presets"], 1)
                     ]
                 paths = []
                 schedules = {}
@@ -473,736 +466,441 @@ def register_mobile_chat(server, session_claims):
                     {"kind": job.kind, "id": job.id}
                     for job in state.jobs(owner, allow_admin=role == "admin")
                 ]
-                history = [item[:1500] for item in message.history]
                 conversation = conversations.get(
                     owner, message.conversation_id, max_stock_lists=max_stock_lists,
                     session_idle_seconds=session_idle_seconds, max_conversations=max_conversations,
                 )
                 pending_clarification = conversation.clarification
+                pending_action = pending_for(owner)
+                last_backtest_id = message.last_backtest_id if backtest_in_conversation(owner, message.last_backtest_id) else None
+                last_scheduled_task = message.last_scheduled_task or _view_schedule_task(message.last_scheduled_market)
+
                 instrument_evidence = InstrumentEvidence()
                 industry_groups = []
+                collected_outputs = []
+                collected_watches = []
+                collected_scheduled_watches = []
+                streamed_charts = False
+                seen_read_keys = set()
 
-                def industry_source_unavailable(actions):
-                    online = any(action.arguments.get("source") == "online" for action in actions)
-                    if online:
-                        return ("在线来源暂时无法核验成分股。要稍后重试，还是改用本地行业分类？" if chinese else
-                                "The online source could not verify the constituents. Try again later or use the local industry catalog?")
-                    return ("本地行业数据暂时无法读取。请确认市场和行业名称后重试。" if chinese else
-                            "The local industry data is unavailable. Check the market and industry name and try again.")
-
-                async def execute_reads(actions, evidence):
-                    outputs = []
-                    watches = []
-                    scheduled_watches = []
-                    streamed_charts = False
-                    for action in actions:
-                        arguments = action.arguments.copy()
-                        if action.name == SCHEDULED_LOG_WATCH:
-                            if arguments not in scheduled_watches:
-                                scheduled_watches.append(arguments)
-                            continue
-                        if action.name in {"get_backtest", "watch_backtest", "get_job", "watch_job"}:
-                            backtest = action.name in {"get_backtest", "watch_backtest"}
-                            job_id = arguments.get("run_id" if backtest else "job_id")
-                            job = tracked_job(role, owner, job_id)
-                            if backtest != (job.kind == "backtest"):
-                                raise HTTPException(422, "This tool does not support the selected task type.")
-                            if action.name.startswith("watch_"):
-                                watches.append(job_id)
-                                continue
-                        if action.name == "get_chart":
-                            if catalog and arguments.get("view") != "backtest":
-                                chosen = next((entry for entry in catalog["views"] if entry["view"] == arguments.get("view")), None)
-                                if not chosen or arguments.get("kind", "annual_return") not in chosen["charts"]:
-                                    raise HTTPException(422, "That chart is unavailable on this page. Ask for the available charts.")
-                            if arguments.get("view") == "backtest":
-                                if not arguments.get("run_id"):
-                                    raise HTTPException(422, "Submit and confirm a backtest in this chat. Charts will appear when it finishes.")
-                                if tracked_job(role, owner, arguments["run_id"]).kind != "backtest":
-                                    raise HTTPException(422, "Choose a backtest from this session.")
-                            arguments["theme"] = message.theme
-                        paginated = action.name in PAGINATED_OUTPUTS
-                        if paginated:
-                            arguments.setdefault("limit", 10)
-                        if action.result_tool == "chart_group":
-                            try:
-                                data = await call(action.name, arguments)
-                            except HTTPException:
-                                failed = {"tool": "chart_error", "data": {"view": arguments["view"], "kind": arguments["kind"]}}
-                                outputs.append(failed)
-                            else:
-                                chart = {"tool": "get_chart", "data": data}
-                                if emit:
-                                    await emit("chart", chart)
-                                    streamed_charts = True
-                                else:
-                                    outputs.append(chart)
-                            continue
-                        if action.name == "search_instruments":
-                            evidence.searches[(arguments["market"], arguments["query"])] = None
-                        data = await call(action.name, arguments)
-                        if action.name == "get_backtest":
-                            conversation.remember_backtest_run(data)
-                        if action.name == "list_industries":
-                            key = (arguments["market"], arguments["source"])
-                            if (data["market"], data["source"]) != key:
-                                raise HTTPException(502, "The industry catalog did not match the requested market and source.")
-                            conversation.industry_catalogs[key] = data
-                        elif action.name == "get_industry_constituents":
-                            if (data["market"], data["source"], data["industry"]["code"]) != (
-                                arguments["market"], arguments["source"], arguments["code"]
-                            ):
-                                raise HTTPException(502, "The constituent result did not match the requested industry.")
-                            industry_groups.append(data)
-                            arguments["limit"] = INDUSTRY_DISPLAY_PAGE
-                            if len(data["rows"]) > INDUSTRY_DISPLAY_PAGE:
-                                data = {**data, "rows": data["rows"][:INDUSTRY_DISPLAY_PAGE],
-                                        "next_offset": INDUSTRY_DISPLAY_PAGE}
-                        evidence.add_result(action, data, continuation.turns(text) if continuation else (text,))
-                        if action.result_tool == "chart_catalog":
-                            views = [view for view in data["views"] if view["view"] == action.result_target]
-                            output = {"tool": "list_views", "data": {**data, "views": views}}
-                        elif action.result_tool == "table_catalog":
-                            views = data["views"]
-                            if action.result_target:
-                                views = [view for view in views if view["view"] == action.result_target]
-                            output = {"tool": "table_catalog", "data": {"views": views, "unavailable": action.unavailable}}
-                        else:
-                            if action.name == "list_cron_tasks" and action.result_target:
-                                data = {**data, "jobs": [job for job in data["jobs"] if job["name"] == action.result_target]}
-                            output = {"tool": action.name, "data": data}
-                        if paginated and action.row_number is None:
-                            output["pagination"] = arguments
-                        query = None
-                        scope_data = data
-                        if action.name == "query_strategy_data":
-                            query = StrategyQuery.model_validate(arguments["query"])
-                        elif action.name == "query_table" and arguments.get("table") in {
-                            "detail", "detail_short", "cn_etf",
-                        }:
-                            table = arguments["table"]
-                            filters = [
-                                {"op": "filter", "field": field, "operator": operator, "value": arguments[key]}
-                                for key, field, operator in (("symbol", "SYMBOL", "eq"), ("industry", "IND", "contains"))
-                                if arguments.get(key)
-                            ]
-                            if action.row_number is not None:
-                                rows = data["rows"]
-                                if data["offset"] == action.row_number - 1 and len(rows) == 1 and rows[0].get("SYMBOL"):
-                                    filters = [{"op": "filter", "field": "SYMBOL", "operator": "eq",
-                                                "value": rows[0]["SYMBOL"]}]
-                                    scope_data = {**data, "total": 1, "offset": 0, "next_offset": None}
-                                else:
-                                    filters = []
-                            if filters:
-                                query = StrategyQuery(view=arguments["view"], steps=[
-                                    {"op": "table", "table": table, "view": None}, *filters,
-                                ])
-                            elif action.row_number is None:
-                                query = StrategyQuery(view=arguments["view"], steps=[
-                                    {"op": "table", "table": table, "view": None},
-                                ])
-                        if query:
-                            try:
-                                query = validate_context_list_query(query, query.view)
-                            except ValueError:
-                                pass
-                            else:
-                                if reference := conversation.remember(query, scope_data):
-                                    output["result_ref"] = reference.id
-                        outputs.append(output)
-                    return {"results": outputs, "watches": watches, "scheduled_watches": scheduled_watches,
-                            "streamed_charts": streamed_charts}
-
-                def clarify(reply, analysis=None, *, industry_lookup=None):
+                def clarify(reply):
                     fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
                                 "Specify the information, page, or action you want.")
                     question = reply.strip()[:600] or fallback
-                    request_turns = continuation.turns(text) if continuation else (text,)
-                    if (analysis and isinstance(analysis.action, AnalysisPresetIntent)
-                            and (not analysis.action.preset_reference or not any(
-                                mentions(turn, analysis.action.preset_reference) for turn in request_turns
-                            ))):
-                        analysis = None
-                    proposal = analysis.model_dump(mode="json") if analysis else None
-                    industry = industry_lookup.model_dump(mode="json") if industry_lookup else None
-                    if continuation and len(continuation.additions) < 4:
+                    if pending_clarification and len(pending_clarification.additions) < 4:
                         conversation.clarification = Clarification(
-                            continuation.request, question, additions=(*continuation.additions, text),
-                            analysis=proposal or continuation.analysis, industry_lookup=industry,
+                            pending_clarification.request, question,
+                            additions=(*pending_clarification.additions, text),
                         )
                     else:
-                        conversation.clarification = Clarification(text, question, analysis=proposal, industry_lookup=industry)
+                        conversation.clarification = Clarification(text, question)
                     return {"reply": question, "clarification": True,
                             **instrument_evidence.response_fields()}
 
-                async def repair_field(text, query, error):
-                    if emit:
-                        await emit("stage", {"message": "Checking the available query fields…"})
-                    async with planner_slots:
-                        return await asyncio.to_thread(repair_query_field, text, query, error, llm_settings=llm_settings)
+                async def execute_read_call(tool_call, round_evidence):
+                    nonlocal streamed_charts
+                    name = tool_call.name
+                    arguments = {k: v for k, v in (tool_call.arguments or {}).items() if v is not None}
 
-                pending_action = pending_for(owner)
-                last_backtest_id = message.last_backtest_id
-                if not backtest_in_conversation(owner, last_backtest_id):
-                    last_backtest_id = None
-                last_scheduled_task = message.last_scheduled_task or _view_schedule_task(message.last_scheduled_market)
-                observations = []
-                observed_calls = []
-                whole_page_checks = {}
-                validation_feedback = None
-                last_error_sig = None
-                repeat_error_count = 0
-                continuation_view = pending_clarification.view_after_market(text) if pending_clarification else None
-                pending_analysis = (AnalysisClarification.model_validate(pending_clarification.analysis)
-                                    if pending_clarification and pending_clarification.analysis else None)
-                pending_industry = (IndustryLookupIntent.model_validate(pending_clarification.industry_lookup)
-                                    if pending_clarification and pending_clarification.industry_lookup else None)
-                market_choice = market_answer(text) if pending_industry else None
-                completed_industry = pending_industry.model_copy(update={"market": market_choice}) if market_choice else None
-                completed_analysis = None
-                if pending_analysis and pending_analysis.missing == "market" and continuation_view:
-                    candidate = pending_analysis.action
-                    if isinstance(candidate, (StrategyResearchIntent, AnalysisPresetIntent)):
-                        completed_analysis = candidate.model_copy(update={"view": continuation_view})
+                    if name == "get_session_status":
+                        status_res = await session_status(role, owner)
+                        collected_outputs.extend(status_res["results"])
+                        return status_res["results"][0]["data"]
 
-                def record_retry_error(sig, *, feedback=None, threshold=2):
-                    nonlocal last_error_sig, repeat_error_count, validation_feedback
-                    if feedback is not None:
-                        validation_feedback = feedback
-                    if sig == last_error_sig:
-                        repeat_error_count += 1
-                    else:
-                        last_error_sig = sig
-                        repeat_error_count = 1
-                    return repeat_error_count >= threshold
+                    if name == "list_saved_stock_lists":
+                        groups = conversation.instrument_groups()
+                        conversation.listed_group_ids = tuple(group.id for group in groups)
+                        items = [
+                            {
+                                "group_number": idx,
+                                "artifact_id": group.id,
+                                "label": instrument_group_label(group, catalog, chinese),
+                            }
+                            for idx, group in enumerate(groups, 1)
+                        ]
+                        return {"count": len(items), "groups": items}
+
+                    if name == SCHEDULED_LOG_WATCH:
+                        task = arguments.get("task")
+                        if not task:
+                            raise ClarificationNeeded(
+                                "要查看哪个调度任务的日志？" if chinese else "Which scheduled task log should I watch?"
+                            )
+                        watch_arg = {"task": task}
+                        if watch_arg not in collected_scheduled_watches:
+                            collected_scheduled_watches.append(watch_arg)
+                        return {"status": "subscribed", "task": task}
+
+                    if name in {"get_backtest", "watch_backtest", "get_job", "watch_job"}:
+                        is_bt = name in {"get_backtest", "watch_backtest"}
+                        job_id = arguments.get("run_id" if is_bt else "job_id")
+                        job = tracked_job(role, owner, job_id)
+                        if is_bt != (job.kind == "backtest"):
+                            raise HTTPException(422, "This tool does not support the selected task type.")
+                        if name.startswith("watch_"):
+                            if job_id not in collected_watches:
+                                collected_watches.append(job_id)
+                            return {"status": "watching", "job_id": job_id}
+
+                    if name in {"get_chart", "get_backtest_chart"}:
+                        if name == "get_backtest_chart":
+                            arguments = {**arguments, "view": "backtest"}
+                        view_arg = arguments.get("view")
+                        if view_arg == "backtest":
+                            run_id = arguments.get("run_id")
+                            if not run_id:
+                                raise ClarificationNeeded(
+                                    "请先在对话中运行回测并提供回测 ID。" if chinese else "Submit a backtest in this chat first."
+                                )
+                            if tracked_job(role, owner, run_id).kind != "backtest":
+                                raise HTTPException(422, "Choose a backtest from this session.")
+                        elif catalog:
+                            chosen_view = next((entry for entry in catalog["views"] if entry["view"] == view_arg), None)
+                            if not chosen_view or arguments.get("kind", "annual_return") not in chosen_view["charts"]:
+                                raise ClarificationNeeded(
+                                    "该页面不支持此图表类型，请使用 list_views 查看可用图表。"
+                                    if chinese else "That chart is unavailable on this page; check list_views for available charts."
+                                )
+                        arguments["theme"] = message.theme
+                        try:
+                            data = await call("get_chart", arguments)
+                        except HTTPException:
+                            failed = {"tool": "chart_error", "data": {"view": arguments.get("view"), "kind": arguments.get("kind")}}
+                            collected_outputs.append(failed)
+                            return failed["data"]
+                        chart_item = {"tool": "get_chart", "data": data}
+                        if emit:
+                            await emit("chart", chart_item)
+                            streamed_charts = True
+                        else:
+                            collected_outputs.append(chart_item)
+                        return {"view": data.get("view"), "kind": data.get("kind"), "rendered": True}
+
+                    if name == "query_strategy_data":
+                        artifact_id = arguments.pop("artifact_id", None)
+                        raw_query = arguments.get("query")
+                        if not isinstance(raw_query, dict):
+                            raise ValueError("query must be a StrategyQuery object with view and steps.")
+                        if artifact_id:
+                            artifact = guardrails.resolve_conversation_artifact(conversation, artifact_id, chinese=chinese)
+                            if artifact.kind != "query_result":
+                                raise ValueError(f"Artifact {artifact_id} is not a filterable table query_result.")
+                            base_query = artifact.reference.query
+                            extra_steps = raw_query.get("steps") or []
+                            merged = base_query.model_copy(update={"steps": [*base_query.steps, *extra_steps]})
+                            validated_query = validate_context_list_query(merged, base_query.view)
+                        else:
+                            validated_query = StrategyQuery.model_validate(raw_query)
+                            fields = (catalog or {}).get("query_fields") or query_field_catalog()
+                            validated_query = validate_query_fields(validated_query, fields, require_ratio_units=True)
+                        arguments["query"] = validated_query.model_dump(mode="json")
+
+                    row_number = arguments.get("row_number") if name == "query_table" else None
+                    paginated = name in PAGINATED_OUTPUTS
+                    if paginated and row_number is None:
+                        arguments.setdefault("limit", 10)
+
+                    if name == "search_instruments":
+                        round_evidence.searches[(arguments.get("market"), arguments.get("query"))] = None
+
+                    data = await call(name, arguments)
+
+                    if name == "get_backtest":
+                        conversation.remember_backtest_run(data)
+                    elif name == "list_industries":
+                        key = (arguments["market"], arguments.get("source", "local"))
+                        conversation.industry_catalogs[key] = data
+                    elif name == "get_industry_constituents":
+                        industry_groups.append(data)
+                        if len(data.get("rows") or ()) > INDUSTRY_DISPLAY_PAGE:
+                            data = {
+                                **data,
+                                "rows": data["rows"][:INDUSTRY_DISPLAY_PAGE],
+                                "next_offset": INDUSTRY_DISPLAY_PAGE,
+                            }
+
+                    round_evidence.add_result(name, arguments, data)
+                    output = {"tool": name, "data": data}
+                    if paginated and row_number is None:
+                        page_args = {**arguments}
+                        if name == "get_industry_constituents":
+                            page_args["limit"] = INDUSTRY_DISPLAY_PAGE
+                        output["pagination"] = page_args
+
+                    remember_query = None
+                    scope_data = data
+                    if name == "query_strategy_data":
+                        remember_query = StrategyQuery.model_validate(arguments["query"])
+                    elif name == "query_table" and arguments.get("table", "detail") in {"detail", "detail_short", "cn_etf"}:
+                        tbl = arguments.get("table", "detail")
+                        filters = [
+                            {"op": "filter", "field": field, "operator": operator, "value": arguments[key]}
+                            for key, field, operator in (("symbol", "SYMBOL", "eq"), ("industry", "IND", "contains"))
+                            if arguments.get(key)
+                        ]
+                        if row_number is not None:
+                            rows = data.get("rows") or []
+                            if data.get("offset") == row_number - 1 and len(rows) == 1 and rows[0].get("SYMBOL"):
+                                filters = [{"op": "filter", "field": "SYMBOL", "operator": "eq", "value": rows[0]["SYMBOL"]}]
+                                scope_data = {**data, "total": 1, "offset": 0, "next_offset": None}
+                            else:
+                                filters = []
+                        if filters:
+                            remember_query = StrategyQuery(view=arguments["view"], steps=[
+                                {"op": "table", "table": tbl, "view": None}, *filters,
+                            ])
+                        elif row_number is None:
+                            remember_query = StrategyQuery(view=arguments["view"], steps=[
+                                {"op": "table", "table": tbl, "view": None},
+                            ])
+                    if remember_query:
+                        with suppress(ValueError):
+                            remember_query = validate_context_list_query(remember_query, remember_query.view)
+                            if reference := conversation.remember(remember_query, scope_data):
+                                output["result_ref"] = reference.id
+
+                    if name != "list_industries":
+                        collected_outputs.append(output)
+                    return planner_observation(output)["data"]
+
+                def build_runtime_context():
+                    return {
+                        "active_strategy_view": message.strategy_view,
+                        "last_instrument": (
+                            message.last_instrument.model_dump()
+                            if message.last_instrument and not message.last_instrument_ambiguous else None
+                        ),
+                        "last_backtest_id": last_backtest_id,
+                        "last_scheduled_task": last_scheduled_task,
+                        "pending_confirmation": pending_action.name if pending_action else None,
+                        "pending_clarification": pending_clarification.prompt_fields() if pending_clarification else None,
+                        "recent_jobs": recent,
+                        "analysis_presets": analysis_presets,
+                        "writable_setting_paths": paths,
+                        "schedule_settings": schedules,
+                        "views": (catalog or {}).get("views"),
+                        "query_fields": (catalog or {}).get("query_fields"),
+                        "artifacts": [item.prompt_fields() for item in conversation.artifacts()],
+                    }
+
+                chat_messages = [{"role": "system", "content": build_system_prompt(build_runtime_context())}]
+                for prior in message.history[-6:]:
+                    if prior and prior.strip():
+                        chat_messages.append({"role": "user", "content": prior[:1500]})
+                if message.last_clarification:
+                    chat_messages.append({"role": "assistant", "content": message.last_clarification[:600]})
+                chat_messages.append({"role": "user", "content": text})
 
                 for remaining in range(iterations, 0, -1):
-                    observed_lookup = instrument_evidence.lookup()
                     round_number = iterations - remaining + 1
                     if emit:
                         stage = ("Planning the request…" if round_number == 1 else
                                  f"Reviewing data · round {round_number} of {iterations}…")
                         await emit("stage", {"message": stage})
-                    try:
-                        if completed_industry is not None:
-                            plan = ModelPlan(outcome="observe", reply="", clarification_id=pending_clarification.id,
-                                             actions=[completed_industry])
-                            completed_industry = None
-                        elif completed_analysis is not None:
-                            plan = ModelPlan(
-                                public_summary="", outcome="respond", reply="",
-                                clarification_id=pending_clarification.id, actions=[completed_analysis],
-                            )
-                            completed_analysis = None
-                        else:
-                            async with planner_slots:
-                                plan = await run_plan_round(
-                                    emit, round_number, message.text, history, tools, paths, recent, schedules, analysis_presets,
-                                    catalog, message.strategy_view, message.last_instrument,
-                                    pending_action.name if pending_action else None, last_backtest_id, last_scheduled_task,
-                                    settings=llm_settings, observations=observations[-8:], remaining_iterations=remaining,
-                                    last_clarification=pending_clarification.question if pending_clarification else None,
-                                    pending_clarification=pending_clarification.prompt_fields() if pending_clarification else None,
-                                    continuation_view=continuation_view,
-                                    filtered_results=[reference.prompt_fields() for reference in reversed(conversation.results.values())],
-                                    instrument_set=conversation.instrument_set.prompt_fields() if conversation.instrument_set else None,
-                                    instrument_sets=[item.prompt_fields() for item in conversation.instrument_groups()
-                                                     if isinstance(item, InstrumentSet)],
-                                    artifacts=[item.prompt_fields() for item in conversation.artifacts()],
-                                    industry_catalogs=list(conversation.industry_catalogs.values()),
-                                    listed_group_ids=conversation.listed_group_ids,
-                                    observed_lookup=observed_lookup,
-                                    last_instrument_ambiguous=message.last_instrument_ambiguous,
-                                    observed_instrument_ambiguous=instrument_evidence.ambiguous,
-                                    validation_feedback=validation_feedback,
-                                )
-                    except (ValidationError, InvalidPlan) as exc:
-                        LOG.warning("Strategy Assistant generated an invalid plan: %s", type(exc).__name__)
-                        sig = (type(exc).__name__, str(exc)[:120])
-                        observations.append({"error": "The plan did not match the declared schema. Return a valid plan."})
-                        if record_retry_error(sig) and remaining > 1:
-                            return clarify("请明确你要查询的指标、筛选条件或目标页面。" if chinese else
-                                           "Please clarify the target metric, filter condition, or page.")
-                        continue
+                    chat_messages[0]["content"] = build_system_prompt(build_runtime_context())
 
-                    explicit_goal_switch = bool(
-                        pending_analysis
-                        and any(isinstance(action, BacktestIntent) for action in plan.actions)
-                    )
-                    if explicit_goal_switch:
-                        pending_clarification = None
-                        continuation_view = None
+                    async with planner_slots:
+                        turn = await run_tool_round(
+                            emit, round_number, chinese, chat_messages, llm_tools, settings=llm_settings,
+                        )
+
+                    if not turn.tool_calls:
+                        reply = (turn.text or "").strip()[:600]
+                        has_results = bool(
+                            collected_outputs or collected_watches or collected_scheduled_watches or streamed_charts
+                        )
+                        if not has_results and reply.endswith(("?", "？")):
+                            return clarify(reply)
                         conversation.clarification = None
-                        plan = plan.model_copy(update={"clarification_id": None, "clarification": None})
-                    continuation = None
-                    if plan.clarification_id or (pending_clarification and market_answer(text)):
-                        if pending_clarification and plan.clarification_id in (None, pending_clarification.id):
-                            continuation = pending_clarification
-                        else:
-                            return clarify("上一次追问已过期。请重新提供完整请求。" if chinese else
-                                           "The clarification has expired. Please restate the complete request.")
-                    if (plan.outcome == "clarify" and not plan.industry_choices and len(plan.actions) == 1
-                            and isinstance(plan.actions[0], IndustryLookupIntent)):
-                        plan.outcome = "respond"
-                    if plan.outcome == "clarify":
-                        if plan.industry_choices:
-                            choices = plan.industry_choices
-                            market = industry_market(text, continuation, message.strategy_view, choices.market)
-                            if market == choices.market:
-                                prompts = industry_scope_prompts(choices, conversation.industry_catalogs, chinese)
-                                if prompts:
-                                    summary, question = prompts
-                                    if emit:
-                                        await emit("planning_summary", {"round": round_number, "text": summary})
-                                    return clarify(question)
-                            if remaining > 1:
-                                observations.append({"error": "Use exact codes from the observed catalog for the requested market."})
-                                continue
-                            return clarify("请确认要查询的市场和行业分类。" if chinese else
-                                           "Which market and industry classification should I use?")
-                        if not plan.reply.strip() and any(item.get("tool") == "list_industries" for item in observations):
-                            if remaining > 1:
-                                observations.append({
-                                    "error": "Use industry_choices with catalog codes when several industries fit, "
-                                             "or use industry_lookup to select a confirmed exact industry.",
-                                })
-                                continue
-                            return clarify("请指定成分股所用的行业名称或分类代码。" if chinese else
-                                           "Which industry name or classification code should I use for the constituents?")
-                        if continuation and continuation_view and remaining > 1 and (
-                            plan.clarification is None or plan.clarification.missing in {"market", "strategy"}
-                        ):
-                            observations.append({"error": f"The page is resolved as {continuation_view}. "
-                                                 "Complete the pending analysis goal using that page."})
-                            continue
-                        reply = plan.reply.strip()
-                        missing = plan.clarification.missing if plan.clarification else None
-                        if not complete_sentence(reply):
-                            if missing in {"scope", "instrument"}:
-                                reply = ("请提供要使用的股票名称、代码或行业名称。" if chinese else
-                                         "Specify the stock names, tickers, or industry to use.")
-                            elif missing == "market":
-                                reply = ("要查看 A 股还是美股？" if chinese else "A-shares or US equities?")
-                            else:
-                                reply = ""
-                        return clarify(reply, plan.clarification)
-                    if plan.outcome == "respond" and not plan.actions:
-                        return {"reply": plan.reply[:600]}
-                    if continuation and plan.outcome == "respond":
-                        has_preset = any(isinstance(action, AnalysisPresetIntent) for action in plan.actions)
-                        explicit_preset = has_preset and any(
-                            isinstance(action, AnalysisPresetIntent)
-                            and action.preset_reference
-                            and mentions(text, action.preset_reference)
-                            for action in plan.actions
-                        )
-                        pending_preset = bool(
-                            pending_analysis and isinstance(pending_analysis.action, AnalysisPresetIntent)
-                        )
-
-                        def preset_value(action):
-                            selected = []
-                            if action.preset:
-                                normalized = normalize("NFKC", action.preset).strip().casefold()
-                                selected.extend(
-                                    item["value"] for item in analysis_presets
-                                    if normalized in (
-                                        item["value"].casefold(),
-                                        normalize("NFKC", item["label"]).casefold(),
-                                    )
-                                )
-                            if action.number is not None and 1 <= action.number <= len(analysis_presets):
-                                selected.append(analysis_presets[action.number - 1]["value"])
-                            return selected[0] if selected and len(set(selected)) == 1 else None
-
-                        pending_preset_value = (
-                            preset_value(pending_analysis.action)
-                            if pending_preset else None
-                        )
-                        same_pending_preset = pending_preset_value is not None and any(
-                            isinstance(action, AnalysisPresetIntent)
-                            and preset_value(action) == pending_preset_value
-                            for action in plan.actions
-                        )
-                        unsafe_preset = has_preset and not explicit_preset and not same_pending_preset
-                        switched_goal = pending_analysis and plan.actions and not any(
-                            isinstance(action, type(pending_analysis.action)) for action in plan.actions
-                        ) and not explicit_preset
-                        if unsafe_preset or switched_goal:
-                            if remaining > 1:
-                                goal = pending_analysis.action.intent if pending_analysis else "strategy_research"
-                                observations.append({"error": f"The follow-up completes the original {goal} goal. "
-                                                     "Keep that intent and use the resolved page."})
-                                continue
-                            return clarify("请确认原分析目标，或明确指定要使用的预设。" if chinese else
-                                           "Confirm the original research goal or name the analysis preset.")
-                    if plan.outcome == "observe" and remaining == 1:
-                        break
-
-                    session_actions = [action for action in plan.actions if isinstance(action, SessionIntent)]
-                    if session_actions:
-                        if len(plan.actions) != 1:
-                            raise HTTPException(422, "Request one session operation at a time.")
-                        if session_actions[0].intent == "list_instrument_groups":
-                            groups = conversation.instrument_groups()
-                            conversation.listed_group_ids = tuple(group.id for group in groups)
-                            conversation.clarification = None
-                            if not groups:
-                                return {"reply": "当前标签页没有可引用的股票名单。" if chinese else
-                                        "This tab has no stock lists to reference."}
-                            labels = [instrument_group_label(group, catalog, chinese) for group in groups]
-                            listing = "；".join(f"第 {i} 组 {label}" for i, label in enumerate(labels, 1)) if chinese else (
-                                "; ".join(f"Group {i} {label}" for i, label in enumerate(labels, 1))
-                            )
-                            return {"reply": f"当前标签页有 {len(groups)} 组股票名单。{listing}。" if chinese else
-                                    f"This tab has {len(groups)} stock lists. {listing}."}
-                        if session_actions[0].intent == "session_status":
-                            return await session_status(role, owner)
-                        reply = "Select Confirm in the preview to submit the task." if pending_for(owner) else (
-                            "No action is awaiting confirmation. Ask to start a task first."
-                        )
-                        return {"reply": reply}
-                    numbered_actions = [
-                        action for action in plan.actions
-                        if getattr(action, "list_group_number", None) is not None
-                    ]
-                    if numbered_actions:
-                        if len(numbered_actions) != 1 or len(plan.actions) != 1:
-                            return clarify("请指定本次要单独使用的一个股票组。" if chinese else
-                                           "Specify one stock group for this request.")
-                        number = numbered_actions[0].list_group_number
-                        group = conversation.listed_group(number)
-                        if group is None:
-                            return clarify(
-                                f"第 {number} 组当前不可用。请重新列出股票列表组并选择有效组号。"
-                                if chinese else
-                                f"Group {number} is unavailable. List the current stock groups and choose a valid number."
-                            )
-                        if emit:
-                            label = instrument_group_label(group, catalog, chinese)
-                            summary = f"将使用第 {number} 组 {label}。" if chinese else f"Use group {number}, {label}."
-                            await emit("planning_summary", {"round": round_number, "text": summary})
-                    try:
-                        observed_result_refs = tuple(dict.fromkeys(
-                            item["result_ref"] for item in observations
-                            if item.get("tool") in {"query_strategy_data", "query_table"} and item.get("result_ref")
-                        ))
-                        actions = await resolve_plan(
-                            plan, call, catalog, role=role, text=text, repair_field=repair_field,
-                            strategy_view=message.strategy_view, history=history,
-                            last_scheduled_task=last_scheduled_task, observed_lookup=observed_lookup,
-                            continuation=continuation, filtered_results=conversation.results,
-                            observed_result_refs=observed_result_refs,
-                            instrument_set=conversation.instrument_set,
-                            instrument_sets=conversation.instrument_sets,
-                            artifacts=conversation.artifacts(),
-                            observed_instruments=instrument_evidence.candidates,
-                            industry_catalogs=conversation.industry_catalogs,
-                            max_stock_lists=conversation.max_stock_lists,
-                            listed_group_ids=conversation.listed_group_ids,
-                            validation_feedback=validation_feedback,
-                        )
-                    except ScopeBindingNeeded as exc:
-                        result = exc.result
-                        if isinstance(result, Ambiguous):
-                            conversation.listed_group_ids = tuple(item.id for item in result.choices)
-                            labels = [
-                                f"第 {index} 组：{item.summary}（{item.market or 'unknown'}，{item.id[:8]}）"
-                                for index, item in enumerate(result.choices, 1)
-                            ] if chinese else [
-                                f"Group {index}: {item.summary} ({item.market or 'unknown'}, {item.id[:8]})"
-                                for index, item in enumerate(result.choices, 1)
-                            ]
-                            listing = "；".join(labels) if chinese else "; ".join(labels)
-                            question = (
-                                f"有多份可用范围：{listing}。请指定第 N 组，或说明要使用的具体范围。"
-                                if chinese else
-                                f"Several scopes match: {listing}. Specify a group number or identify the intended scope."
-                            )
-                            summary = "存在多个匹配范围，需要选择一个。" if chinese else (
-                                "Several scopes match; one must be selected."
-                            )
-                            if emit:
-                                await emit("planning_summary", {"round": round_number, "text": summary})
-                            return clarify(question)
-                        if isinstance(result, (Conflict, Missing)):
-                            if emit:
-                                summary = "所选范围无法安全绑定，需要确认。" if chinese else (
-                                    "The selected scope cannot be safely bound and needs clarification."
-                                )
-                                await emit("planning_summary", {"round": round_number, "text": summary})
-                            return clarify(result.zh if chinese else result.en)
-                    except ValidationLoopExhausted as exc:
-                        return clarify("筛选条件多次校验未通过，请明确指标阈值及其单位（百分比或小数比例）。" if chinese else
-                                       f"Filter validation repeated: {exc}. Specify the threshold and unit.")
-                    except InvalidPresetSelector as exc:
-                        sig = ("InvalidPresetSelector", str(exc)[:120])
-                        observations.append({
-                            "error_code": "invalid_preset_selector",
-                            "error": str(exc) + " Keep the requested analysis scope and verified result_ref.",
-                        })
-                        if remaining > 1 and not record_retry_error(sig):
-                            continue
-                        return clarify("请确认要执行的分析预设名称或编号。" if chinese else
-                                       "Confirm the name or number of the analysis preset.")
-                    except InvalidQueryPlan as exc:
-                        sig = ("InvalidQueryPlan", str(exc)[:120])
-                        observations.append({"error": str(exc)})
-                        if remaining > 1 and not record_retry_error(sig):
-                            continue
-                        return clarify("请确认要分析的数据来源和筛选范围。" if chinese else
-                                       "Which dataset and filters should I use for this analysis?")
-                    except (InvalidDateFilter, InvalidRatioFilter) as exc:
-                        sig = validation_error_signature(exc)
-                        field = getattr(exc, "field", None)
-                        code = getattr(exc, "code", None)
-                        hint = getattr(exc, "hint", None)
-                        feedback = {
-                            "error_type": type(exc).__name__,
-                            "field": field,
-                            "code": code,
-                            "message": str(exc),
-                            "hint": hint,
-                            "signature": list(sig),
+                        if industry_groups and not reply:
+                            count = sum(len(g.get("rows") or ()) for g in industry_groups)
+                            reply = f"已查到 {count} 只成分股。" if chinese else f"Found {count} constituents."
+                        return {
+                            "reply": reply,
+                            "results": collected_outputs,
+                            "watches": collected_watches,
+                            "scheduled_watches": collected_scheduled_watches,
+                            "streamed_charts": streamed_charts,
+                            "has_observations": round_number > 1,
+                            **instrument_evidence.response_fields(),
                         }
-                        observations.append({
-                            "error": str(exc),
-                            "field": field,
-                            "code": code,
-                            "hint": hint or "Use RatioValue(amount=..., unit='percent'|'ratio') when matching explicit user units.",
-                        })
-                        threshold = 3 if isinstance(exc, InvalidRatioFilter) else 2
-                        if remaining > 1 and not record_retry_error(sig, feedback=feedback, threshold=threshold):
-                            continue
-                        if isinstance(exc, InvalidRatioFilter):
-                            return clarify("请明确筛选阈值及其单位（百分比或小数比例）。" if chinese else
-                                           "Specify the filter threshold and its unit, percent or decimal ratio.")
-                        return clarify("请确认要筛选的日期范围或月份。" if chinese else
-                                       "Which date range or calendar month should I use?")
+
+                    try:
+                        guardrails.enforce_tool_access(turn.tool_calls, role, allowed, offered)
                     except ClarificationNeeded as exc:
-                        proposal = exc.proposal if isinstance(exc, AnalysisMarketNeeded) else None
-                        industry = exc.lookup if isinstance(exc, IndustryMarketNeeded) else None
-                        if emit and industry:
-                            summary = (f"查询「{industry.query}」相关行业及成分股前，需要确认市场。" if chinese else
-                                       f"The industry lookup for {industry.query} needs a market.")
-                            await emit("planning_summary", {"round": round_number, "text": summary})
-                        return clarify(str(exc), proposal, industry_lookup=industry)
-
-                    validation_feedback = None
-                    last_error_sig = None
-                    repeat_error_count = 0
-                    guardrails.enforce_tool_access(actions, role, allowed, offered)
-
-                    industry_actions = {action.name for action in actions}
-                    if "list_industries" in industry_actions:
-                        if remaining == 1:
-                            return clarify("请指定要查询的行业分类或名称。" if chinese else
-                                           "Specify the industry classification or name to look up.")
-                        if industry_actions != {"list_industries"}:
-                            observations.append({"error": "Load the industry catalog first, then select the industry codes."})
+                        if remaining > 1:
+                            chat_messages.append({"role": "assistant", "content": turn.text, "tool_calls": turn.tool_calls})
+                            for tc in turn.tool_calls:
+                                chat_messages.append({"role": "tool", "tool_call_id": tc.id, "content": {"error": str(exc)}})
                             continue
-                        plan.outcome = "observe"
-                    elif industry_actions == {"get_industry_constituents"}:
-                        plan.outcome = "respond"
-                    if emit and industry_actions in ({"list_industries"}, {"get_industry_constituents"}):
-                        summary = industry_read_summary(actions, conversation.industry_catalogs, chinese)
-                        await emit("planning_summary", {"round": round_number, "text": summary})
+                        return clarify(str(exc))
 
-                    confirmed_actions = guardrails.write_actions(actions, WRITE)
-                    if confirmed_actions:
-                        if guardrails.confirmation_requires_single_action(actions):
+                    writes = guardrails.write_actions(turn.tool_calls, WRITE)
+                    reads = [tc for tc in turn.tool_calls if tc.name not in WRITE]
+
+                    if writes and not reads:
+                        if guardrails.confirmation_requires_single_action(writes):
                             if remaining > 1:
-                                observations.append({
-                                    "error": "A confirmation must be the only action. Keep one confirmation for the "
-                                             "requested analysis or execution. Ask which result to prepare first if "
-                                             "the user explicitly requested independent results."
-                                })
-                                continue
-                            return clarify("请确认你希望先查询数据，还是先准备需要确认的操作。"
-                                           if chinese else
-                                           "Should I show the data first or prepare the action for confirmation?")
-                        action = confirmed_actions[0]
-                        arguments = action.arguments.copy()
-                        scope_result = None
-                        if action.name == ANALYSIS:
-                            if action.analysis_scope == "result_ref":
-                                scope_result = conversation.results.get(action.result_ref)
-                                if not scope_result or scope_result.query.view != arguments.get("view"):
-                                    if conversation.results and remaining > 1:
-                                        observations.append({
-                                            "error": "Bind result_ref to an exact ID in filtered_results and use that "
-                                                     "result's view. Keep the filtered analysis scope.",
-                                        })
-                                        continue
-                                    return clarify("请指定当前策略页面的一组有效持仓筛选结果。" if chinese else
-                                                   "Choose a valid filtered holdings result for this strategy page.")
-                            elif action.analysis_scope == "instruments":
-                                if not arguments.get("symbols"):
-                                    return clarify("请提供要分析的标的名称或代码。" if chinese else
-                                                   "Which instruments should I analyze? Enter their names or tickers.")
-                            elif arguments.get("preset") and (action.analysis_scope != "whole_page" or action.result_ref is not None):
-                                return clarify("要分析整页持仓，还是某次查询筛选出的标的？" if chinese else
-                                               "Analyze the full page or the instruments from a specific filtered query?")
-                            elif (arguments.get("prompt") and not arguments.get("symbol") and not arguments.get("local_query")
-                                  and any(observation.get("result_ref") for observation in observations)):
-                                if remaining > 1:
-                                    observations.append({
-                                        "error": "Keep the observed holdings filter. Set strategy_research.result_ref "
-                                                 "to its exact ID or supply the complete local steps.",
+                                chat_messages.append({"role": "assistant", "content": turn.text, "tool_calls": turn.tool_calls})
+                                for tc in turn.tool_calls:
+                                    chat_messages.append({
+                                        "role": "tool",
+                                        "tool_call_id": tc.id,
+                                        "content": {"error": "Emit only one write/confirmation tool per turn, or ask the user which action to prepare first."},
                                     })
-                                    continue
-                                return clarify("请选择要分析的持仓筛选结果。" if chinese else
-                                               "Which filtered holdings should I analyze?")
-                            if (not scope_result and not arguments.get("symbol") and not arguments.get("symbols")
-                                    and not arguments.get("local_query") and arguments.get("kind") == "custom_query"):
-                                turns = continuation.turns(text) if continuation else (text,)
-                                key = (turns, arguments.get("view"))
-                                if key not in whole_page_checks:
-                                    async with planner_slots:
-                                        whole_page_checks[key] = await asyncio.to_thread(
-                                            whole_page_requested, *key, llm_settings,
-                                        )
-                                if not whole_page_checks[key]:
-                                    if remaining > 1:
-                                        observations.append({
-                                            "error": "The user did not specify a whole-page analysis. Use the exact "
-                                                     "instrument list or filtered result they requested, or ask for the missing scope.",
-                                        })
-                                        continue
-                                    return clarify("要分析哪些股票？请提供名称、代码或指出要使用的筛选结果。" if chinese else
-                                                   "Which stocks should I analyze? Specify the names, tickers, or filtered result.")
-                        if action.name == "run_cron_task" and arguments.pop("dry_run", False) is True:
-                            data, _ = await preview(call, action.name, arguments, role, owner, message=message)
-                            return {"results": [{"tool": "cron_preview", "data": data}]}
+                                continue
+                            return clarify(
+                                "一次只能准备一项需要确认的操作，请说明希望先执行哪一项？"
+                                if chinese else "Only one confirmation can be prepared at a time. Which action should I prepare first?"
+                            )
+
+                        write_call = writes[0]
+                        raw_args = dict(write_call.arguments or {})
+                        if write_call.name == "run_cron_task" and raw_args.pop("dry_run", False) is True:
+                            data, _ = await preview_cron(call, raw_args)
+                            conversation.clarification = None
+                            return {"reply": turn.text[:600], "results": [*collected_outputs, {"tool": "cron_preview", "data": data}]}
+
                         try:
-                            preview_message = message.model_copy(update={
-                                "history": list(continuation.turns(text)[:-1]) if continuation else [],
-                                "last_clarification": continuation.question if continuation else None,
-                            })
-                            data, arguments = await preview(
-                                call, action.name, arguments, role, owner, message=preview_message,
-                                observed_lookup=observed_lookup, observed_instrument_ambiguous=instrument_evidence.ambiguous,
-                                observed_instruments=instrument_evidence.candidates,
-                                scope_result=scope_result,
-                                requested_list_count=action.requested_list_count,
+                            canonical_action, card_data, normalized_args = await preview(
+                                call, write_call.name, raw_args, role, owner,
+                                message=message, conversation=conversation,
                             )
                         except ClarificationNeeded as exc:
+                            if remaining > 1:
+                                chat_messages.append({"role": "assistant", "content": turn.text, "tool_calls": turn.tool_calls})
+                                chat_messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": write_call.id,
+                                    "content": {"error": str(exc), "hint": "Fix the arguments using conversation context or ask the user a concise clarification question."},
+                                })
+                                continue
                             return clarify(str(exc))
                         except AmbiguousBacktestSymbol as exc:
-                            return {"selection": {"term": exc.term, "request": message.text, "matches": exc.matches,
-                                                  "analysis": action.name == ANALYSIS}}
-                        intent = plan.actions[0]
-                        if action.name == ANALYSIS and isinstance(intent, (StrategyResearchIntent, AnalysisPresetIntent)):
-                            terms = ([intent.symbol] if isinstance(intent.symbol, str) else list(intent.symbols or []))
-                            symbols = arguments.get("symbols") or (
-                                [arguments["symbol"]] if isinstance(arguments.get("symbol"), str) else []
+                            return {
+                                "selection": {
+                                    "term": exc.term,
+                                    "request": message.text,
+                                    "matches": exc.matches,
+                                    "analysis": canonical_action == ANALYSIS,
+                                }
+                            }
+
+                        if canonical_action == ANALYSIS and not raw_args.get("artifact_id"):
+                            saved_symbols = normalized_args.get("symbols") or (
+                                [normalized_args["symbol"]] if isinstance(normalized_args.get("symbol"), str) else []
                             )
-                            market = (arguments.get("view") or "").split("_", 1)[0]
-                            if terms and symbols and market in {"cn", "us"} and not intent.instrument_set_ref:
+                            raw_terms = (
+                                [raw_args["symbol"]] if isinstance(raw_args.get("symbol"), str)
+                                else list(raw_args.get("symbols") or saved_symbols)
+                            )
+                            mkt = (normalized_args.get("view") or "").split("_", 1)[0]
+                            if raw_terms and saved_symbols and mkt in {"cn", "us"}:
                                 conversation.remember_instrument_set(InstrumentSet(
-                                    market, tuple(terms), tuple(symbols), industry_source=action.industry_source,
+                                    mkt, tuple(raw_terms), tuple(saved_symbols),
+                                    industry_source=card_data.get("industry_source"),
                                 ))
-                        elif action.name == BACKTEST and isinstance(intent, BacktestIntent):
-                            if arguments.get("market") in {"cn", "us"} and arguments.get("symbols"):
-                                symbols = tuple(arguments["symbols"])
-                                conversation.remember_instrument_set(InstrumentSet(
-                                    arguments["market"], symbols, symbols,
-                                    industry_source=action.industry_source,
-                                ))
+                        elif canonical_action == BACKTEST and normalized_args.get("market") in {"cn", "us"} and normalized_args.get("symbols"):
+                            saved_symbols = tuple(normalized_args["symbols"])
+                            conversation.remember_instrument_set(InstrumentSet(
+                                normalized_args["market"], saved_symbols, saved_symbols,
+                                industry_source=card_data.get("industry_source"),
+                            ))
+
                         now = monotonic()
                         for key in list(pending):
                             if pending[key].expires <= now:
                                 pending.pop(key)
                         if len(pending) >= 256 and owner not in pending:
                             raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
-                        if action.industry_source:
-                            data = {**data, "industry_source": action.industry_source}
-                        item = pending[owner] = Pending(uuid4().hex, action.name, arguments, now + 300, data, message.theme)
+                        item = pending[owner] = Pending(
+                            uuid4().hex, canonical_action, normalized_args, now + 300, card_data, message.theme,
+                        )
                         conversation.clarification = None
-                        return {"reply": plan.reply[:600], "confirmation": item.confirmation(),
-                                **instrument_evidence.response_fields()}
+                        return {
+                            "reply": turn.text[:600],
+                            "confirmation": item.confirmation(),
+                            **instrument_evidence.response_fields(),
+                        }
 
-                    if plan.outcome == "observe":
-                        if not actions or any(action.name not in OBSERVATION_FIELDS for action in actions):
-                            observations.append({"error": "Use only observation_tools for intermediate reads. "
-                                                          "Choose respond for a chart, catalog, or live watch."})
-                            continue
-                        made_read = False
-                        round_evidence = InstrumentEvidence()
-                        for action in actions:
-                            if action in observed_calls:
-                                continue
-                            made_read = True
-                            observed_calls.append(action)
-                            try:
-                                result = await execute_reads([action], round_evidence)
-                            except HTTPException as exc:
-                                if exc.status_code != 422:
-                                    raise
-                                if action.name == "list_industries":
-                                    return clarify(industry_source_unavailable([action]))
-                                observations.append({"tool": action.name, "error": str(exc.detail)[:220]})
-                                continue
-                            for output in result["results"]:
-                                observed = planner_observation(output)
-                                if action.name == "list_industries":
-                                    observed["industry_lookup"] = {**action.arguments, "query": action.result_target,
-                                                                   "auto_source": action.industry_auto}
-                                if "result_ref" in output:
-                                    observed["result_ref"] = output["result_ref"]
-                                observations.append(observed)
-                        instrument_evidence.merge_round(round_evidence)
-                        if not made_read:
-                            observations.append({"error": "These reads were already attempted. Use their observations, "
-                                                          "choose a different read, or ask the user what is missing."})
-                        continue
-
+                    chat_messages.append({"role": "assistant", "content": turn.text, "tool_calls": turn.tool_calls})
                     round_evidence = InstrumentEvidence()
-                    try:
-                        result = await execute_reads(actions, round_evidence)
-                    except HTTPException as exc:
-                        if exc.status_code == 422 and industry_actions == {"get_industry_constituents"}:
-                            return clarify(industry_source_unavailable(actions))
-                        raise
-                    conversation.clarification = None
+                    for tc in turn.tool_calls:
+                        if tc.name in WRITE:
+                            chat_messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": {"deferred": "Deferred until read tools finish; emit this confirmation tool alone in the next round using the verified artifact_id/data."},
+                            })
+                            continue
+                        call_key = (tc.name, json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False))
+                        if call_key in seen_read_keys:
+                            chat_messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": {"note": "Already executed in this turn; reuse the earlier result."},
+                            })
+                            continue
+                        seen_read_keys.add(call_key)
+                        try:
+                            obs_payload = await execute_read_call(tc, round_evidence)
+                        except (ClarificationNeeded, ValidationError, ValueError) as exc:
+                            chat_messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": {"error": str(exc)[:320]},
+                            })
+                        except HTTPException as exc:
+                            if exc.status_code != 422:
+                                raise
+                            chat_messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": {"error": str(exc.detail)[:320]},
+                            })
+                        else:
+                            chat_messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": obs_payload,
+                            })
+
                     instrument_evidence.merge_round(round_evidence)
                     if instrument_evidence.searches:
                         if instrument_set := instrument_evidence.instrument_set():
                             conversation.remember_instrument_set(instrument_set)
-                    reply = plan.reply[:600]
-                    outputs = result["results"]
                     if industry_groups:
-                        queries = {action.result_target for action in actions if action.name == "get_industry_constituents"}
-                        selected = conversation.remember_industry_constituents(
-                            industry_groups, INSTRUMENT_LIMIT, queries.pop() if len(queries) == 1 else None,
-                        )
+                        selected = conversation.remember_industry_constituents(industry_groups, INSTRUMENT_LIMIT)
                         if selected:
-                            for output in outputs:
+                            for output in collected_outputs:
                                 if output["tool"] == "get_industry_constituents":
                                     output["instrument_set_ref"] = selected.id
-                            count = len(selected.symbols)
-                            reply = (f"已查到 {count} 只成分股。你可以引用这份名单进行回测或分析。" if chinese else
-                                     f"Found {count} constituents. You can use this list for a backtest or analysis.")
-                        elif chinese:
-                            reply = "成分股结果尚不能直接用于回测或分析。请确认完整名单，或选择不超过 100 只的范围。"
-                        else:
-                            reply = "Select a complete list of up to 100 instruments before starting a backtest or analysis."
-                    summarized = any("data" in item for item in observations)
-                    if not summarized and len(outputs) == 1 and outputs[0]["tool"] == "get_scheduled_strategy_status":
-                        scheduled_state = outputs[0]["data"]
-                        if chinese:
-                            labels = {"completed": "日志记录显示已完成。", "error_in_log": "日志有异常记录，未见完成标记。",
-                                      "unconfirmed": "日志尚不能确认这次执行是否完成。", "unavailable": "暂时无法读取对应的执行日志。"}
-                        else:
-                            labels = {"completed": "The log records a completed run.",
-                                      "error_in_log": "The log records an error and no completion marker.",
-                                      "unconfirmed": "The log does not confirm completion.",
-                                      "unavailable": "The execution log is unavailable."}
-                        reply = labels[scheduled_state["status"]]
-                    return {"reply": reply, **result, "has_observations": summarized,
+
+                    only_watches = not writes and all(
+                        tc.name in {"watch_job", "watch_backtest", SCHEDULED_LOG_WATCH, "get_session_status"}
+                        for tc in turn.tool_calls
+                    )
+                    if only_watches:
+                        conversation.clarification = None
+                        return {
+                            "reply": turn.text[:600],
+                            "results": collected_outputs,
+                            "watches": collected_watches,
+                            "scheduled_watches": collected_scheduled_watches,
+                            "streamed_charts": streamed_charts,
                             **instrument_evidence.response_fields()}
 
+                if collected_outputs or collected_watches or collected_scheduled_watches or streamed_charts:
+                    conversation.clarification = None
+                    return {
+                        "reply": "",
+                        "results": collected_outputs,
+                        "watches": collected_watches,
+                        "scheduled_watches": collected_scheduled_watches,
+                        "streamed_charts": streamed_charts,
+                        "has_observations": True,
+                        **instrument_evidence.response_fields(),
+                    }
                 return {"reply": ("本次查询已达到规划轮数上限。请缩小范围或指定最需要的结果。" if chinese else
                                   "This request reached the planning limit. Narrow the scope or specify the result you need.")}
         except HTTPException:
@@ -1299,19 +997,6 @@ def register_mobile_chat(server, session_claims):
             conversation.remember_instrument_set(InstrumentSet(
                 market, (symbol,), (symbol,), industry_source=preview.get("industry_source"),
             ))
-        if change.conversation_id:
-            conversation = conversations.get(owner, change.conversation_id)
-            if conversation.clarification and conversation.clarification.analysis is not None:
-                clarification_analysis = dict(conversation.clarification.analysis)
-                if isinstance(symbols := arguments.get("symbols"), list):
-                    clarification_analysis["symbols"] = symbols
-                elif isinstance(symbol := arguments.get("symbol"), str):
-                    clarification_analysis["symbol"] = symbol
-                if change.prompt is not None:
-                    clarification_analysis["prompt"] = change.prompt
-                conversation.clarification = Clarification(
-                    **{**conversation.clarification.prompt_fields(), "analysis": clarification_analysis}
-                )
         if pending_for(owner) is not item:
             raise HTTPException(409, "This analysis preview has changed. Review the latest preview.")
         updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme)

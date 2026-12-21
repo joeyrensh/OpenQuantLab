@@ -1,11 +1,14 @@
 """Shared configuration and request helpers for LLM-backed features."""
 
 import copy
+from dataclasses import dataclass, field
+import json
 import os
 import sys
 from collections import Counter
 from threading import current_thread
 from time import monotonic
+from uuid import uuid4
 
 import httpx
 from dotenv import load_dotenv
@@ -31,6 +34,24 @@ class LLMOutputLimitError(LLMResponseError):
 
     def __init__(self, message):
         super().__init__(message, retryable=False)
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """Provider-neutral representation of one model-emitted function call."""
+
+    id: str
+    name: str
+    arguments: dict
+
+
+@dataclass(frozen=True)
+class ToolTurnResult:
+    """Normalized result of one multi-turn tool-calling round."""
+
+    text: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    reasoning_summary: str = ""
 
 
 def _load_config():
@@ -878,3 +899,413 @@ def request_llm(
             f"{_empty_response_diagnostics(response, settings, api_type, request)})"
         )
     return text.strip()
+
+
+def _parse_tool_arguments(raw_arguments, tool_name):
+    if raw_arguments is None or raw_arguments == "":
+        return {}
+    if isinstance(raw_arguments, dict):
+        return raw_arguments
+    if isinstance(raw_arguments, str):
+        text = raw_arguments.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise LLMResponseError(
+                f"Model emitted invalid JSON arguments for tool {tool_name!r}: {text[:200]}"
+            ) from exc
+        if isinstance(parsed, dict):
+            return parsed
+    raise LLMResponseError(f"Tool arguments for {tool_name!r} must decode to a JSON object.")
+
+
+def _clean_tool_parameters(schema):
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    cleaned = dict(schema)
+    cleaned.setdefault("type", "object")
+    cleaned.setdefault("properties", {})
+    return cleaned
+
+
+def _resolve_tool_call_mode(settings, api_type):
+    explicit = str(settings.get("tool_call_mode", "") or "").strip().lower()
+    if explicit in {"native", "json_envelope"}:
+        return explicit
+    if explicit and explicit != "auto":
+        raise ValueError(f"Unsupported tool_call_mode: {explicit!r}")
+    capabilities = (settings.get("capabilities") or {}).get(api_type, {}) or {}
+    allowlist = capabilities.get("tool_call_models")
+    if allowlist is not None:
+        model = settings.get("model")
+        return "native" if (model in allowlist or "*" in allowlist) else "json_envelope"
+    if "tool_calling" in capabilities:
+        return "native" if capabilities["tool_calling"] else "json_envelope"
+    return "native"
+
+
+def _format_native_tools(tools, api_type):
+    formatted = []
+    for tool in tools or ():
+        name = tool["name"]
+        description = tool.get("description") or ""
+        parameters = _clean_tool_parameters(tool.get("schema") or tool.get("inputSchema") or tool.get("parameters"))
+        if api_type == "responses":
+            formatted.append({
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+                "strict": False,
+            })
+        else:
+            formatted.append({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": parameters,
+                },
+            })
+    return formatted
+
+
+def _format_responses_input(messages):
+    items = []
+    for msg in messages:
+        role = msg["role"]
+        if role in {"system", "developer", "user"}:
+            items.append({"role": role, "content": str(msg.get("content") or "")})
+        elif role == "assistant":
+            if content := str(msg.get("content") or "").strip():
+                items.append({"role": "assistant", "content": content})
+            for call in msg.get("tool_calls") or ():
+                args = call.arguments if isinstance(call, ToolCall) else call.get("arguments", {})
+                call_id = call.id if isinstance(call, ToolCall) else call["id"]
+                name = call.name if isinstance(call, ToolCall) else call["name"]
+                items.append({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                })
+        elif role == "tool":
+            output = msg.get("content", "")
+            if not isinstance(output, str):
+                output = json.dumps(output, ensure_ascii=False)
+            items.append({
+                "type": "function_call_output",
+                "call_id": msg["tool_call_id"],
+                "output": output,
+            })
+    return items
+
+
+def _format_chat_messages(messages):
+    items = []
+    for msg in messages:
+        role = msg["role"]
+        if role in {"system", "developer", "user"}:
+            mapped_role = "system" if role == "developer" else role
+            items.append({"role": mapped_role, "content": str(msg.get("content") or "")})
+        elif role == "assistant":
+            entry = {"role": "assistant", "content": msg.get("content") or None}
+            raw_calls = msg.get("tool_calls") or ()
+            if raw_calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": call.id if isinstance(call, ToolCall) else call["id"],
+                        "type": "function",
+                        "function": {
+                            "name": call.name if isinstance(call, ToolCall) else call["name"],
+                            "arguments": json.dumps(
+                                call.arguments if isinstance(call, ToolCall) else call.get("arguments", {}),
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                    for call in raw_calls
+                ]
+            items.append(entry)
+        elif role == "tool":
+            output = msg.get("content", "")
+            if not isinstance(output, str):
+                output = json.dumps(output, ensure_ascii=False)
+            items.append({
+                "role": "tool",
+                "tool_call_id": msg["tool_call_id"],
+                "content": output,
+            })
+    return items
+
+
+def _request_json_envelope_turn(settings, messages, tools, *, on_reasoning_summary=None):
+    """Fallback tool-calling adapter using plain JSON output for models without native tool support."""
+    envelope_schema = {
+        "type": "object",
+        "properties": {
+            "thought": {"type": "string"},
+            "reply": {"type": "string"},
+            "tool_calls": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "arguments": {"type": "object"},
+                    },
+                    "required": ["name", "arguments"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["thought", "reply", "tool_calls"],
+        "additionalProperties": False,
+    }
+    tool_catalog = [
+        {
+            "name": tool["name"],
+            "description": tool.get("description") or "",
+            "parameters": _clean_tool_parameters(
+                tool.get("schema") or tool.get("inputSchema") or tool.get("parameters")
+            ),
+        }
+        for tool in (tools or ())
+    ]
+    transcript = []
+    for msg in messages:
+        role = msg["role"]
+        if role in {"system", "developer"}:
+            transcript.append(f"[SYSTEM]\n{msg.get('content') or ''}")
+        elif role == "user":
+            transcript.append(f"[USER]\n{msg.get('content') or ''}")
+        elif role == "assistant":
+            calls = [
+                {
+                    "id": c.id if isinstance(c, ToolCall) else c["id"],
+                    "name": c.name if isinstance(c, ToolCall) else c["name"],
+                    "arguments": c.arguments if isinstance(c, ToolCall) else c.get("arguments", {}),
+                }
+                for c in (msg.get("tool_calls") or ())
+            ]
+            transcript.append(
+                "[ASSISTANT]\n" + json.dumps({"reply": msg.get("content") or "", "tool_calls": calls}, ensure_ascii=False)
+            )
+        elif role == "tool":
+            output = msg.get("content", "")
+            if not isinstance(output, str):
+                output = json.dumps(output, ensure_ascii=False)
+            transcript.append(f"[TOOL RESULT id={msg['tool_call_id']}]\n{output}")
+
+    envelope_prompt = (
+        "You are operating in JSON tool-envelope mode.\n"
+        "Available tools:\n"
+        f"{json.dumps(tool_catalog, ensure_ascii=False)}\n\n"
+        "Conversation:\n"
+        + "\n\n".join(transcript)
+        + "\n\nReturn a single JSON object with keys `thought` (brief user-safe summary), "
+        "`reply` (assistant message when not calling tools or alongside results), and "
+        "`tool_calls` (array of `{\"name\": ..., \"arguments\": {...}}`)."
+    )
+    configured = copy.deepcopy(settings)
+    configured["tools"] = []
+    configured, mode = configure_structured_output(configured, envelope_schema)
+    if mode in {"disabled", "unsupported-by-provider", "unsupported-api"}:
+        # Try json_object if supported by provider, otherwise plain text JSON.
+        fallback_cfg = copy.deepcopy(configured)
+        fallback_cfg["structured_output"] = {"mode": "auto"}
+        capabilities = (fallback_cfg.get("capabilities") or {}).get(fallback_cfg.get("api_type", "responses"), {}) or {}
+        if fallback_cfg.get("model") in (capabilities.get("json_object_models") or ()):
+            fallback_cfg["structured_output"] = {"mode": "json_object"}
+            configured, _ = configure_structured_output(fallback_cfg)
+
+    summary_parts = []
+
+    def collect_summary(delta):
+        summary_parts.append(str(delta))
+        if on_reasoning_summary:
+            on_reasoning_summary("".join(summary_parts))
+
+    raw = request_llm(
+        configured,
+        envelope_prompt,
+        on_reasoning_summary_delta=collect_summary if on_reasoning_summary else None,
+    ).strip()
+    if raw.startswith("```"):
+        raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise LLMResponseError(f"Model did not return valid JSON tool envelope: {raw[:240]}") from exc
+    if not isinstance(parsed, dict):
+        raise LLMResponseError("Tool envelope must be a JSON object.")
+    thought = str(parsed.get("thought") or "").strip()
+    if thought and on_reasoning_summary and not summary_parts:
+        on_reasoning_summary(thought)
+    calls = []
+    for index, entry in enumerate(parsed.get("tool_calls") or ()):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise LLMResponseError("Invalid tool_calls entry in JSON tool envelope.")
+        calls.append(ToolCall(
+            id=f"call_{uuid4().hex[:16]}_{index}",
+            name=entry["name"],
+            arguments=_parse_tool_arguments(entry.get("arguments"), entry["name"]),
+        ))
+    return ToolTurnResult(
+        text=str(parsed.get("reply") or "").strip(),
+        tool_calls=tuple(calls),
+        reasoning_summary="".join(summary_parts).strip() or thought,
+    )
+
+
+def request_tool_turn(
+    settings,
+    messages,
+    tools=(),
+    *,
+    on_reasoning_summary=None,
+    on_tool_call=None,
+):
+    """Execute one model turn with MCP-compatible tool definitions across providers.
+
+    Supports native function calling on both OpenAI/Alibaba `responses` and
+    `chat_completions` APIs, plus an automatic `json_envelope` mode for models
+    that do not support native tool calling.
+    """
+    api_type = settings.get("api_type", "responses")
+    if api_type not in {"responses", "chat_completions"}:
+        raise ValueError(f"Unsupported LLM api_type: {api_type!r}")
+
+    mode = _resolve_tool_call_mode(settings, api_type)
+    if mode == "json_envelope":
+        return _request_json_envelope_turn(
+            settings, messages, tools, on_reasoning_summary=on_reasoning_summary,
+        )
+
+    timeout = float(settings.get("timeout_seconds", 120))
+    client_kwargs = {
+        "api_key": settings["api_key"],
+        "max_retries": int(settings.get("sdk_max_retries", 2)),
+    }
+    if settings.get("base_url"):
+        client_kwargs["base_url"] = settings["base_url"]
+
+    native_tools = _format_native_tools(tools, api_type)
+    request_params = copy.deepcopy(settings.get("request_params") or {})
+    # Ensure structured text formats from unrelated features do not block tool calls.
+    if isinstance(request_params.get("text"), dict):
+        request_params["text"].pop("format", None)
+        if not request_params["text"]:
+            request_params.pop("text", None)
+    request_params.pop("response_format", None)
+
+    with httpx.Client(timeout=timeout) as http_client:
+        client_kwargs["http_client"] = http_client
+        client = OpenAI(**client_kwargs)
+
+        if api_type == "responses":
+            request = {
+                "model": settings["model"],
+                "input": _format_responses_input(messages),
+                "max_output_tokens": int(settings["max_output_tokens"]),
+            }
+            if native_tools:
+                request["tools"] = native_tools
+            if settings.get("extra_body"):
+                request["extra_body"] = copy.deepcopy(settings["extra_body"])
+            request.update(request_params)
+
+            response = client.responses.create(**request)
+            response_status = _field(response, "status")
+            if response_status and response_status != "completed":
+                incomplete_reason = _field(_field(response, "incomplete_details"), "reason")
+                diagnostics = _empty_response_diagnostics(response, settings, api_type, request)
+                if incomplete_reason == "max_output_tokens":
+                    raise LLMOutputLimitError(f"LLM output limit reached ({diagnostics})")
+                raise LLMResponseError(f"LLM response was not complete ({diagnostics})")
+
+            text_parts = []
+            summary_parts = []
+            calls = []
+            for item in _field(response, "output", []) or []:
+                item_type = _field(item, "type")
+                if item_type == "function_call":
+                    name = _field(item, "name") or ""
+                    call_id = _field(item, "call_id") or _field(item, "id") or f"call_{uuid4().hex[:16]}"
+                    args = _parse_tool_arguments(_field(item, "arguments"), name)
+                    call = ToolCall(id=str(call_id), name=str(name), arguments=args)
+                    calls.append(call)
+                    if on_tool_call:
+                        on_tool_call(call)
+                elif item_type == "reasoning":
+                    for part in _field(item, "summary") or ():
+                        if _field(part, "type") == "summary_text" and (summary_text := _field(part, "text")):
+                            summary_parts.append(str(summary_text))
+                elif item_type == "message":
+                    for part in _field(item, "content") or ():
+                        if _field(part, "type") in {"output_text", "text"} and (part_text := _field(part, "text")):
+                            text_parts.append(str(part_text))
+
+            text = "".join(text_parts).strip() or (getattr(response, "output_text", None) or "").strip()
+            summary = "\n\n".join(summary_parts).strip()
+            if summary and on_reasoning_summary:
+                on_reasoning_summary(summary)
+            if not text and not calls:
+                raise LLMResponseError(
+                    "LLM response contained neither text nor tool calls ("
+                    f"{_empty_response_diagnostics(response, settings, api_type, request)})"
+                )
+            return ToolTurnResult(text=text, tool_calls=tuple(calls), reasoning_summary=summary)
+
+        request = {
+            "model": settings["model"],
+            "messages": _format_chat_messages(messages),
+            "max_tokens": int(settings["max_output_tokens"]),
+        }
+        if native_tools:
+            request["tools"] = native_tools
+        if settings.get("extra_body"):
+            request["extra_body"] = copy.deepcopy(settings["extra_body"])
+        request.update(request_params)
+        # Strip Responses-only `reasoning` dict if switching a provider to chat_completions.
+        request.pop("reasoning", None)
+
+        response = client.chat.completions.create(**request)
+        choices = _field(response, "choices") or []
+        if not choices:
+            raise LLMResponseError(
+                "LLM response contained no choices ("
+                f"{_empty_response_diagnostics(response, settings, api_type, request)})"
+            )
+        choice = choices[0]
+        finish_reason = _field(choice, "finish_reason")
+        if finish_reason == "length":
+            diagnostics = _empty_response_diagnostics(response, settings, api_type, request)
+            raise LLMOutputLimitError(f"LLM output limit reached ({diagnostics})")
+
+        message = _field(choice, "message")
+        text = (_field(message, "content") or "").strip()
+        reasoning = (_field(message, "reasoning_content") or "").strip()
+        if reasoning and on_reasoning_summary:
+            on_reasoning_summary(reasoning)
+        calls = []
+        for index, raw_call in enumerate(_field(message, "tool_calls") or ()):
+            fn = _field(raw_call, "function") or {}
+            name = _field(fn, "name") or ""
+            call_id = _field(raw_call, "id") or f"call_{uuid4().hex[:16]}_{index}"
+            call = ToolCall(
+                id=str(call_id),
+                name=str(name),
+                arguments=_parse_tool_arguments(_field(fn, "arguments"), name),
+            )
+            calls.append(call)
+            if on_tool_call:
+                on_tool_call(call)
+        if not text and not calls:
+            raise LLMResponseError(
+                "LLM response contained neither text nor tool calls ("
+                f"{_empty_response_diagnostics(response, settings, api_type, request)})"
+            )
+        return ToolTurnResult(text=text, tool_calls=tuple(calls), reasoning_summary=reasoning)

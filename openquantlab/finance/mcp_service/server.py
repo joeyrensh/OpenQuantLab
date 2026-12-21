@@ -31,8 +31,8 @@ from finance import FINANCE_ROOT
 from finance.mcp_service.chat_submissions import ChatSubmissions, RejectedSubmission, canonical_json
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryOutput, IndustryCatalogOutput, IndustryCode, IndustryConstituentsOutput,
-    IndustryFilter, IndustrySource, InstrumentKind, InstrumentSearchOutput, Market, Offset,
-    PageSize, QueryPipeline, SearchTerm, StrategyTableOutput, SymbolFilter, TradeDateOffset,
+    IndustryFilter, IndustryKeyword, IndustrySource, InstrumentKind, InstrumentSearchOutput, Market, Offset,
+    PageSize, QueryPipeline, RowNumber, SearchTerm, StrategyTableOutput, SymbolFilter, TradeDateOffset,
     TradeDateOutput,
 )
 from finance.utility.fileinfo import FileInfo
@@ -288,6 +288,7 @@ def get_trade_date(market: Market, offset: TradeDateOffset = 0, as_of: date | No
 @public_tool()
 def query_table(view: StrategyView, table: StrategyTable = "detail",
                 symbol: SymbolFilter | None = None, industry: IndustryFilter | None = None,
+                row_number: RowNumber | None = None,
                 offset: Offset = 0, limit: PageSize = 50) -> StrategyTableOutput:
     """Return one strategy page's table in its existing order, optionally filtered.
 
@@ -295,15 +296,20 @@ def query_table(view: StrategyView, table: StrategyTable = "detail",
     detail_short = Position Reduction (减仓明细); cn_etf = ETF Position Holding (ETF持仓明细).
     The CN main view supports all four. The US main view has no ETF table.
     Dynamic views only support detail. Use list_views for the page and table IDs.
+    Set row_number (1-based) to fetch one specific position row in existing order.
     Use query_strategy_data for aggregation or ranking, and search_instruments for market-wide name/code lookup.
     Use next_offset to fetch another page with the same filters.
     """
+    if row_number is not None:
+        offset = row_number - 1
+        limit = 1
     return StrategyTableOutput.model_validate(ops.table_rows(view, table, symbol, industry, offset, limit))
 
 
 @public_tool()
 def query_strategy_data(query: QueryPipeline, offset: Offset = 0,
-                        limit: PageSize = 10) -> Annotated[CallToolResult, ComposedQueryOutput]:
+                        limit: PageSize = 10,
+                        artifact_id: str | None = None) -> Annotated[CallToolResult, ComposedQueryOutput]:
     """Run a read-only table or industry-members pipeline with filtering, sorting, top N and COUNT.
 
     References take a field from an earlier 1-based step. For the leading industry use
@@ -312,8 +318,14 @@ def query_strategy_data(query: QueryPipeline, offset: Offset = 0,
     For industries with the most dynamic holdings, start with detail, group_count by IND with distinct SYMBOL,
     then sort the generated COUNT descending. Use the field catalog in list_views for field IDs.
     Use recent_trade_days on a date field to match the latest N sessions through the source strategy snapshot.
+    Pass artifact_id of a prior query_result to refine that saved list with additional filter/sort/top steps.
     Top N and counts run on unpaginated data. Use next_offset for the next page of the final result.
     """
+    if artifact_id:
+        return CallToolResult(
+            content=[TextContent(type="text", text="artifact_id must be expanded before calling query_strategy_data.")],
+            isError=True,
+        )
     try:
         data = execute_strategy_query(query, tables=ops.TABLES, get_dashboard=ops.dashboard, offset=offset, limit=limit)
     except ValueError as exc:
@@ -347,11 +359,13 @@ def search_instruments(market: Market, query: SearchTerm, kind: InstrumentKind =
 
 
 @public_tool()
-def list_industries(market: Market, source: IndustrySource) -> IndustryCatalogOutput:
+def list_industries(market: Market, source: IndustrySource = "local",
+                    keyword: IndustryKeyword | None = None) -> IndustryCatalogOutput:
     """List the exact classification codes and names for one market and data source.
 
     Use local for the existing market mapping. Use online for the current A-share
     index provider catalog when the user requests a live constituent lookup.
+    Pass keyword to filter industries by name, parent category, or code.
     Use the returned code and source together in get_industry_constituents.
     """
     from finance.utility.industry_directory import IndustrySourceError, industry_catalog
@@ -360,6 +374,15 @@ def list_industries(market: Market, source: IndustrySource) -> IndustryCatalogOu
         catalog = industry_catalog(market, source)
     except IndustrySourceError as exc:
         raise ToolError(str(exc)) from None
+    if keyword:
+        needle = keyword.strip().casefold()
+        matched = [
+            entry for entry in catalog["industries"]
+            if needle in entry["name"].casefold()
+            or needle in entry["code"].casefold()
+            or (entry.get("parent") and needle in entry["parent"].casefold())
+        ]
+        catalog = {**catalog, "industries": matched}
     return IndustryCatalogOutput.model_validate(catalog)
 
 
@@ -401,10 +424,16 @@ def list_backtest_candidates(market: Literal["cn", "us"], limit: int = 100) -> d
 
 
 @public_tool(annotations=WRITE)
-def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date: str | None = None,
+def submit_backtest(market: Literal["cn", "us"] | None = None,
+                    symbols: list[str] | None = None,
+                    artifact_id: str | None = None,
+                    prefix_count: Annotated[int, Field(ge=1, le=100)] | None = None,
+                    trade_date: str | None = None,
                     parameter_overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """Start a stock backtest and return a run_id.
 
+    Either supply explicit market + symbols=[...], or supply artifact_id from conversation artifacts
+    (optional prefix_count takes the first N instruments from that saved list in order).
     Omit trade_date to use the latest locally available price date for that market.
     Supply full symbols, company or ETF names as written by the user, or bare
     six-digit CN codes. Names and bare codes are matched against the latest
@@ -417,6 +446,10 @@ def submit_backtest(market: Literal["cn", "us"], symbols: list[str], trade_date:
     """
     from finance.dashreport.backtest_tasks import start_backtest_task
 
+    if artifact_id or prefix_count is not None:
+        raise ValueError("artifact_id and prefix_count are resolved before backtest submission.")
+    if market not in ("cn", "us") or not symbols:
+        raise ValueError("market ('cn' or 'us') and non-empty symbols are required.")
     if trade_date is None:
         _, available_date = FileInfo.latest_stock_snapshot(market)
         if available_date is None:
@@ -500,18 +533,16 @@ async def watch_backtest(run_id: str, ctx: Context) -> dict[str, Any]:
     return await asyncio.to_thread(get_backtest, run_id)
 
 
-@public_tool(meta={"ui": {"resourceUri": UI}})
-async def get_chart(view: View, kind: Chart = "annual_return", run_id: str | None = None,
-                    symbol: str | None = None, industries: list[str] | None = None,
-                    theme: Literal["light", "dark"] = "light", days: int | None = None,
-                    include_figure: bool = False) -> CallToolResult:
-    """Render one Dash chart. Use list_views for the exact charts on each page.
-    Main pages are cn/us. Dynamic pages are cn_dynamic/us_dynamic. For all charts,
-    call get_chart for each listed kind in the selected view, sequentially.
-    trade is Position Trend (Trade Info / 交易趋势图 / Trend Info).
-    pnl_trend is Earnings Trend (industry PnL / 行业收益趋势图).
-    Supply industries to override its default three. Set include_figure for Plotly data.
-    """
+async def _render_chart_result(
+    view: View,
+    kind: Chart = "annual_return",
+    run_id: str | None = None,
+    symbol: str | None = None,
+    industries: list[str] | None = None,
+    theme: Literal["light", "dark"] = "light",
+    days: int | None = None,
+    include_figure: bool = False,
+) -> CallToolResult:
     if view == "backtest" and run_id:
         check_run(run_id)
     if days is not None and not 1 <= days <= 2000:
@@ -535,6 +566,30 @@ async def get_chart(view: View, kind: Chart = "annual_return", run_id: str | Non
     )
 
 
+@public_tool(meta={"ui": {"resourceUri": UI}})
+async def get_chart(view: View, kind: Chart = "annual_return", run_id: str | None = None,
+                    symbol: str | None = None, industries: list[str] | None = None,
+                    theme: Literal["light", "dark"] = "light", days: int | None = None,
+                    include_figure: bool = False) -> CallToolResult:
+    """Render one strategy-page or backtest chart.
+
+    Strategy views are cn, us, cn_dynamic, and us_dynamic (check list_views for available kinds).
+    Main-view charts: annual_return, industry_strength, strategy, trade (Position Trend / 交易趋势图),
+    pnl_trend (Earnings Trend / 行业收益趋势图), industry_position, industry_profit.
+    Dynamic views support annual_return. Backtest charts use view='backtest' with a session run_id
+    and kind in ('annual_return', 'kline').
+    """
+    return await _render_chart_result(view, kind, run_id, symbol, industries, theme, days, include_figure)
+
+
+@public_tool(meta={"ui": {"resourceUri": UI}})
+async def get_backtest_chart(run_id: str, kind: Literal["annual_return", "kline"] = "annual_return",
+                             symbol: str | None = None, theme: Literal["light", "dark"] = "light",
+                             days: int | None = None, include_figure: bool = False) -> CallToolResult:
+    """Render a chart (`annual_return` or `kline`) for a tracked backtest run_id."""
+    return await _render_chart_result("backtest", kind, run_id, symbol, None, theme, days, include_figure)
+
+
 @public_tool()
 def get_settings(source: Literal["active", "default"] = "active") -> dict[str, Any]:
     """Read the current or default strategy parameters and the settings revision."""
@@ -551,6 +606,36 @@ def update_settings(patch: dict[str, Any], expected_revision: str) -> dict[str, 
     admin()
     with LOCK:
         return ops.save_settings(patch, expected_revision)
+
+
+@admin_server.tool(annotations=WRITE)
+def update_cron_schedule(task: ScheduledTask, time: str | None = None,
+                         cron: str | None = None) -> dict[str, Any]:
+    """SUPERADMIN. Update the execution time (24h HH:MM) or 5-field cron schedule of a scheduled task.
+
+    Tasks: cn_stock, us_stock, cn_proxy, overseas_proxy, cn_actions, us_actions.
+    Pass time='HH:MM' to change only the daily clock time while preserving the task's existing calendar days,
+    or pass cron='M H dom mon dow' to replace the full cron schedule.
+    """
+    admin()
+    if bool(time) == bool(cron):
+        raise ValueError("Supply either time ('HH:MM') or a 5-field cron expression, not both.")
+    jobs = ops.configured_cron()
+    if task not in jobs:
+        raise ValueError(f"No active crontab entry was found for {task}.")
+    if time:
+        cleaned = time.strip().replace("：", ":").replace(".", ":")
+        match = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", cleaned)
+        if not match:
+            raise ValueError("time must be in 24-hour HH:MM format between 00:00 and 23:59.")
+        hour, minute = int(match.group(1)), int(match.group(2))
+        cron_expr = " ".join([str(minute), str(hour), *jobs[task]["schedule"].split()[2:]])
+    else:
+        cron_expr = cron.strip()
+    schedule_key = "oversea_proxy_cron" if task == "overseas_proxy" else f"{task}_cron"
+    with LOCK:
+        current = ops.settings("active")
+        return ops.save_settings({"schedule_settings": {schedule_key: cron_expr}}, current["revision"])
 
 
 @admin_server.tool(annotations=READ)
@@ -657,6 +742,65 @@ def list_analysis_presets() -> dict[str, Any]:
 
     admin()
     return {"presets": load_common_prompt_presets()}
+
+
+@admin_server.tool(annotations=WRITE)
+def submit_stock_analysis(symbol: str, view: View | None = None,
+                          run_id: str | None = None) -> dict[str, Any]:
+    """SUPERADMIN. Prepare standard single-stock AI analysis (`stock_analysis`) for one company or ETF.
+
+    Pass symbol as ticker, bare 6-digit CN code, or company name. Optionally specify view
+    (cn, us, cn_dynamic, us_dynamic, or backtest with run_id).
+    """
+    resolved_view: View = view or "cn"
+    return submit_analysis(view=resolved_view, kind="stock_analysis", symbol=symbol, run_id=run_id)
+
+
+@admin_server.tool(annotations=WRITE)
+def submit_preset_analysis(preset: str, view: StrategyView | None = None,
+                           symbol: str | None = None,
+                           symbols: Annotated[list[str], Field(min_length=1, max_length=100)] | None = None,
+                           artifact_id: str | None = None) -> dict[str, Any]:
+    """SUPERADMIN. Prepare a saved Dash AI analysis preset (`preset` ID from list_analysis_presets).
+
+    Scope options (choose one):
+    - Whole strategy page: set view (cn, us, cn_dynamic, us_dynamic) and omit symbol/symbols/artifact_id.
+    - Single stock (required when preset.requires_symbol is true): set symbol (and optional view).
+    - Explicit stock list: set symbols=[...] (and optional view).
+    - Saved conversation list/filter result: set artifact_id from conversation artifacts.
+    """
+    if artifact_id:
+        raise ValueError("artifact_id is resolved by the chat gateway before confirmation.")
+    if not view:
+        raise ValueError("view is required to execute an analysis preset.")
+    return submit_analysis(view=view, kind="custom_query", preset=preset, symbol=symbol, symbols=symbols)
+
+
+@admin_server.tool(annotations=WRITE)
+def submit_custom_research(prompt: str, view: View | None = None,
+                           symbol: str | None = None,
+                           symbols: Annotated[list[str], Field(min_length=1, max_length=100)] | None = None,
+                           artifact_id: str | None = None,
+                           local_query: StrategyQuery | None = None,
+                           year_return: bool = False,
+                           run_id: str | None = None) -> dict[str, Any]:
+    """SUPERADMIN. Prepare free-form AI research / Custom Query combining local portfolio/price data and web research.
+
+    Scope options:
+    - Named stock or group: pass symbol or symbols=[...] (set year_return=True when 1-year return is requested).
+    - Saved conversation list / filtered table / backtest run: pass its exact artifact_id.
+    - Filtered strategy holdings in one step: pass view and local_query (pipeline starting from detail table).
+    - Whole strategy page holdings: pass view (cn, us, cn_dynamic, us_dynamic) when the user explicitly asks to analyze the page's holdings.
+    - Completed backtest run context: pass view='backtest' and run_id.
+    """
+    if artifact_id:
+        raise ValueError("artifact_id is resolved by the chat gateway before confirmation.")
+    if not view:
+        raise ValueError("view is required to execute custom research.")
+    return submit_analysis(
+        view=view, kind="custom_query", symbol=symbol, symbols=symbols,
+        prompt=prompt, run_id=run_id, local_query=local_query, year_return=year_return,
+    )
 
 
 @admin_server.tool(annotations=WRITE)

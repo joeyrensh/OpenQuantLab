@@ -261,11 +261,6 @@ def _parse_ratio_string_or_number(value):
 
 
 def _normalize_ratio_filter(step, *, require_ratio_units):
-    import logging
-    logging.getLogger(__name__).warning(
-        "norm_ratio field=%s op=%s val=%r type=%s req=%s",
-        step.field, step.operator, step.value, type(step.value).__name__, require_ratio_units,
-    )
     ratio_field = step.field in RATIO_FIELDS
     if ratio_field and step.operator == "contains":
         raise InvalidRatioFilter(
@@ -321,6 +316,10 @@ def _normalize_ratio_filter(step, *, require_ratio_units):
             continue
 
         if ratio_field and require_ratio_units:
+            if step.field == "SORTINO RATIO" and not isinstance(value, bool) and isinstance(value, (int, float)):
+                detected_scales.add("ratio")
+                normalized.append(float(value))
+                continue
             # 裸数字仅在无法唯一判断量纲时才拦截；若为布尔等非法类型仍报错
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise InvalidRatioFilter(

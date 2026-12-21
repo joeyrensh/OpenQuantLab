@@ -121,10 +121,8 @@ features:
     timeout_seconds: 35
     max_output_tokens: 20000
     sdk_max_retries: 0
-    tools: []
-    structured_output:
-      mode: auto
-      schema_name: mobile_chat_plan
+    # auto uses native function calling and falls back to json_envelope when a provider disables tool_calling.
+    tool_call_mode: auto
 
   stock_analysis:
     prompt_file: prompts/stock_analysis.md

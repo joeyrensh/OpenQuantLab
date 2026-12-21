@@ -16,10 +16,16 @@ TradeDateOffset = Annotated[int, Field(
 )]
 Offset = Annotated[int, Field(ge=0, description="Zero-based row offset. Use next_offset from the preceding page.")]
 PageSize = Annotated[int, Field(ge=1, le=200, description="Maximum rows in this response. Does not limit the calculation.")]
+RowNumber = Annotated[int, Field(ge=1, description="1-based row position to select a single row from the filtered table.")]
 SymbolFilter = Annotated[str, Field(description="Exact canonical Dash symbol, such as SZ000858 or ETF513130.")]
 IndustryFilter = Annotated[str, Field(description="Literal substring of a strategy table's industry name.")]
 IndustryCode = Annotated[str, StringConstraints(min_length=1, max_length=160, pattern=r"\S"),
                          Field(description="Exact code from list_industries for the same market and source.")]
+IndustryKeyword = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=120),
+    Field(description="Optional keyword to filter industry names, codes, or parent categories."),
+]
 SearchTerm = Annotated[
     str,
     StringConstraints(min_length=1, max_length=160, pattern=r"\S"),
@@ -42,6 +48,7 @@ class StrategyTableInput(PageInput):
     table: StrategyTable = "detail"
     symbol: SymbolFilter | None = None
     industry: IndustryFilter | None = None
+    row_number: RowNumber | None = None
     limit: PageSize = 50
 
 
