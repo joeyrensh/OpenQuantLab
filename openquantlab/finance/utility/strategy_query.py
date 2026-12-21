@@ -210,38 +210,133 @@ class UnknownQueryField(ValueError):
         return query.model_copy(update={"steps": steps})
 
 
-class InvalidDateFilter(ValueError):
+class QueryValidationError(ValueError):
+    """Structured base error for query filter validation failures."""
+
+    code: str = "invalid_query_filter"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str | None = None,
+        code: str | None = None,
+        hint: str | None = None,
+    ):
+        self.field = field
+        self.code = code or self.code
+        self.hint = hint
+        super().__init__(message)
+
+    def signature(self) -> tuple[str, str | None, str]:
+        return (type(self).__name__, self.field, self.code)
+
+
+class InvalidDateFilter(QueryValidationError):
     """The planned date predicate does not match the column or date format."""
 
+    code = "invalid_date_filter"
 
-class InvalidRatioFilter(ValueError):
+
+class InvalidRatioFilter(QueryValidationError):
     """The planned filter uses a missing or incompatible ratio unit."""
+
+    code = "invalid_ratio_filter"
+
+
+def _parse_ratio_string_or_number(value):
+    if isinstance(value, RatioValue):
+        if value.unit == "percent":
+            return float(Decimal(str(value.amount)).scaleb(-2)), "percent"
+        return float(value.amount), "ratio"
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.endswith("%"):
+            num = raw[:-1].strip()
+            try:
+                return float(Decimal(num).scaleb(-2)), "percent"
+            except Exception:
+                return None, None
+    return None, None
 
 
 def _normalize_ratio_filter(step, *, require_ratio_units):
     ratio_field = step.field in RATIO_FIELDS
     if ratio_field and step.operator == "contains":
-        raise InvalidRatioFilter(f"Use a numeric comparison for {step.field}.")
+        raise InvalidRatioFilter(
+            f"Use a numeric comparison for {step.field}.",
+            field=step.field,
+            code="unsupported_operator",
+            hint="Use gt/gte/lt/lte/eq/ne with a RatioValue.",
+        )
     if isinstance(step.value, ResultReference):
         return step
 
     values = step.value if isinstance(step.value, list) else [step.value]
     normalized = []
+    detected_scales = set()
+
     for value in values:
         if isinstance(value, RatioValue):
             if not ratio_field:
-                raise InvalidRatioFilter(f"{step.field} does not take percent or ratio filter units.")
-            if step.field == "SORTINO RATIO" and value.unit != "ratio":
-                raise InvalidRatioFilter("Use ratio units, not percent, for SORTINO RATIO.")
-            amount = float(Decimal(str(value.amount)).scaleb(-2)) if value.unit == "percent" else value.amount
-            normalized.append(amount)
-        else:
-            if ratio_field and require_ratio_units:
                 raise InvalidRatioFilter(
-                    f"Provide an amount and a unit of percent or ratio for {step.field}. Keep the user's original scale."
+                    f"{step.field} does not take percent or ratio filter units.",
+                    field=step.field,
+                    code="unexpected_ratio_unit",
+                    hint="Use a plain numeric or string filter for non-ratio columns.",
                 )
-            normalized.append(value)
-    return step.model_copy(update={"value": normalized if isinstance(step.value, list) else normalized[0]})
+            if step.field == "SORTINO RATIO" and value.unit != "ratio":
+                raise InvalidRatioFilter(
+                    "Use ratio units, not percent, for SORTINO RATIO.",
+                    field=step.field,
+                    code="incompatible_unit",
+                    hint="SORTINO RATIO only accepts unit='ratio'.",
+                )
+            amount, scale = _parse_ratio_string_or_number(value)
+            detected_scales.add(scale)
+            normalized.append(amount)
+            continue
+
+        parsed_amount, parsed_scale = _parse_ratio_string_or_number(value)
+        if parsed_amount is not None:
+            if not ratio_field:
+                raise InvalidRatioFilter(
+                    f"{step.field} does not take percent filter values.",
+                    field=step.field,
+                    code="unexpected_ratio_unit",
+                )
+            if step.field == "SORTINO RATIO":
+                raise InvalidRatioFilter(
+                    "Use ratio units, not percent, for SORTINO RATIO.",
+                    field=step.field,
+                    code="incompatible_unit",
+                )
+            detected_scales.add(parsed_scale)
+            normalized.append(parsed_amount)
+            continue
+
+        if ratio_field and require_ratio_units:
+            # 裸数字仅在无法唯一判断量纲时才拦截；若为布尔等非法类型仍报错
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise InvalidRatioFilter(
+                    f"Provide an amount and a unit of percent or ratio for {step.field}.",
+                    field=step.field,
+                    code="invalid_ratio_type",
+                    hint="Use RatioValue(amount=..., unit='percent'|'ratio').",
+                )
+            raise InvalidRatioFilter(
+                f"Provide an amount and a unit of percent or ratio for {step.field}. Keep the user's original scale.",
+                field=step.field,
+                code="missing_unit",
+                hint="Clarify whether the threshold is percent (e.g. 50% -> 0.5) or decimal ratio (e.g. 0.5).",
+            )
+        normalized.append(value)
+
+    updated = step.model_copy(update={"value": normalized if isinstance(step.value, list) else normalized[0]})
+    if ratio_field and detected_scales:
+        # 挂载轻量属性供上层 metadata 读取，不影响 Pydantic 序列化
+        object.__setattr__(updated, "__ratio_scale__", next(iter(detected_scales)) if len(detected_scales) == 1 else "mixed")
+    return updated
 
 
 def _iso_day(value):
@@ -252,7 +347,12 @@ def _iso_day(value):
                 return day
         except ValueError:
             pass
-    raise InvalidDateFilter("Use a full calendar date in YYYY-MM-DD format for a date comparison.")
+    raise InvalidDateFilter(
+        "Use a full calendar date in YYYY-MM-DD format for a date comparison.",
+        field="DATE",
+        code="invalid_date_format",
+        hint="Expected YYYY-MM-DD.",
+    )
 
 
 def validate_query_fields(query, catalog, *, require_ratio_units=False):
@@ -279,18 +379,35 @@ def validate_query_fields(query, catalog, *, require_ratio_units=False):
                 raise ValueError(f"Query step {index}: Start from a strategy table or industry membership.")
             step = step.model_copy(update={"field": resolve(step.field, source, "field")})
             if isinstance(step, (DateMonthStep, RecentTradeDaysStep)) and step.field not in DATE_FIELDS:
-                raise InvalidDateFilter(f"Query step {index}: {step.op} requires a date field such as OPEN DATE or CLOSE DATE.")
+                raise InvalidDateFilter(
+                    f"Query step {index}: {step.op} requires a date field such as OPEN DATE or CLOSE DATE.",
+                    field=step.field,
+                    code="non_date_field",
+                )
             if isinstance(step, FilterStep):
                 step = _normalize_ratio_filter(step, require_ratio_units=require_ratio_units)
             if isinstance(step, FilterStep) and step.field in DATE_FIELDS:
                 if step.operator == "contains":
                     raise InvalidDateFilter(
-                        f"Query step {index}: use date_month, recent_trade_days, or a full-date comparison to filter {step.field}."
+                        f"Query step {index}: use date_month, recent_trade_days, or a full-date comparison to filter {step.field}.",
+                        field=step.field,
+                        code="unsupported_date_operator",
+                    )
+                if step.operator == "in" and not isinstance(step.value, (list, ResultReference)):
+                    raise InvalidDateFilter(
+                        f"Query step {index}: 'in' operator requires a list of dates for {step.field}.",
+                        field=step.field,
+                        code="invalid_in_value",
                     )
                 if not isinstance(step.value, ResultReference):
                     values = step.value if isinstance(step.value, list) else [step.value]
                     for value in values:
-                        _iso_day(value)
+                        try:
+                            _iso_day(value)
+                        except InvalidDateFilter as exc:
+                            raise InvalidDateFilter(
+                                str(exc), field=step.field, code=exc.code, hint=exc.hint,
+                            ) from exc
             if isinstance(step, GroupCountStep) and step.distinct is not None:
                 step = step.model_copy(update={"distinct": resolve(step.distinct, source, "distinct")})
         attribute = "industry" if isinstance(step, IndustryMembersStep) else "value"
@@ -301,7 +418,11 @@ def validate_query_fields(query, catalog, *, require_ratio_units=False):
             field = resolve(reference.field, sources[reference.step - 1], attribute)
             if (require_ratio_units and isinstance(step, FilterStep)
                     and step.field in RATIO_FIELDS and field not in RATIO_FIELDS):
-                raise InvalidRatioFilter(f"Use an earlier ratio field as a reference for {step.field}.")
+                raise InvalidRatioFilter(
+                    f"Use an earlier ratio field as a reference for {step.field}.",
+                    field=step.field,
+                    code="incompatible_reference_field",
+                )
             step = step.model_copy(update={attribute: reference.model_copy(update={"field": field})})
         if isinstance(step, TableStep):
             source = (step.table, catalog[step.table])
@@ -455,7 +576,6 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
         frame = data["df"]
         if frame.empty:
             frame = frame.reindex(columns=data["columns"])
-        # Trend sparklines stay in category results for display, outside the queryable schema.
         cleaned = frame.drop(columns=["DAILY RETURN"], errors="ignore").copy()
         if "IND" in cleaned:
             cleaned["IND"] = cleaned["IND"].map(_industry_name, na_action="ignore")
@@ -467,6 +587,7 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
     origins = []
     origin = None
     metadata = {}
+    ratio_scales = {}
     for index, step in enumerate(query.steps, 1):
         try:
             if isinstance(step, TableStep):
@@ -491,6 +612,9 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
                 if isinstance(step, (FilterStep, DateMonthStep, RecentTradeDaysStep, SortStep)) and step.field not in frame:
                     raise ValueError(f"Column {step.field!r} is unavailable. Choose from {', '.join(frame.columns)}.")
                 if isinstance(step, FilterStep):
+                    scale = getattr(step, "__ratio_scale__", None)
+                    if scale and step.field in RATIO_FIELDS:
+                        ratio_scales[step.field] = scale
                     frame = _filter(frame, step, _result_value(step.value, frames))
                 elif isinstance(step, DateMonthStep):
                     dates = _calendar_dates(frame[step.field]).dt
@@ -536,6 +660,8 @@ def execute_strategy_query(query, *, tables, get_dashboard, offset=0, limit=10):
         except ValueError as exc:
             raise ValueError(f"Query step {index}: {exc}") from exc
 
+    if ratio_scales:
+        metadata["ratio_unit_scales"] = ratio_scales
     total = len(frame)
     if metadata.get("holdings_available") and "HELD" in frame:
         metadata["held_count"] = int(frame["HELD"].sum())
