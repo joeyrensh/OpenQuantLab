@@ -2058,7 +2058,7 @@
           ? response.reply || "Query complete."
           : scheduledWatches.length ? "Following scheduled execution log."
           : response.results?.length ? "Query complete." : "Connected to task.";
-        if (response.has_observations && response.reply && !response.streamed_charts) {
+        if (response.reply && !response.streamed_charts) {
           node("p", response.reply, progress);
           turn.reply = response.reply;
         }
@@ -2070,8 +2070,15 @@
         for (const {task} of scheduledWatches) watchScheduled(task);
         finishActivity(heading.textContent);
       } else {
-        heading.textContent = response.reply || "No results to display.";
-        finishActivity("Request closed. No action submitted.");
+        if (response.reply) {
+          heading.textContent = "Response";
+          node("p", response.reply, progress);
+          turn.reply = response.reply;
+          finishActivity("Response complete.");
+        } else {
+          heading.textContent = "No results to display.";
+          finishActivity("Request closed. No action submitted.");
+        }
       }
     } catch (error) {
       if (conversation !== conversationId) return;

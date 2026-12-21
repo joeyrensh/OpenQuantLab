@@ -318,7 +318,6 @@ def register_mobile_chat(server, session_claims):
     @server.get(PREFIX)
     async def page(request: Request):
         require_https(request)
-        # A fresh document always references assets from this deployment.
         document = (ASSETS / "index.html").read_text(encoding="utf-8")
         for filename, asset in CHAT_ASSETS.items():
             url = f"{PREFIX}/static/{filename}"
@@ -386,7 +385,6 @@ def register_mobile_chat(server, session_claims):
 
     @server.post(PREFIX + "/messages")
     async def messages(request: Request, message: ChatMessage):
-        # Older Chat pages already send a conversation ID but use login-scoped task endpoints.
         role, owner = authorize(request, post=True,
                                 conversation_id=message.conversation_id if message.tab_scoped else None)
         if not message.text.strip():
@@ -652,6 +650,9 @@ def register_mobile_chat(server, session_claims):
                 observations = []
                 observed_calls = []
                 whole_page_checks = {}
+                validation_feedback = None
+                last_error_sig = None
+                repeat_error_count = 0
                 continuation_view = pending_clarification.view_after_market(text) if pending_clarification else None
                 pending_analysis = (AnalysisClarification.model_validate(pending_clarification.analysis)
                                     if pending_clarification and pending_clarification.analysis else None)
@@ -664,6 +665,17 @@ def register_mobile_chat(server, session_claims):
                     candidate = pending_analysis.action
                     if isinstance(candidate, (StrategyResearchIntent, AnalysisPresetIntent)):
                         completed_analysis = candidate.model_copy(update={"view": continuation_view})
+
+                def record_retry_error(sig, *, feedback=None):
+                    nonlocal last_error_sig, repeat_error_count, validation_feedback
+                    if feedback is not None:
+                        validation_feedback = feedback
+                    if sig == last_error_sig:
+                        repeat_error_count += 1
+                    else:
+                        last_error_sig = sig
+                        repeat_error_count = 1
+                    return repeat_error_count >= 2
 
                 for remaining in range(iterations, 0, -1):
                     observed_lookup = instrument_evidence.lookup()
@@ -703,10 +715,15 @@ def register_mobile_chat(server, session_claims):
                                     observed_lookup=observed_lookup,
                                     last_instrument_ambiguous=message.last_instrument_ambiguous,
                                     observed_instrument_ambiguous=instrument_evidence.ambiguous,
+                                    validation_feedback=validation_feedback,
                                 )
-                    except (ValidationError, InvalidPlan):
-                        LOG.warning("Strategy Assistant generated an invalid plan.")
+                    except (ValidationError, InvalidPlan) as exc:
+                        LOG.warning("Strategy Assistant generated an invalid plan: %s", type(exc).__name__)
+                        sig = (type(exc).__name__, str(exc)[:120])
                         observations.append({"error": "The plan did not match the declared schema. Return a valid plan."})
+                        if record_retry_error(sig) and remaining > 1:
+                            return clarify("请明确你要查询的指标、筛选条件或目标页面。" if chinese else
+                                           "Please clarify the target metric, filter condition, or page.")
                         continue
 
                     explicit_goal_switch = bool(
@@ -783,6 +800,7 @@ def register_mobile_chat(server, session_claims):
                         pending_preset = bool(
                             pending_analysis and isinstance(pending_analysis.action, AnalysisPresetIntent)
                         )
+
                         def preset_value(action):
                             selected = []
                             if action.preset:
@@ -883,6 +901,7 @@ def register_mobile_chat(server, session_claims):
                             industry_catalogs=conversation.industry_catalogs,
                             max_stock_lists=conversation.max_stock_lists,
                             listed_group_ids=conversation.listed_group_ids,
+                            validation_feedback=validation_feedback,
                         )
                     except ScopeBindingNeeded as exc:
                         result = exc.result
@@ -914,24 +933,35 @@ def register_mobile_chat(server, session_claims):
                                 )
                                 await emit("planning_summary", {"round": round_number, "text": summary})
                             return clarify(result.zh if chinese else result.en)
+                    except ValidationLoopExhausted as exc:
+                        return clarify("筛选条件多次校验未通过，请明确指标阈值及其单位（百分比或小数比例）。" if chinese else
+                                       f"Filter validation repeated: {exc}. Specify the threshold and unit.")
                     except InvalidPresetSelector as exc:
-                        if remaining > 1:
-                            observations.append({
-                                "error_code": "invalid_preset_selector",
-                                "error": str(exc) + " Keep the requested analysis scope and verified result_ref.",
-                            })
+                        sig = ("InvalidPresetSelector", str(exc)[:120])
+                        observations.append({
+                            "error_code": "invalid_preset_selector",
+                            "error": str(exc) + " Keep the requested analysis scope and verified result_ref.",
+                        })
+                        if remaining > 1 and not record_retry_error(sig):
                             continue
                         return clarify("请确认要执行的分析预设名称或编号。" if chinese else
                                        "Confirm the name or number of the analysis preset.")
                     except InvalidQueryPlan as exc:
-                        if remaining > 1:
-                            observations.append({"error": str(exc)})
+                        sig = ("InvalidQueryPlan", str(exc)[:120])
+                        observations.append({"error": str(exc)})
+                        if remaining > 1 and not record_retry_error(sig):
                             continue
                         return clarify("请确认要分析的数据来源和筛选范围。" if chinese else
                                        "Which dataset and filters should I use for this analysis?")
                     except (InvalidDateFilter, InvalidRatioFilter) as exc:
-                        if remaining > 1:
-                            observations.append({"error": str(exc)})
+                        sig = validation_error_signature(exc)
+                        feedback = {
+                            "error_type": type(exc).__name__,
+                            "message": str(exc),
+                            "signature": list(sig),
+                        }
+                        observations.append({"error": str(exc)})
+                        if remaining > 1 and not record_retry_error(sig, feedback=feedback):
                             continue
                         if isinstance(exc, InvalidRatioFilter):
                             return clarify("请明确筛选阈值及其单位（百分比或小数比例）。" if chinese else
@@ -946,6 +976,10 @@ def register_mobile_chat(server, session_claims):
                                        f"The industry lookup for {industry.query} needs a market.")
                             await emit("planning_summary", {"round": round_number, "text": summary})
                         return clarify(str(exc), proposal, industry_lookup=industry)
+
+                    validation_feedback = None
+                    last_error_sig = None
+                    repeat_error_count = 0
                     guardrails.enforce_tool_access(actions, role, allowed, offered)
 
                     industry_actions = {action.name for action in actions}
