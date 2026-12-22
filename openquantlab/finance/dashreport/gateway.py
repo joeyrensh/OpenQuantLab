@@ -790,6 +790,47 @@ def register_mobile_chat(server, session_claims):
                         )
                         if not has_results and reply.endswith(("?", "？")):
                             return clarify(reply)
+
+                        # 1. 拦截无真实 confirmation 载荷时的“假确认卡”话术
+                        fake_confirm_markers = (
+                            "确认下方卡片",
+                            "点击 **Confirm**",
+                            "点击 Confirm",
+                            "Prepared confirmation card",
+                        )
+                        if any(marker in reply for marker in fake_confirm_markers):
+                            LOG.warning(
+                                "Blocked fake confirmation text without confirmation payload: %r",
+                                reply[:200],
+                            )
+                            reply = (
+                                "当前尚未生成可确认的回测卡片，请明确指定要回测的标的或范围后再试。"
+                                if chinese
+                                else "No confirmation card was generated yet; specify the target symbols or range to retry."
+                            )
+
+                        # 2. 合并/去重完全相同的 query_table 输出，减少重叠表格
+                        deduped_outputs = []
+                        seen_table_sigs = set()
+                        for out in collected_outputs:
+                            if out.get("tool") == "query_table":
+                                d = out.get("data") or {}
+                                sig = (
+                                    d.get("view"),
+                                    d.get("table"),
+                                    d.get("offset"),
+                                    d.get("next_offset"),
+                                    d.get("total"),
+                                    tuple(
+                                        (r.get("SYMBOL"), r.get("IDX"))
+                                        for r in (d.get("rows") or [])
+                                    ),
+                                )
+                                if sig in seen_table_sigs:
+                                    continue
+                                seen_table_sigs.add(sig)
+                            deduped_outputs.append(out)
+
                         conversation.clarification = None
                         if industry_groups and not reply:
                             count = sum(len(g.get("rows") or ()) for g in industry_groups)
@@ -798,7 +839,7 @@ def register_mobile_chat(server, session_claims):
                         conversation.record_turn(text, f"{tools_tag}{reply or 'Displayed requested results.'}")
                         return {
                             "reply": reply,
-                            "results": collected_outputs,
+                            "results": deduped_outputs,
                             "watches": collected_watches,
                             "scheduled_watches": collected_scheduled_watches,
                             "streamed_charts": streamed_charts,
