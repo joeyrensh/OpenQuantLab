@@ -381,8 +381,21 @@ def planner_observation(output):
 def analysis_scope_summary(query, result, chinese):
     windows = iter(result.get("trade_date_windows") or [])
     labels = []
-    operators = {"eq": "=", "ne": "≠", "gt": ">", "gte": "≥", "lt": "<", "lte": "≤",
-                 "contains": "包含" if chinese else "contains", "in": "属于" if chinese else "in"}
+    operators = {
+        "eq": "=",
+        "ne": "≠",
+        "not_eq": "≠",
+        "gt": ">",
+        "gte": "≥",
+        "lt": "<",
+        "lte": "≤",
+        "contains": "包含" if chinese else "contains",
+        "not_contains": "不包含" if chinese else "not_contains",
+        "exclude": "排除" if chinese else "exclude",
+        "excludes": "排除" if chinese else "excludes",
+        "in": "属于" if chinese else "in",
+        "not_in": "排除" if chinese else "not_in",
+    }
     for step in query.model_dump(mode="json")["steps"][1:]:
         match step["op"]:
             case "recent_trade_days":
@@ -403,14 +416,14 @@ def analysis_scope_summary(query, result, chinese):
                     value = f"{value * 100:g}%"
                 elif isinstance(value, list):
                     value = ", ".join(str(item) for item in value)
-                labels.append(f"{step['field']} {operators[step['operator']]} {value}")
+                op_label = operators.get(step["operator"], step["operator"])
+                labels.append(f"{step['field']} {op_label} {value}")
             case "sort":
                 direction = ("升序" if step["direction"] == "asc" else "降序") if chinese else step["direction"]
                 labels.append(f"{step['field']} {direction}")
             case "top":
                 labels.append(f"前 {step['n']} 条" if chinese else f"First {step['n']} rows")
     return " · ".join(labels)
-
 
 def instrument_group_label(group, catalog, chinese):
     if isinstance(group, InstrumentSet):

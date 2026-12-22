@@ -58,9 +58,9 @@ class RatioValue(QueryModel):
 class FilterStep(QueryModel):
     op: Literal["filter"]
     field: str
-    operator: Literal["eq", "ne", "gt", "gte", "lt", "lte", "contains", "in"]
+    operator: Literal["eq", "ne", "gt", "gte", "lt", "lte", "contains", "not_contains", "in"]
     value: str | int | float | bool | RatioValue | list[str | int | float | RatioValue] | ResultReference = Field(
-        description="For contains, a list matches any text value. Filters in separate steps are combined with AND. "
+        description="For contains/not_contains, a list matches any text value. Filters in separate steps are combined with AND. "
                     "Use a value with explicit amount and unit for a ratio field, or a reference to an earlier ratio."
     )
 
@@ -262,7 +262,7 @@ def _parse_ratio_string_or_number(value):
 
 def _normalize_ratio_filter(step, *, require_ratio_units):
     ratio_field = step.field in RATIO_FIELDS
-    if ratio_field and step.operator == "contains":
+    if ratio_field and step.operator in {"contains", "not_contains"}:
         raise InvalidRatioFilter(
             f"Use a numeric comparison for {step.field}.",
             field=step.field,
@@ -391,7 +391,7 @@ def validate_query_fields(query, catalog, *, require_ratio_units=False):
             if isinstance(step, FilterStep):
                 step = _normalize_ratio_filter(step, require_ratio_units=require_ratio_units)
             if isinstance(step, FilterStep) and step.field in DATE_FIELDS:
-                if step.operator == "contains":
+                if step.operator in {"contains", "not_contains"}:
                     raise InvalidDateFilter(
                         f"Query step {index}: use date_month, recent_trade_days, or a full-date comparison to filter {step.field}.",
                         field=step.field,
@@ -480,14 +480,16 @@ def _filter(frame, step, value):
             value = [pd.Timestamp(_iso_day(item)) for item in value]
         else:
             value = pd.Timestamp(_iso_day(value))
-    if op == "contains":
+    if op in {"contains", "not_contains"}:
         values = value if isinstance(value, list) else [value]
         if not values or any(not isinstance(item, str) for item in values):
-            raise ValueError("Contains needs one or more text values.")
+            raise ValueError("Contains/not_contains needs one or more text values.")
         text = column.astype("string")
         mask = text.str.contains(values[0], case=False, regex=False, na=False)
         for item in values[1:]:
             mask |= text.str.contains(item, case=False, regex=False, na=False)
+        if op == "not_contains":
+            mask = ~mask
     elif op == "in" or isinstance(value, list) and op in ("eq", "ne"):
         mask = column.isin(value if isinstance(value, list) else [value])
         if op == "ne":
