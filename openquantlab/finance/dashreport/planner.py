@@ -543,14 +543,34 @@ def resolve_analysis_list(terms, market):
 
 
 def validate_context_list_query(query, view):
-    source, *steps = query.steps
+    raw_steps = list(query.steps or ())
+    if not raw_steps:
+        raise ValueError("A context list must be based on an instrument table and preserve its rows.")
+
+    normalized_steps = []
+    changed = False
+    for idx, step in enumerate(raw_steps):
+        if isinstance(step, dict):
+            LOG.warning(
+                "validate_context_list_query received raw dict step idx=%d view=%s step=%r",
+                idx,
+                view,
+                step,
+            )
+            step = StrategyQuery.model_validate({"view": view, "steps": [step]}).steps[0]
+            changed = True
+        normalized_steps.append(step)
+
+    source, *steps = normalized_steps
     if (
         query.view != view or not isinstance(source, TableStep)
         or source.table not in {"detail", "detail_short", "cn_etf"}
         or source.view not in (None, view)
-        or any(step.op not in {"filter", "date_month", "recent_trade_days", "sort", "top"} for step in steps)
+        or any(getattr(step, "op", None) not in {"filter", "date_month", "recent_trade_days", "sort", "top"} for step in steps)
     ):
         raise ValueError("A context list must be based on an instrument table and preserve its rows.")
-    return validate_query_fields(query, query_field_catalog())
+
+    target_query = query.model_copy(update={"steps": normalized_steps}) if changed else query
+    return validate_query_fields(target_query, query_field_catalog())
 
 

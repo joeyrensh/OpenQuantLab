@@ -596,13 +596,44 @@ def register_mobile_chat(server, session_claims):
                                 type(getattr(artifact, "reference", None)).__name__,
                                 hasattr(getattr(artifact, "reference", None), "query"),
                                 raw_query.get("steps"),
-                            )                            
+                            )
                             if artifact.kind != "query_result":
                                 raise ValueError(f"Artifact {artifact_id} is not a filterable table query_result.")
                             base_query = artifact.reference.query
                             extra_steps = raw_query.get("steps") or []
-                            merged = base_query.model_copy(update={"steps": [*base_query.steps, *extra_steps]})
-                            validated_query = validate_context_list_query(merged, base_query.view)
+                            if not isinstance(extra_steps, list):
+                                raise ValueError("query.steps must be a list.")
+                            LOG.info(
+                                "query_strategy_data merge artifact_id=%s view=%s base_steps=%d extra_steps=%r",
+                                artifact_id,
+                                base_query.view,
+                                len(base_query.steps),
+                                extra_steps,
+                            )
+                            try:
+                                parsed_extra = StrategyQuery.model_validate({
+                                    "view": base_query.view,
+                                    "steps": extra_steps,
+                                }).steps
+                            except ValidationError as exc:
+                                LOG.warning(
+                                    "query_strategy_data extra_steps invalid artifact_id=%s extra_steps=%r err=%s",
+                                    artifact_id,
+                                    extra_steps,
+                                    exc,
+                                )
+                                raise ValueError(f"Invalid extra query steps: {exc}") from exc
+                            merged = base_query.model_copy(update={"steps": [*base_query.steps, *parsed_extra]})
+                            try:
+                                validated_query = validate_context_list_query(merged, base_query.view)
+                            except Exception as exc:
+                                LOG.warning(
+                                    "validate_context_list_query failed artifact_id=%s merged_types=%r",
+                                    artifact_id,
+                                    [type(s).__name__ for s in merged.steps],
+                                    exc_info=exc,
+                                )
+                                raise
                         else:
                             validated_query = StrategyQuery.model_validate(raw_query)
                             fields = (catalog or {}).get("query_fields") or query_field_catalog()
