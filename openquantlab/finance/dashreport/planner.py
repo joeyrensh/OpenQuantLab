@@ -450,6 +450,9 @@ def select_llm_tools(mcp_tools):
             })
             continue
         schema = dict(tool.get("schema") or {"type": "object", "properties": {}})
+        if name in {"submit_stock_analysis", "submit_custom_research"} and isinstance(schema.get("properties"), dict):
+            props = {k: v for k, v in schema["properties"].items() if k != "backtest_context"}
+            schema = {**schema, "properties": props}
         if name == "update_settings" and isinstance(schema.get("properties"), dict):
             # expected_revision is fetched automatically during write preview.
             props = {k: v for k, v in schema["properties"].items() if k != "expected_revision"}

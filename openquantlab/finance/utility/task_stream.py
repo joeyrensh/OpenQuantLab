@@ -7,6 +7,7 @@ from watchfiles import awatch
 
 ANALYSIS_PREVIEW_PREFIX = "openquantlab:analysis-preview:"
 ANALYSIS_REASONING_PREFIX = "openquantlab:analysis-reasoning:"
+ANALYSIS_THINKING_PREFIX = "openquantlab:analysis-thinking:"
 CRON_LOG_PREFIX = "openquantlab:cron-log:"
 SCHEDULED_LOG_STATE_PREFIX = "openquantlab:scheduled-log-state:"
 

@@ -41,7 +41,8 @@ from finance.utility.strategy_query import (
     execute_strategy_query, query_field_catalog, validate_analysis_scope_query,
 )
 from finance.utility.task_stream import (
-    ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
+    ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, ANALYSIS_THINKING_PREFIX,
+    CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
 )
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
@@ -746,14 +747,18 @@ def list_analysis_presets() -> dict[str, Any]:
 
 @admin_server.tool(annotations=WRITE)
 def submit_stock_analysis(symbol: str, view: View | None = None,
-                          run_id: str | None = None) -> dict[str, Any]:
+                          run_id: str | None = None,
+                          backtest_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """SUPERADMIN. Prepare standard single-stock AI analysis (`stock_analysis`) for one company or ETF.
 
     Pass symbol as ticker, bare 6-digit CN code, or company name. Optionally specify view
     (cn, us, cn_dynamic, us_dynamic, or backtest with run_id).
     """
     resolved_view: View = view or "cn"
-    return submit_analysis(view=resolved_view, kind="stock_analysis", symbol=symbol, run_id=run_id)
+    return submit_analysis(
+        view=resolved_view, kind="stock_analysis", symbol=symbol,
+        run_id=run_id, backtest_context=backtest_context,
+    )
 
 
 @admin_server.tool(annotations=WRITE)
@@ -783,7 +788,8 @@ def submit_custom_research(prompt: str, view: View | None = None,
                            artifact_id: str | None = None,
                            local_query: StrategyQuery | None = None,
                            year_return: bool = False,
-                           run_id: str | None = None) -> dict[str, Any]:
+                           run_id: str | None = None,
+                           backtest_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """SUPERADMIN. Prepare free-form AI research / Custom Query combining local portfolio/price data and web research.
 
     Scope options:
@@ -800,6 +806,7 @@ def submit_custom_research(prompt: str, view: View | None = None,
     return submit_analysis(
         view=view, kind="custom_query", symbol=symbol, symbols=symbols,
         prompt=prompt, run_id=run_id, local_query=local_query, year_return=year_return,
+        backtest_context=backtest_context,
     )
 
 
@@ -809,7 +816,8 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                     preset: str | None = None, run_id: str | None = None,
                     local_query: StrategyQuery | None = None, year_return: bool = False,
                     scope_symbols: list[str] | None = None,
-                    symbols: Annotated[list[str], Field(min_length=1, max_length=100)] | None = None) -> dict[str, Any]:
+                    symbols: Annotated[list[str], Field(min_length=1, max_length=100)] | None = None,
+                    backtest_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """SUPERADMIN. Run the exact Dash AI Analysis or Custom Query backend asynchronously.
     A supplied symbol may be a company name or bare code. It is resolved using the market's latest daily data.
     For page holdings questions, name the holdings in your prompt. For backtest context, pass run_id.
@@ -828,14 +836,30 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
         raise ValueError("An explicit analysis list requires a strategy-page Custom Query without another scope.")
     context = None
     if view == "backtest":
-        if not run_id:
+        if run_id:
+            check_run(run_id)
+            result = ops.backtest_result(run_id)
+            context = {"kind": "backtest", "market": result["market"],
+                       "date": result["date"], "symbols": result["s"], "run_id": run_id}
+            market = result["market"]
+        elif isinstance(backtest_context, dict):
+            bt_market = str(backtest_context.get("market") or "").lower()
+            bt_symbols = backtest_context.get("symbols")
+            if bt_market not in ("cn", "us") or not bt_symbols:
+                raise ValueError("backtest_context requires a valid market ('cn' or 'us') and symbols.")
+            context = {
+                "kind": "backtest",
+                "market": bt_market,
+                "date": str(backtest_context.get("date") or ""),
+                "symbols": bt_symbols,
+                "run_id": None,
+            }
+            market = bt_market
+        else:
             raise ValueError("run_id is required for backtest analysis")
-        check_run(run_id)
-        result = ops.backtest_result(run_id)
-        context = {"kind": "backtest", "market": result["market"],
-                   "date": result["date"], "symbols": result["s"], "run_id": run_id}
-        market = result["market"]
     else:
+        if backtest_context is not None:
+            raise ValueError("backtest_context is only supported when view='backtest'.")
         ops.validate_view(view)
         market = view.split("_", 1)[0]
     if symbols is not None and FileInfo.resolve_analysis_symbols(market, symbols) != symbols:
@@ -878,17 +902,18 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
             raise ValueError("A selected-symbol analysis requires one matching symbol in the confirmed holdings.")
         scope_symbols = verified_symbols
 
-    def execute(job_id, progress, text_delta, reasoning_delta):
+    def execute(job_id, progress, text_delta, reasoning_delta, thinking_delta=None):
         from finance.utility.llm_client import get_llm_settings, load_llm_prompt, request_llm
 
         def omit_reasoning(_):
             return None
 
+        thinking_cb = thinking_delta or omit_reasoning
         analysis_context = context
         if kind == "stock_analysis":
             answer = request_llm(
                 get_llm_settings("stock_analysis"), load_llm_prompt("stock_analysis", symbol=selected),
-                on_text_delta=text_delta, on_progress=progress, on_thinking_delta=omit_reasoning,
+                on_text_delta=text_delta, on_progress=progress, on_thinking_delta=thinking_cb,
                 on_reasoning_summary_delta=lambda delta: reasoning_delta("answer", delta),
             )
         else:
@@ -907,7 +932,7 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                     )
             answer = run_custom_query(
                 prompt, page=view, selected_symbol=selected, query_context=analysis_context,
-                on_text_delta=text_delta, on_progress=progress, on_thinking_delta=omit_reasoning,
+                on_text_delta=text_delta, on_progress=progress, on_thinking_delta=thinking_cb,
                 on_reasoning_summary_delta=reasoning_delta,
             )
         result = {"analysis": answer, "view": view, "symbol": selected or None, "run_id": run_id}
@@ -940,6 +965,7 @@ async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False,
     previous = []
     previous_preview = ""
     previous_reasoning = {}
+    previous_thinking = ""
     previous_log = None
     async with aclosing(JOBS.watch(job_id, admin().name, include_cron_log=stream_cron_log)) as states:
         async for state in states:
@@ -963,6 +989,11 @@ async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False,
                 step += 1
                 await ctx.report_progress(step, message=ANALYSIS_REASONING_PREFIX + json.dumps(reasoning, ensure_ascii=False))
                 previous_reasoning = reasoning
+            thinking = state.get("analysis_thinking", "")
+            if stream_analysis and thinking and thinking != previous_thinking:
+                step += 1
+                await ctx.report_progress(step, message=ANALYSIS_THINKING_PREFIX + thinking)
+                previous_thinking = thinking
             log = state.get("cron_log")
             if stream_cron_log and log and log != previous_log:
                 step += 1

@@ -31,7 +31,8 @@ from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
 from finance.utility.llm_client import LLMOutputLimitError, LLMResponseError, get_llm_settings
 from finance.utility.strategy_query import StrategyQuery, query_field_catalog, validate_query_fields
 from finance.utility.task_stream import (
-    ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
+    ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, ANALYSIS_THINKING_PREFIX,
+    CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX,
 )
 from finance.dashreport.planner import (
     ACCOUNT_CONFIRM_PATH, ACCOUNT_WRITE, ACTIVE, ADMIN_READ, ADMIN_WRITE, ANALYSIS, ASSETS, BACKTEST, AccountConfirmation,
@@ -154,6 +155,9 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
                 return
             if message.startswith(ANALYSIS_REASONING_PREFIX):
                 await emit("analysis_reasoning", json.loads(message.removeprefix(ANALYSIS_REASONING_PREFIX)))
+                return
+            if message.startswith(ANALYSIS_THINKING_PREFIX):
+                await emit("analysis_thinking", {"text": message.removeprefix(ANALYSIS_THINKING_PREFIX)})
                 return
         await emit("tool", {
             **event, "phase": "progress", "current": current,

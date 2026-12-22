@@ -1,13 +1,13 @@
 # finance/dashreport/table_callback.py
 
 import asyncio
+from contextlib import suppress
 import os
 import re
 import sys
-import threading
 from time import monotonic
 
-import httpx
+from fastapi import HTTPException
 from dash import (
     callback,
     Output,
@@ -28,13 +28,8 @@ from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
 from finance.dashreport.pages.analysis_panel import ANALYSIS_PLACEHOLDER, analysis_id
 from finance.dashreport.pages.common_prompt_presets import common_prompt_for_value
-from finance.utility.llm_client import (
-    get_llm_settings,
-    load_llm_prompt,
-    request_llm,
-    show_full_dash_process,
-)
-from finance.utility.custom_query import run_custom_query
+from finance.dashreport.gateway import MCPServiceError, call_tool, connect_mcp
+from finance.utility.llm_client import show_full_dash_process
 
 AI_SNAPSHOT_INTERVAL = 0.25
 AI_TIMEOUT_SECONDS = 242
@@ -55,6 +50,186 @@ def _analysis_for_selection(task, selection):
     original = task["selection"]
     fields = ("page", "table", "symbol", "query_context")
     return task if all(original.get(field) == selection.get(field) for field in fields) else None
+
+
+def _build_mcp_analysis_call(cell_info: dict, edited_text: str) -> tuple[str, dict]:
+    """Translate a Dash table cell selection and optional custom prompt into an MCP tool call."""
+    is_custom_query = bool(edited_text)
+    symbol = cell_info.get("symbol", "")
+    query_context = cell_info.get("query_context")
+    is_backtest = (
+        cell_info.get("table") == "trade"
+        or (isinstance(query_context, dict) and query_context.get("kind") == "backtest")
+    )
+    if is_backtest:
+        view = "backtest"
+        ctx_dict = query_context if isinstance(query_context, dict) else {}
+        run_id = ctx_dict.get("run_id") or None
+        backtest_context = None if run_id else {
+            "market": ctx_dict.get("market") or cell_info.get("page", ""),
+            "symbols": ctx_dict.get("symbols") or "",
+            "date": ctx_dict.get("date") or "",
+        }
+    else:
+        view = cell_info.get("page", "")
+        run_id = None
+        backtest_context = None
+
+    if is_custom_query:
+        args = {"prompt": edited_text, "view": view, "symbol": symbol}
+        tool_name = "submit_custom_research"
+    else:
+        args = {"symbol": symbol, "view": view}
+        tool_name = "submit_stock_analysis"
+
+    if run_id:
+        args["run_id"] = run_id
+    if backtest_context is not None:
+        args["backtest_context"] = backtest_context
+    return tool_name, args
+
+
+def _format_reasoning_fallback(reasoning: dict) -> str:
+    parts = []
+    if reasoning.get("planner"):
+        parts.append(f"**Query planner**\n\n{reasoning['planner']}")
+    if reasoning.get("answer"):
+        parts.append(reasoning["answer"])
+    return "\n\n".join(parts)
+
+
+async def stream_mcp_analysis(cell_info: dict, edited_text: str):
+    """Submit an AI analysis via MCP and yield throttled Dash UI snapshots including live Markdown preview."""
+    is_custom_query = bool(edited_text)
+    symbol = cell_info.get("symbol", "")
+    name = cell_info.get("name", "")
+    stock_header = f"Symbol: {symbol} Name: {name.strip('88+')}:" if not is_custom_query else ""
+    task_context = {"selection": cell_info, "prompt": edited_text}
+    yield {**task_context, "status": "starting"}
+
+    show_full_process = await asyncio.to_thread(show_full_dash_process)
+    tool_name, submit_args = _build_mcp_analysis_call(cell_info, edited_text)
+    snapshots: asyncio.Queue[dict] = asyncio.Queue()
+    progress_messages: list[str] = []
+    preview_body = ""
+    thinking_text = ""
+    reasoning_summary: dict[str, str] = {}
+    next_snapshot_at = 0.0
+
+    def put_latest(snapshot: dict):
+        if snapshot.get("status") == "loading" and not snapshots.empty():
+            with suppress(asyncio.QueueEmpty):
+                snapshots.get_nowait()
+        snapshots.put_nowait(snapshot)
+
+    def build_loading_snapshot() -> dict:
+        effective_thinking = thinking_text or _format_reasoning_fallback(reasoning_summary)
+        snap = {
+            "status": "loading",
+            "header": stock_header,
+            "progress": progress_messages.copy(),
+            "thinking": effective_thinking,
+            "show_full_process": show_full_process,
+            "stock_analysis": not is_custom_query,
+        }
+        if preview_body:
+            snap["body"] = preview_body
+        return snap
+
+    def publish_loading(*, force: bool = False):
+        nonlocal next_snapshot_at
+        now = monotonic()
+        if force or now >= next_snapshot_at:
+            put_latest(build_loading_snapshot())
+            next_snapshot_at = now + AI_SNAPSHOT_INTERVAL
+
+    async def on_mcp_event(event: str, data: dict):
+        nonlocal preview_body, thinking_text, reasoning_summary
+        if event == "tool" and data.get("phase") == "progress":
+            msg = data.get("message")
+            if msg and (not progress_messages or progress_messages[-1] != msg):
+                progress_messages.append(str(msg))
+                publish_loading(force=True)
+        elif event == "analysis_preview":
+            text = data.get("text") or ""
+            if text != preview_body:
+                first_chunk = not preview_body and bool(text)
+                preview_body = text
+                publish_loading(force=first_chunk)
+        elif event == "analysis_thinking":
+            text = data.get("text") or ""
+            if text != thinking_text:
+                first_thought = not thinking_text and bool(text)
+                thinking_text = text
+                publish_loading(force=first_thought)
+        elif event == "analysis_reasoning" and isinstance(data, dict):
+            reasoning_summary = data
+            if not thinking_text:
+                publish_loading(force=False)
+
+    async def run_mcp_flow():
+        try:
+            async with connect_mcp("admin") as session:
+                submitted = await call_tool(session, tool_name, submit_args)
+                job_id = submitted.get("job_id")
+                if not job_id:
+                    raise MCPServiceError("MCP did not return an analysis job ID.")
+                final_state = await call_tool(
+                    session,
+                    "watch_job",
+                    {"job_id": job_id, "stream_analysis": True},
+                    emit=on_mcp_event,
+                    watch=True,
+                )
+                if final_state.get("status") == "done":
+                    answer = (final_state.get("result") or {}).get("analysis") or preview_body
+                else:
+                    err = final_state.get("error") or "Analysis job failed."
+                    answer = f"{preview_body}\n\nAI analysis call exception：{err}" if preview_body else f"AI analysis call exception：{err}"
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+            answer = f"{preview_body}\n\nAI analysis call exception：{detail}" if preview_body else f"AI analysis call exception：{detail}"
+        except Exception as exc:
+            answer = f"{preview_body}\n\nAI analysis call exception：{exc}" if preview_body else f"AI analysis call exception：{exc}"
+        put_latest({
+            "status": "success",
+            "header": stock_header,
+            "body": answer,
+            "stock_analysis": not is_custom_query,
+        })
+
+    worker = asyncio.create_task(run_mcp_flow())
+    try:
+        async with asyncio.timeout(AI_TIMEOUT_SECONDS):
+            while True:
+                snapshot = await snapshots.get()
+                if os.getenv("FINANCE_LLM_STREAM_DEBUG") == "1":
+                    print(
+                        f"[Dash AI] status={snapshot['status']} "
+                        f"events={len(snapshot.get('progress', []))} "
+                        f"preview_chars={len(snapshot.get('body', ''))} "
+                        f"reasoning_chars={len(snapshot.get('thinking', ''))}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                yield {**task_context, **snapshot}
+                if snapshot["status"] == "success":
+                    return
+    except TimeoutError:
+        timeout_msg = "⚠️ Analysis timed out; please check and try again."
+        body = f"{preview_body}\n\n{timeout_msg}" if preview_body else timeout_msg
+        yield {
+            **task_context,
+            "status": "timeout",
+            "header": stock_header,
+            "body": body,
+            "stock_analysis": not is_custom_query,
+        }
+    finally:
+        if not worker.done():
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
 
 def _markdown_component(text):
@@ -490,7 +665,8 @@ class TableCallback:
                         f"Previous analysis · {original_symbol}",
                         className="ai-summary-stock-header",
                     ))
-            return style, content, "show" if _analysis_running(task) else "hide"
+            show_spinner = _analysis_running(task) and not (task or {}).get("body")
+            return style, content, "show" if show_spinner else "hide"
 
         @callback(
             Output(analysis_id("global_btn_ai_summary", MATCH), "style"),
@@ -526,119 +702,8 @@ class TableCallback:
                 return
 
             edited_text = (current_text or "").strip()
-            is_custom_query = bool(edited_text)
-            symbol = cell_info.get("symbol", "")
-            name = cell_info.get("name", "")
-            prompt = edited_text or load_llm_prompt("stock_analysis", symbol=symbol)
-            loop = asyncio.get_running_loop()
-            snapshots = asyncio.Queue(maxsize=1)
-            stopped = threading.Event()
-
-            def replace_snapshot(snapshot):
-                if snapshots.full():
-                    snapshots.get_nowait()
-                snapshots.put_nowait(snapshot)
-
-            def send(snapshot):
-                # A slow browser only needs the latest rendered state. The
-                # LLM worker remains independent of WebSocket disconnects.
-                if not stopped.is_set():
-                    try:
-                        loop.call_soon_threadsafe(replace_snapshot, snapshot)
-                    except RuntimeError:
-                        pass
-
-            def llm_worker():
-                streamed_parts = []
-                progress_messages = []
-                thinking_parts = []
-                next_snapshot_at = 0.0
-                stock_header = (
-                    f"Symbol: {symbol} Name: {name.strip('88+')}:"
-                    if not is_custom_query
-                    else ""
-                )
-
-                def publish_snapshot(*, force=False):
-                    nonlocal next_snapshot_at
-                    now = monotonic()
-                    if force or now >= next_snapshot_at:
-                        send({
-                            "status": "loading",
-                            "header": stock_header,
-                            "progress": progress_messages.copy(),
-                            "thinking": "".join(thinking_parts),
-                            "show_full_process": show_full_process,
-                        })
-                        next_snapshot_at = now + AI_SNAPSHOT_INTERVAL
-
-                def publish_progress(message):
-                    if message and (not progress_messages or progress_messages[-1] != message):
-                        progress_messages.append(message)
-                        publish_snapshot(force=True)
-
-                def publish_thinking_delta(delta):
-                    if delta:
-                        thinking_parts.append(str(delta))
-                        publish_snapshot(force=len(thinking_parts) == 1)
-
-                try:
-                    show_full_process = show_full_dash_process()
-                    if is_custom_query:
-                        answer = run_custom_query(
-                            prompt,
-                            page=cell_info.get("page", ""),
-                            selected_symbol=symbol,
-                            query_context=cell_info.get("query_context"),
-                            on_text_delta=streamed_parts.append,
-                            on_progress=publish_progress,
-                            on_thinking_delta=publish_thinking_delta,
-                        )
-                    else:
-                        answer = request_llm(
-                            get_llm_settings("stock_analysis"),
-                            prompt,
-                            on_text_delta=streamed_parts.append,
-                            on_progress=publish_progress,
-                            on_thinking_delta=publish_thinking_delta,
-                        )
-                except Exception as exc:
-                    answer = (
-                        "web search timed out; please try again later."
-                        if isinstance(exc, httpx.TimeoutException)
-                        else f"AI analysis call exception：{exc}"
-                    )
-                    if streamed_parts:
-                        answer = "".join(streamed_parts) + "\n\n" + answer
-
-                send({"status": "success", "body": answer, "stock_analysis": not is_custom_query})
-
-            task_context = {"selection": cell_info, "prompt": edited_text}
-            yield {**task_context, "status": "starting"}
-            threading.Thread(target=llm_worker, name="dash-ai-stream", daemon=True).start()
-            try:
-                async with asyncio.timeout(AI_TIMEOUT_SECONDS):
-                    while True:
-                        snapshot = await snapshots.get()
-                        if os.getenv("FINANCE_LLM_STREAM_DEBUG") == "1":
-                            print(
-                                f"[Dash AI] status={snapshot['status']} "
-                                f"events={len(snapshot.get('progress', []))} "
-                                f"reasoning_chars={len(snapshot.get('thinking', ''))}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                        yield {**task_context, **snapshot}
-                        if snapshot["status"] == "success":
-                            return
-            except TimeoutError:
-                yield {
-                    **task_context,
-                    "status": "timeout",
-                    "body": "⚠️ Analysis timed out; please check and try again.",
-                }
-            finally:
-                stopped.set()
+            async for snapshot in stream_mcp_analysis(cell_info, edited_text):
+                yield snapshot
 
         # Count the filtered rows before paging, entirely in this table's browser callback.
         app.clientside_callback(

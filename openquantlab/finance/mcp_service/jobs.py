@@ -11,6 +11,8 @@ import threading
 import time
 from uuid import uuid4
 
+from finance.utility.app_config import get_positive_config_int
+
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CREDENTIAL = re.compile(
@@ -46,17 +48,44 @@ def cron_log_tail(path):
     return {"offset": end, "text": "\n".join(output[-24:])}
 
 
+ANALYSIS_PREVIEW_LIMIT = 50_000
+ANALYSIS_THINKING_LIMIT = 12_000
+
+
+def configured_job_capacities():
+    return {
+        "analysis": get_positive_config_int("mcp", "analysis_concurrency", 2),
+        "cron": get_positive_config_int("mcp", "cron_concurrency", 1),
+    }
+
+
 class Jobs:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, capacities: dict[str, int] | None = None):
         self.directory = directory
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.instance = uuid4().hex
-        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="openquant-mcp")
-        self.slots = {kind: threading.BoundedSemaphore(1) for kind in ("analysis", "cron")}
+        resolved = capacities or configured_job_capacities()
+        self.capacities = {
+            kind: max(1, int(resolved.get(kind, 1)))
+            for kind in ("analysis", "cron")
+        }
+        self.executor = ThreadPoolExecutor(
+            max_workers=sum(self.capacities.values()),
+            thread_name_prefix="openquant-mcp",
+        )
+        self.slots = {
+            kind: threading.BoundedSemaphore(limit)
+            for kind, limit in self.capacities.items()
+        }
 
     def start(self, kind, owner, operation, *, stream_output=False):
         if not self.slots[kind].acquire(blocking=False):
-            raise ValueError(f"Another {kind} job is running")
+            limit = self.capacities[kind]
+            raise ValueError(
+                f"Another {kind} job is running"
+                if limit == 1
+                else f"Maximum concurrent {kind} jobs ({limit}) are already running"
+            )
         job_id = uuid4().hex
         path = self.directory / f"{job_id}.json"
         state = {"job_id": job_id, "kind": kind, "owner": owner, "status": "queued",
@@ -81,11 +110,11 @@ class Jobs:
 
         def text_delta(delta):
             preview = state.get("analysis_preview", "")
-            if not delta or len(preview) >= 16_000:
+            if not delta or len(preview) >= ANALYSIS_PREVIEW_LIMIT:
                 return
-            preview = (preview + delta)[:16_000]
+            preview = (preview + delta)[:ANALYSIS_PREVIEW_LIMIT]
             state["analysis_preview"] = preview
-            publish_stream("preview", full=len(preview) == 16_000)
+            publish_stream("preview", full=len(preview) == ANALYSIS_PREVIEW_LIMIT)
 
         def reasoning_delta(phase, delta):
             if not delta:
@@ -94,12 +123,20 @@ class Jobs:
             summaries[phase] = (summaries.get(phase, "") + delta)[-4_000:]
             publish_stream(phase)
 
+        def thinking_delta(delta):
+            if not delta:
+                return
+            thinking = (state.get("analysis_thinking", "") + str(delta))[-ANALYSIS_THINKING_LIMIT:]
+            state["analysis_thinking"] = thinking
+            publish_stream("thinking")
+
         def run():
             try:
                 state["status"] = "running"
                 publish()
                 state["result"] = (
-                    operation(job_id, progress, text_delta, reasoning_delta) if stream_output else operation(job_id, progress)
+                    operation(job_id, progress, text_delta, reasoning_delta, thinking_delta)
+                    if stream_output else operation(job_id, progress)
                 )
                 state["status"] = "done"
             except Exception as exc:
@@ -110,6 +147,7 @@ class Jobs:
                 try:
                     state.pop("analysis_preview", None)
                     state.pop("analysis_reasoning", None)
+                    state.pop("analysis_thinking", None)
                     publish()
                 finally:
                     self.slots[kind].release()
