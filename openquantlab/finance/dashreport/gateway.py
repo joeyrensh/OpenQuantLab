@@ -174,6 +174,7 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
                 progress_callback=progress if emit else None,
             )
         except Exception as exc:
+            LOG.warning("MCP tool call exception name=%s args=%r", name, arguments, exc_info=exc)
             raise MCPServiceError(f"MCP tool call failed for {name}.") from exc
         if result.is_error or not isinstance(result.structured_content, dict):
             message = next((item.text for item in result.content if item.type == "text"), "")
@@ -588,6 +589,14 @@ def register_mobile_chat(server, session_claims):
                             raise ValueError("query must be a StrategyQuery object with view and steps.")
                         if artifact_id:
                             artifact = guardrails.resolve_conversation_artifact(conversation, artifact_id, chinese=chinese)
+                            LOG.debug(
+                                "query_strategy_data artifact_id=%s kind=%s ref_type=%s has_query=%s raw_steps=%r",
+                                artifact_id,
+                                getattr(artifact, "kind", None),
+                                type(getattr(artifact, "reference", None)).__name__,
+                                hasattr(getattr(artifact, "reference", None), "query"),
+                                raw_query.get("steps"),
+                            )                            
                             if artifact.kind != "query_result":
                                 raise ValueError(f"Artifact {artifact_id} is not a filterable table query_result.")
                             base_query = artifact.reference.query
@@ -874,6 +883,14 @@ def register_mobile_chat(server, session_claims):
                                 "tool_call_id": tc.id,
                                 "content": {"error": str(exc)[:320]},
                             })
+                        except AttributeError as exc:
+                            LOG.warning(
+                                "execute_read_call AttributeError tool=%s args=%r",
+                                tc.name,
+                                tc.arguments,
+                                exc_info=exc,
+                            )
+                            raise                            
                         except HTTPException as exc:
                             if exc.status_code != 422:
                                 raise
@@ -955,7 +972,13 @@ def register_mobile_chat(server, session_claims):
                 "The MCP service could not complete this request. Try again shortly.",
             ) from None
         except Exception as exc:
-            LOG.warning("Mobile chat request failed: %s", type(exc).__name__)
+            LOG.warning(
+                "Mobile chat request failed: %s (conv=%s, text=%r)",
+                type(exc).__name__,
+                getattr(message, "conversation_id", None),
+                (message.text or "")[:120],
+                exc_info=exc,
+            )
             raise HTTPException(502, "The assistant could not process this message.Try again shortly.") from None
 
     @server.post(PREFIX + "/cancel")
