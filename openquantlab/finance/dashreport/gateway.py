@@ -611,10 +611,10 @@ def register_mobile_chat(server, session_claims):
                                 extra_steps,
                             )
                             try:
-                                parsed_extra = StrategyQuery.model_validate({
+                                parsed_extra = list(StrategyQuery.model_validate({
                                     "view": base_query.view,
                                     "steps": extra_steps,
-                                }).steps
+                                }).steps)
                             except ValidationError as exc:
                                 LOG.warning(
                                     "query_strategy_data extra_steps invalid artifact_id=%s extra_steps=%r err=%s",
@@ -623,6 +623,27 @@ def register_mobile_chat(server, session_claims):
                                     exc,
                                 )
                                 raise ValueError(f"Invalid extra query steps: {exc}") from exc
+
+                            base_source = base_query.steps[0] if base_query.steps else None
+                            if parsed_extra and getattr(parsed_extra[0], "op", None) == "table":
+                                extra_source = parsed_extra[0]
+                                same_source = (
+                                    base_source is not None
+                                    and getattr(base_source, "op", None) == "table"
+                                    and getattr(extra_source, "table", None) == getattr(base_source, "table", None)
+                                    and getattr(extra_source, "view", None) in (None, base_query.view)
+                                )
+                                if not same_source:
+                                    raise ValueError(
+                                        "When referencing artifact_id, omit table steps or keep the same source table."
+                                    )
+                                LOG.info(
+                                    "query_strategy_data stripped duplicate TableStep artifact_id=%s table=%s",
+                                    artifact_id,
+                                    getattr(extra_source, "table", None),
+                                )
+                                parsed_extra = parsed_extra[1:]
+
                             merged = base_query.model_copy(update={"steps": [*base_query.steps, *parsed_extra]})
                             try:
                                 validated_query = validate_context_list_query(merged, base_query.view)
