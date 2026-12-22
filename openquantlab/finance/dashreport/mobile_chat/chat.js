@@ -37,18 +37,31 @@
   let mathReady;
   let mathQueue = Promise.resolve();
   const markdownVersions = new WeakMap();
-  const viewLabels = {cn: "A-share main strategy", us: "US main strategy",
-    cn_dynamic: "A-share dynamic strategy", us_dynamic: "US dynamic strategy", backtest: "Backtest"};
+  const viewLabels = {
+    cn: "A-share",
+    us: "US",
+    cn_dynamic: "A-share Dynamic",
+    us_dynamic: "US Dynamic",
+    backtest: "Backtest",
+  };
+
   const chartLabels = {annual_return: "Annual Return", heatmap: "Heatmap",
     industry_strength: "Industry Strength", strategy: "Strategy Tracking", trade: "Position Trend",
     pnl_trend: "Earnings Trend", industry_position: "Position Weight",
     industry_profit: "Earnings Weight", kline: "Candlestick & Trades"};
-  const cronLabels = {cn_stock: "A-share strategy", us_stock: "US strategy",
-    cn_proxy: "Mainland China proxy data", overseas_proxy: "Overseas proxy data",
-    cn_actions: "A-share corporate actions", us_actions: "US corporate actions"};
+
+  const cronLabels = {
+    cn_stock: "CN Strategy",
+    us_stock: "US Strategy",
+    cn_proxy: "CN Proxy",
+    overseas_proxy: "Overseas Proxy",
+    cn_actions: "CN Actions",
+    us_actions: "US Actions",
+  };
+
   const accountActions = {
-    create_dash_user: ["Add dashboard user", "Create user", "User created."],
-    reset_dash_user_password: ["Reset user password", "Reset password", "Password reset."],
+    create_dash_user: ["Add user", "Create", "Created."],
+    reset_dash_user_password: ["Reset password", "Reset", "Reset."],
   };
 
   window.addEventListener("message", event => {
