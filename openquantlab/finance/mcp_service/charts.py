@@ -119,6 +119,18 @@ def make_figure(view, kind, run_id, symbol, industries, theme, days):
         "mcp_strategy_chart": kind,
         "mcp_strategy_theme": theme,
     })
+    time_series_kinds = {"annual_return", "strategy", "trade", "pnl_trend", "kline", "industry_strength"}
+    layout_patch = {
+        "meta": {
+            **(figure.layout.meta or {}),
+            **meta,
+            "mcp_strategy_chart": kind,
+            "mcp_strategy_theme": theme,
+        }
+    }
+    if kind in time_series_kinds:
+        layout_patch["dragmode"] = "zoom"
+    figure.update_layout(**layout_patch)
     return figure, dashboard(view)["as_of"]
 
 

@@ -8,7 +8,14 @@
 html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:system-ui,sans-serif}
 #presentation {container-type:inline-size}
 /* Dash's 10px root makes its 1.05-1.3rem plot scale 10.5-13px here. */
-#chart {width:100%;min-height:380px;--plot-font-size:clamp(10.5px, 2.5cqw, 13px)}
+#chart {
+  position:relative;
+  z-index:2;
+  overflow:visible;
+  width:100%;
+  min-height:380px;
+  --plot-font-size:clamp(10.5px, 2.5cqw, 13px);
+}
 #status {margin:1rem}
 .industry-selector {padding:.45rem .65rem;font-size:.875rem}
 .industry-selector summary {cursor:pointer;font-weight:600}
@@ -18,6 +25,7 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
 }
 .industry-selector label {display:flex;align-items:center;gap:.35rem;overflow-wrap:anywhere}
 #presentation[data-responsive-chart] #chart {min-height:0}
+#annual-metrics {position:relative;z-index:1}
 #annual-metrics:not([hidden]) {
   display:grid;
   gap:.3rem;
@@ -33,6 +41,12 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
 #presentation[data-mobile-chat][data-responsive-chart="kline"] .plotly .hoverlayer text {
   /* Dash's 0.1rem offset is 1px with that root size. */
   font-size:calc(var(--plot-font-size) - 1px) !important;
+}
+#presentation[data-responsive-chart="annual_return"] .plotly,
+#presentation[data-responsive-chart="annual_return"] .svg-container,
+#presentation[data-responsive-chart="annual_return"] .main-svg,
+#presentation[data-responsive-chart="annual_return"] .hoverlayer {
+  overflow:visible !important;
 }
 #presentation[data-theme="light"] {color:#273043;background:#fff}
 #presentation[data-theme="dark"] {
@@ -149,38 +163,318 @@ let resizeFrame = 0;
 let rendering = Promise.resolve();
 let sourceColors;
 
-function chatColors(layout, color, grid) {
-  // Plotly uses null to restore an omitted property to its inherited value.
-  const patch = {"font.color": color ?? layout.font?.color ?? null,
-    "legend.font.color": color ?? layout.legend?.font?.color ?? null};
-  for (const key of Object.keys(layout)) {
-    if (!/^[xy]axis\d*$/.test(key)) continue;
-    patch[key + ".tickfont.color"] = color ?? layout[key].tickfont?.color ?? null;
-    patch[key + ".gridcolor"] = grid ?? layout[key].gridcolor ?? null;
+// Chart capability registry: add new chart kinds here without touching zoom/resize logic.
+const CHART_CAPABILITIES = {
+  kline: {
+    sliderZoom: true,
+    dragmode: "zoom",
+    sliderThicknessMobile: 0.065,
+    sliderThicknessDesktop: 0.06,
+    minHeightMobile: 270,
+    marginBottomNarrow: 22,
+    marginBottomWide: 26,
+    traceTypes: ["candlestick", "ohlc"],
+    metaKeys: ["mcp_backtest_chart", "mcp_strategy_chart"]
   }
-  (layout.annotations || []).forEach((annotation, index) => {
-    patch[`annotations[${index}].font.color`] = color ?? annotation.font?.color ?? null;
+};
+
+function resolveChartKind(figure) {
+  const meta = figure?.layout?.meta || {};
+  const explicit = meta.mcp_backtest_chart || meta.mcp_strategy_chart;
+  if (explicit && CHART_CAPABILITIES[explicit]) return explicit;
+
+  const traces = Array.isArray(figure?.data) ? figure.data : [];
+  for (const [kind, spec] of Object.entries(CHART_CAPABILITIES)) {
+    const types = spec.traceTypes || [];
+    if (types.length && traces.some(trace => types.includes(trace.type))) {
+      return kind;
+    }
+  }
+  return explicit || null;
+}
+
+function getChartCapability(figure) {
+  const kind = resolveChartKind(figure);
+  return kind ? (CHART_CAPABILITIES[kind] || null) : null;
+}
+
+function hasSliderZoom(figure) {
+  const cap = getChartCapability(figure);
+  if (!cap?.sliderZoom) return false;
+  if (figure?.layout?.xaxis?.rangeslider?.visible === false) return false;
+  return true;
+}
+
+function chatColors(layout, color, grid) {
+  const patch = {
+    "font.color": color ?? null,
+    "title.font.color": color ?? null,
+    "legend.font.color": color ?? null
+  };
+  for (const key of Object.keys(layout || {})) {
+    if (!/^[xy]axis\d*$/.test(key)) continue;
+    patch[key + ".tickfont.color"] = color ?? null;
+    patch[key + ".title.font.color"] = color ?? null;
+    if (grid !== undefined) patch[key + ".gridcolor"] = grid;
+  }
+  (layout?.annotations || []).forEach((_, index) => {
+    patch[`annotations[${index}].font.color`] = color ?? null;
+  });
+  return patch;
+}
+
+function axisGridPatch(layout, fullLayout, grid) {
+  const patch = {};
+  const keys = new Set([
+    ...Object.keys(layout || {}),
+    ...Object.keys(fullLayout || {})
+  ]);
+  for (const key of keys) {
+    if (/^[xy]axis\d*$/.test(key)) {
+      patch[`${key}.gridcolor`] = grid;
+    }
+  }
+  return patch;
+}
+function annotationColorPatch(layout, fullLayout, color) {
+  const patch = {};
+  const list = Array.isArray(layout?.annotations) && layout.annotations.length
+    ? layout.annotations
+    : (Array.isArray(fullLayout?.annotations) ? fullLayout.annotations : []);
+  list.forEach((annotation, index) => {
+    patch[`annotations[${index}].font.color`] = color ?? annotation?.font?.color ?? null;
   });
   return patch;
 }
 
 async function applyChatTheme() {
-  if (!mobileChat) return;
-  const layout = activeFigure.layout;
-  const metadata = layout.meta;
-  const source = metadata?.mcp_backtest_theme || metadata?.mcp_strategy_theme || "light";
+  if (!mobileChat || !activeFigure) return;
+  const layout = activeFigure.layout || {};
+  const metadata = layout.meta || {};
+  const source = metadata.mcp_backtest_theme || metadata.mcp_strategy_theme || "light";
   const theme = colorScheme.matches ? "dark" : "light";
-  const colors = theme === source ? sourceColors : chatColors(layout,
-    theme === "dark" ? "#e8edf4" : "#273043",
-    theme === "dark" ? "#354454" : "#d8dce3");
-  await Plotly.relayout(chart, {...colors, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)"});
+  const targetColor = theme === "dark" ? "#e8edf4" : "#273043";
+  const targetGrid = theme === "dark" ? "#354454" : "#d8dce3";
+
+  const patch = {
+    "font.color": targetColor,
+    "title.font.color": targetColor,
+    "legend.font.color": targetColor,
+    "legend.bgcolor": "rgba(0,0,0,0)",
+    paper_bgcolor: "rgba(0,0,0,0)",
+    plot_bgcolor: "rgba(0,0,0,0)",
+    ...axisGridPatch(layout, chart._fullLayout, targetGrid)
+  };
+
+  const axisKeys = new Set([
+    ...Object.keys(layout),
+    ...Object.keys(chart._fullLayout || {})
+  ]);
+  for (const key of axisKeys) {
+    if (!/^[xy]axis\d*$/.test(key)) continue;
+    patch[`${key}.tickfont.color`] = targetColor;
+    patch[`${key}.title.font.color`] = targetColor;
+  }
+
+  const annList = Array.isArray(layout.annotations) && layout.annotations.length
+    ? layout.annotations
+    : (Array.isArray(chart._fullLayout?.annotations) ? chart._fullLayout.annotations : []);
+  annList.forEach((ann, i) => {
+    const keepSource = theme === source && ann?.font?.color;
+    patch[`annotations[${i}].font.color`] = keepSource ? ann.font.color : targetColor;
+  });
+
+  await Plotly.relayout(chart, patch);
+
+  // 同步 trace 级文本颜色（如 K 线上的 "3"），不改 textfont.size
+  const textTraceIndices = [];
+  (chart.data || []).forEach((tr, idx) => {
+    if (tr.textfont || (typeof tr.mode === "string" && tr.mode.includes("text"))) {
+      textTraceIndices.push(idx);
+    }
+  });
+  if (textTraceIndices.length) {
+    await Plotly.restyle(chart, { "textfont.color": targetColor }, textTraceIndices);
+  }
+
   presentation.dataset.theme = theme;
 }
 
 if (mobileChat) colorScheme.addEventListener("change", () => {
   if (!activeFigure) return;
-  rendering = rendering.then(applyChatTheme).catch(showResizeError);
+  rendering = rendering.then(async () => {
+    await applyChatTheme();
+    if (hasSliderZoom(activeFigure)) hideRangesliderClones();
+  }).catch(showResizeError);
 });
+
+function hideRangesliderClones() {
+  const plot = chart.querySelector(".rangeslider-rangeplot");
+  if (!plot) return;
+  plot.querySelectorAll(".overplot, .layer-subplot, .gridlayer, .zerolinelayer").forEach(el => {
+    el.style.display = "none";
+  });
+}
+
+let syncingYAxis = false;
+let yAxisSyncTimer = 0;
+let pendingRelayoutEvent = null;
+let lastAppliedYRange = null;
+let cachedTraceBounds = null;
+
+function toMs(val) {
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.getTime() : null;
+  if (val == null) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const iso = s.includes("T")
+    ? s.replace(/(\.\d{3})\d+/, "$1")
+    : s.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1");
+  const t = Date.parse(iso);
+  if (!Number.isNaN(t)) return t;
+  const dayOnly = Date.parse(s.slice(0, 10));
+  return Number.isNaN(dayOnly) ? null : dayOnly;
+}
+
+function buildTraceBoundsCache() {
+  const traces = (chart._fullData && chart._fullData.length ? chart._fullData : chart.data) || [];
+  cachedTraceBounds = traces
+    .filter(tr => (tr.type === "candlestick" || tr.type === "ohlc") && tr.visible !== false && tr.visible !== "legendonly")
+    .map(tr => {
+      const xs = tr.x || [];
+      const lows = tr.low || [];
+      const highs = tr.high || [];
+      const len = Math.min(xs.length, lows.length, highs.length);
+      const times = new Array(len);
+      for (let i = 0; i < len; i++) times[i] = toMs(xs[i]);
+      return { times, lows, highs, len };
+    });
+}
+
+function rangesClose(a, b, span) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== 2 || b.length !== 2) return false;
+  const eps = Math.max(span * 0.005, 1e-6);
+  return Math.abs(a[0] - b[0]) < eps && Math.abs(a[1] - b[1]) < eps;
+}
+
+function hasXAxisRelayoutChange(eventData) {
+  if (!eventData || typeof eventData !== "object") return false;
+  return (
+    eventData["xaxis.autorange"] === true ||
+    eventData["xaxis.range"] !== undefined ||
+    (eventData["xaxis.range[0]"] !== undefined && eventData["xaxis.range[1]"] !== undefined)
+  );
+}
+
+async function syncYAxisOnZoom(eventData) {
+  if (syncingYAxis || !activeFigure || !hasSliderZoom(activeFigure)) return;
+
+  if (eventData?.["xaxis.autorange"] === true) {
+    lastAppliedYRange = null;
+    syncingYAxis = true;
+    try {
+      await Plotly.relayout(chart, {
+        "yaxis.autorange": true,
+        "yaxis.fixedrange": false
+      });
+    } finally {
+      syncingYAxis = false;
+    }
+    return;
+  }
+
+  const xr =
+    (eventData?.["xaxis.range[0]"] !== undefined && eventData?.["xaxis.range[1]"] !== undefined)
+      ? [eventData["xaxis.range[0]"], eventData["xaxis.range[1]"]]
+      : (Array.isArray(eventData?.["xaxis.range"]) ? eventData["xaxis.range"] : chart.layout?.xaxis?.range);
+
+  if (!Array.isArray(xr) || xr.length !== 2) return;
+
+  const t0 = toMs(xr[0]);
+  const t1 = toMs(xr[1]);
+  if (t0 === null || t1 === null) return;
+
+  if (!cachedTraceBounds) buildTraceBoundsCache();
+  const minT = Math.min(t0, t1);
+  const maxT = Math.max(t0, t1);
+
+  let lowMin = Infinity;
+  let highMax = -Infinity;
+
+  for (const item of cachedTraceBounds) {
+    for (let i = 0; i < item.len; i++) {
+      const t = item.times[i];
+      if (t === null || t < minT || t > maxT) continue;
+      const lo = Number(item.lows[i]);
+      const hi = Number(item.highs[i]);
+      if (Number.isFinite(lo) && lo < lowMin) lowMin = lo;
+      if (Number.isFinite(hi) && hi > highMax) highMax = hi;
+    }
+  }
+
+  if (!Number.isFinite(lowMin) || !Number.isFinite(highMax)) return;
+
+  const span = Math.max(highMax - lowMin, highMax * 0.02 || 0.5);
+  const pad = span * 0.08;
+  const nextRange = [lowMin - pad, highMax + pad];
+  if (rangesClose(nextRange, lastAppliedYRange, span)) return;
+
+  lastAppliedYRange = nextRange;
+  syncingYAxis = true;
+  try {
+    await Plotly.relayout(chart, {
+      "yaxis.fixedrange": false,
+      "yaxis.autorange": false,
+      "yaxis.range": nextRange
+    });
+  } finally {
+    syncingYAxis = false;
+  }
+}
+
+function scheduleYAxisSync(eventData) {
+  pendingRelayoutEvent = eventData;
+  if (yAxisSyncTimer) return;
+  yAxisSyncTimer = setTimeout(() => {
+    yAxisSyncTimer = 0;
+    const ev = pendingRelayoutEvent;
+    pendingRelayoutEvent = null;
+    syncYAxisOnZoom(ev).catch(console.error);
+  }, 45);
+}
+
+async function enableTimeRangeZoom(figure) {
+  const cap = getChartCapability(figure);
+  if (!cap?.sliderZoom) {
+    if (figure?.layout?.xaxis?.rangeslider?.visible) {
+      await Plotly.relayout(chart, {"xaxis.rangeslider.visible": false});
+    }
+    return;
+  }
+
+  const thickness = mobileChat
+    ? (cap.sliderThicknessMobile ?? 0.065)
+    : (cap.sliderThicknessDesktop ?? 0.06);
+
+  await Plotly.relayout(chart, {
+    dragmode: cap.dragmode || "zoom",
+    "xaxis.rangeslider.visible": true,
+    "xaxis.rangeslider.thickness": thickness,
+    "xaxis.rangeslider.bgcolor": "rgba(0,0,0,0)"
+  });
+  hideRangesliderClones();
+  buildTraceBoundsCache();
+
+  if (!chart.dataset.rangeSliderHooked) {
+    chart.dataset.rangeSliderHooked = "1";
+    chart.on("plotly_relayout", eventData => {
+      if (activeFigure && hasSliderZoom(activeFigure) && hasXAxisRelayoutChange(eventData)) {
+        scheduleYAxisSync(eventData);
+      }
+    });
+  }
+}
 
 async function applyChatLineWidth() {
   if (!mobileChat) return;
@@ -294,7 +588,10 @@ async function resizeChart() {
       ? (mobileChat ? rootFontSize * .65625 : 11)
       : Math.min(15, 13 + Math.round((width - 550) / 400));
     const backtest = Boolean(activeFigure.layout.meta?.mcp_backtest_chart);
-    const ratio = (kind === "annual_return" || backtest) && !narrow ? 2.2 : 1.6;
+    const isKline = kind === "kline";
+    const ratio = isKline
+      ? (backtest && !narrow ? 2.2 : 1.6)
+      : (!narrow ? 2.2 : 1.6);
     // The iframe grows to fit the cards below the plot.
     const height = Math.max(250, Math.round(width / ratio));
     const layout = {
@@ -309,18 +606,25 @@ async function resizeChart() {
     for (const key of Object.keys(activeFigure.layout)) {
       if (/^[xy]axis\d*$/.test(key)) layout[key + ".tickfont.size"] = fontSize;
     }
+    const defaultMobileLegend = {
+      "legend.orientation": "h",
+      "legend.xref": "container",
+      "legend.yref": "container",
+      "legend.x": .02,
+      "legend.xanchor": "left",
+      "legend.y": .99,
+      "legend.yanchor": "top",
+      // Explicit entry widths from the Dash figure overlap when laid out horizontally.
+      "legend.entrywidth": 0,
+      "legend.entrywidthmode": "pixels"
+    };
     if (mobileChat && (kind === "annual_return" || kind === "kline")) {
       // Keep labels and the legend outside the drawing area at both widths.
       const annual = kind === "annual_return";
       layout.height = Math.max(annual ? 265 : 285, height);
       layout.margin = {l: narrow ? 26 : 32, r: annual ? (narrow ? 27 : 34) : 8,
         t: annual ? 31 : 49, b: 30, autoexpand: false};
-      Object.assign(layout, {
-        "legend.orientation": "h", "legend.xref": "container", "legend.yref": "container",
-        "legend.x": .02, "legend.xanchor": "left", "legend.y": .99, "legend.yanchor": "top",
-        // Explicit entry widths from the Dash figure overlap when laid out horizontally.
-        "legend.entrywidth": 0, "legend.entrywidthmode": "pixels"
-      });
+      Object.assign(layout, defaultMobileLegend, {"legend.y": 1});
       for (const key of Object.keys(activeFigure.layout)) {
         if (!/^[xy]axis\d*$/.test(key)) continue;
         layout[key + ".ticklabelposition"] = "outside";
@@ -330,11 +634,19 @@ async function resizeChart() {
           layout[key + ".nticks"] = narrow ? 3 : 6;
         }
       }
+    } else if (mobileChat) {
+      layout.margin = {
+        ...layout.margin,
+        t: Math.max(layout.margin.t, 34),
+        autoexpand: false
+      };
+      Object.assign(layout, defaultMobileLegend);
     }
     (activeFigure.layout.annotations || []).forEach((_, index) => {
       layout[`annotations[${index}].font.size`] = fontSize;
     });
     await Plotly.relayout(chart, layout);
+    if (hasSliderZoom(activeFigure)) hideRangesliderClones();
     const hoverTraces = [];
     const labelTraces = [];
     activeFigure.data.forEach((trace, index) => {
@@ -389,6 +701,13 @@ function update(result) {
   const metadata = figure.layout?.meta;
   const kind = metadata?.mcp_backtest_chart || (mobileChat && metadata?.mcp_strategy_chart);
   activeFigure = figure;
+  cachedTraceBounds = null;
+  lastAppliedYRange = null;
+  if (yAxisSyncTimer) {
+    clearTimeout(yAxisSyncTimer);
+    yAxisSyncTimer = 0;
+  }
+  pendingRelayoutEvent = null;
   if (mobileChat) sourceColors = chatColors(figure.layout);
   renderedWidth = 0;
   if (kind) {
@@ -403,8 +722,9 @@ function update(result) {
   status.hidden = false;
   rendering = rendering.catch(() => {}).then(() => Plotly.react(
     chart, figure.data, figure.layout,
-    kind ? {responsive: false, displayModeBar: false, doubleClick: false}
-         : {responsive: true, displaylogo: false}
+    kind
+      ? {responsive: false, displayModeBar: false, doubleClick: "reset", scrollZoom: false}
+      : {responsive: true, displaylogo: false, doubleClick: "reset"}
   )).then(async function () {
     await applyChatTheme();
     await applyChatLineWidth();
@@ -416,6 +736,7 @@ function update(result) {
         showResizeError(error);
       }
     }
+    await enableTimeRangeZoom(figure);
     reportSize();
   }).catch(function () {
     status.textContent = mobileChat ? "Could not render the chart." : "无法渲染图表。";

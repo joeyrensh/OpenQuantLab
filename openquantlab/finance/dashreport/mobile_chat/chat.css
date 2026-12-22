@@ -105,7 +105,9 @@ button:disabled { opacity: .55; cursor: default; }
   width: fit-content; max-width: 92%; margin-left: auto; background: var(--reply);
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.message p, .message h2 { margin: 0 0 .5rem; }
+/* .message p, .message h2 { margin: 0 0 .5rem; } */
+.message p { margin: 0 0 .5rem; }
+.message h2 { margin: 0; }
 .message h2 { font-size: var(--section-title-size); font-weight: 600; line-height: 1.35; }
 .message a { color: inherit; }
 details { overflow: auto; }
