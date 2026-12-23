@@ -263,6 +263,12 @@ html[data-mobile-chat] body,
    4. Chart-Specific Overrides (单图表定制样式覆盖)
    ========================================================================== */
 /* 4.1 kline: 滑块遮罩通透度与悬停字号（保留 #chart 作用范围兼容无 meta 的 K 线） */
+#chart .rangeslider-container {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 #chart .rangeslider-mask-min,
 #chart .rangeslider-mask-max {
   opacity: var(--rangeslider-mask-opacity, 0.25);
@@ -758,6 +764,121 @@ if (mobileChat) {
 /* ==========================================================================
    7. K-line Rangeslider & Y-Axis Auto-Sync (K 线滑块缩放与 Y 轴联动)
    ========================================================================== */
+const SLIDER_DBL_TAP_CONFIG = {
+  intervalMs: 420,
+  maxPressMs: 350,
+  cooldownMs: 300,
+  moveTolMouse: 6,
+  moveTolTouch: 14,
+  tapDistMouse: 16,
+  tapDistTouch: 30
+};
+
+function snapshotInitialAxisState(figure) {
+  const xa = figure?.layout?.xaxis;
+  const ya = figure?.layout?.yaxis;
+  const rs = xa?.rangeslider;
+  return {
+    xRange: Array.isArray(xa?.range) && xa.range.length === 2 && xa?.autorange !== true ? [...xa.range] : null,
+    yRange: Array.isArray(ya?.range) && ya.range.length === 2 && ya?.autorange !== true ? [...ya.range] : null,
+    sliderRange: Array.isArray(rs?.range) && rs.range.length === 2 && rs?.autorange !== true ? [...rs.range] : null
+  };
+}
+
+function isSliderHit(event) {
+  const sliderEl = chart.querySelector(".rangeslider-container, .rangeslider");
+  if (!sliderEl) return false;
+  const target = event.target;
+  if (target instanceof Element && target.closest(".rangeslider-container, .rangeslider")) return true;
+
+  // 兜底：快速双击命中尚未移除的 .dragcover，或窄屏触控落在滑块边缘容差内
+  const canUseRectFallback =
+    target instanceof Element &&
+    (target.classList.contains("dragcover") || chart.contains(target));
+  if (!canUseRectFallback) return false;
+
+  const rect = sliderEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) return false;
+  const padY = event.pointerType === "touch" ? 6 : 2;
+  return (
+    event.clientX >= rect.left - 4 &&
+    event.clientX <= rect.right + 4 &&
+    event.clientY >= rect.top - padY &&
+    event.clientY <= rect.bottom + padY
+  );
+}
+
+function resetKlineRange() {
+  if (!activeFigure || !hasSliderZoom(activeFigure)) return;
+
+  if (yAxisSyncTimer) {
+    clearTimeout(yAxisSyncTimer);
+    yAxisSyncTimer = 0;
+  }
+  pendingRelayoutEvent = null;
+  lastAppliedYRange = null;
+
+  rendering = rendering.catch(() => {}).then(async () => {
+    if (!activeFigure || !hasSliderZoom(activeFigure)) return;
+    syncingYAxis = true;
+    try {
+      await Plotly.relayout(chart, {
+        "xaxis.autorange": true,
+        "xaxis.rangeslider.autorange": true,
+        "yaxis.fixedrange": false,
+        "yaxis.autorange": true
+      });
+    } finally {
+      syncingYAxis = false;
+    }
+    hideRangesliderClones();
+    buildTraceBoundsCache();
+  }).catch(console.error);
+}
+
+function bindSliderDoubleClickReset() {
+  if (chart.dataset.sliderDblResetBound === "1") return;
+  chart.dataset.sliderDblResetBound = "1";
+
+  let lastTapAt = 0;
+  let lastTapX = 0;
+  let lastTapY = 0;
+  let lastResetAt = 0;
+
+  const fireReset = () => {
+    const now = performance.now();
+    if (now - lastResetAt < 250) return;
+    lastResetAt = now;
+    lastTapAt = 0;
+    setTimeout(resetKlineRange, 0);
+  };
+
+  chart.addEventListener("dblclick", event => {
+    if (!activeFigure || !hasSliderZoom(activeFigure)) return;
+    if (!isSliderHit(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    fireReset();
+  }, true);
+
+  window.addEventListener("pointerup", event => {
+    if (!activeFigure || !hasSliderZoom(activeFigure)) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (!isSliderHit(event)) return;
+
+    const now = performance.now();
+    const withinWindow = now - lastTapAt <= 550;
+    const nearPoint = Math.hypot(event.clientX - lastTapX, event.clientY - lastTapY) <= 24;
+    if (withinWindow && nearPoint) {
+      fireReset();
+    } else {
+      lastTapAt = now;
+      lastTapX = event.clientX;
+      lastTapY = event.clientY;
+    }
+  }, true);
+}
+
 function hideRangesliderClones() {
   const plot = chart.querySelector(".rangeslider-rangeplot");
   if (!plot) return;
@@ -898,6 +1019,7 @@ async function enableTimeRangeZoom(figure) {
     "xaxis.rangeslider.bgcolor": "rgba(0,0,0,0)"
   });
   hideRangesliderClones();
+  bindSliderDoubleClickReset();
   buildTraceBoundsCache();
 
   if (!chart.dataset.rangeSliderHooked) {
@@ -1181,6 +1303,7 @@ function update(result) {
   const kind = metadata?.mcp_backtest_chart || (mobileChat && metadata?.mcp_strategy_chart);
   const rawShapes = Array.isArray(figure.layout?.shapes) ? figure.layout.shapes : [];
   figure._baseShapesSnapshot = cloneShapesSnapshot(rawShapes);
+  figure._initialAxisSnapshot = snapshotInitialAxisState(figure);
   activeFigure = figure;
   cachedTraceBounds = null;
   lastAppliedYRange = null;
