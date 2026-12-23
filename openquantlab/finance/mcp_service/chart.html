@@ -75,10 +75,6 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   #strategy-legend {grid-template-columns:repeat(3,minmax(0,1fr));gap:0 .35rem;line-height:1.02}
   .strategy-legend-item {min-height:1.35rem;padding:.04rem .1rem;gap:.24rem}
 }
-@media (max-width:550px) {
-  #strategy-legend {grid-template-columns:repeat(3,minmax(0,1fr));gap:0 .35rem;line-height:1.02}
-  .strategy-legend-item {min-height:1.35rem;padding:.04rem .1rem;gap:.24rem}
-}
 #presentation[data-responsive-chart] #chart {min-height:0}
 #presentation[data-mobile-chat][data-responsive-chart="strategy"] #chart {margin-top:-2px}
 #annual-metrics {position:relative;z-index:1}
@@ -145,8 +141,8 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   [data-mobile-chat] .metric-list {grid-template-columns:repeat(2,minmax(0,1fr))}
   [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr) max-content;align-content:center;padding:.35rem .3rem}
   [data-mobile-chat] .metric abbr {font-size:.7rem}
-  [data-mobile-chat] .industry-selector {font-size:.8rem;padding:.3rem .5rem .1rem;margin-bottom: -4px;}
-  [data-mobile-chat] .industry-selector label {min-height: 1rem}
+  [data-mobile-chat] .industry-selector {font-size:.8rem;padding:.3rem .5rem .1rem;margin-bottom:-4px}
+  [data-mobile-chat] .industry-selector label {min-height:1rem}
 }
 @container (max-width:270px) {
   [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr)}
@@ -228,11 +224,11 @@ const STRATEGY_BAND_THEME = {
   dark: {fill: "rgba(148, 163, 184, 0.14)", line: "rgba(203, 213, 225, 0.22)"}
 };
 
-// Chart capability registry: only kline enables x-axis slider zoom.
+// Chart capability registry: only kline enables x-axis slider zoom, with main-plot zoom disabled.
 const CHART_CAPABILITIES = {
   kline: {
     sliderZoom: true,
-    dragmode: "zoom",
+    dragmode: false,
     sliderThicknessMobile: 0.065,
     sliderThicknessDesktop: 0.06,
     traceTypes: ["candlestick", "ohlc"],
@@ -259,6 +255,13 @@ function getChartCapability(figure) {
 function hasSliderZoom(figure) {
   const cap = getChartCapability(figure);
   return Boolean(cap?.sliderZoom && figure?.layout?.xaxis?.rangeslider?.visible !== false);
+}
+
+function getPlotlyConfig(figure, kind) {
+  const allowDoubleClick = hasSliderZoom(figure) && resolveChartKind(figure) !== "kline";
+  return kind
+    ? {responsive: false, displayModeBar: false, doubleClick: allowDoubleClick ? "reset" : false, scrollZoom: false}
+    : {responsive: true, displaylogo: false, doubleClick: allowDoubleClick ? "reset" : false, scrollZoom: false};
 }
 
 function mapThemeColor(rawColor, theme) {
@@ -379,7 +382,7 @@ async function applyChatTheme() {
   } else if (kind === "annual_return" && baseShapes.length) {
     patch.shapes = cloneShapesSnapshot(baseShapes).map(shape => {
       if (shape?.type === "rect" && shape?.layer === "below") {
-        return { ...shape, fillcolor: "rgba(0,0,0,0)" };
+        return {...shape, fillcolor: "rgba(0,0,0,0)"};
       }
       return shape;
     });
@@ -415,11 +418,7 @@ if (mobileChat) colorScheme.addEventListener("change", () => {
   const kind = presentation.dataset.responsiveChart;
   rendering = rendering.then(async () => {
     if (kind === "annual_return") {
-      const allowZoom = hasSliderZoom(activeFigure);
-      await Plotly.react(
-        chart, activeFigure.data, activeFigure.layout,
-        {responsive: false, displayModeBar: false, doubleClick: allowZoom ? "reset" : false, scrollZoom: false}
-      );
+      await Plotly.react(chart, activeFigure.data, activeFigure.layout, getPlotlyConfig(activeFigure, kind));
       renderedWidth = 0;
       await applyChatTheme();
       await applyChatLineWidth();
@@ -566,7 +565,7 @@ async function enableTimeRangeZoom(figure) {
   }
 
   await Plotly.relayout(chart, {
-    dragmode: cap.dragmode || "zoom",
+    dragmode: cap.dragmode ?? false,
     "xaxis.rangeslider.visible": true,
     "xaxis.rangeslider.thickness": mobileChat ? (cap.sliderThicknessMobile ?? 0.065) : (cap.sliderThicknessDesktop ?? 0.06),
     "xaxis.rangeslider.bgcolor": "rgba(0,0,0,0)"
@@ -728,10 +727,7 @@ async function resizeChart() {
   const fontSize = narrow
     ? (mobileChat ? rootFontSize * .65625 : 11)
     : Math.min(15, 13 + Math.round((width - 550) / 400));
-  const backtest = Boolean(activeFigure.layout.meta?.mcp_backtest_chart);
-  const ratio = kind === "kline"
-    ? (backtest ? (narrow ? 1.6 : 2.2) : (narrow ? 1.8 : 2.6))
-    : (narrow ? 1.8 : 2.6);
+  const ratio = kind === "kline" ? (narrow ? 1.6 : 2.2) : (narrow ? 1.8 : 2.6);
   const height = Math.max(250, Math.round(width / ratio));
   const layout = {
     autosize: false,
@@ -762,7 +758,7 @@ async function resizeChart() {
     layout.margin = {
       l: narrow ? 26 : 32,
       r: annual ? (narrow ? 27 : 34) : 8,
-      t: annual ? 31 : (narrow ? 34 : 36), // 原为 annual ? 31 : 49
+      t: annual ? 31 : (narrow ? 34 : 36),
       b: 30,
       autoexpand: false
     };
@@ -778,7 +774,10 @@ async function resizeChart() {
     }
   } else if (mobileChat) {
     const isStrategy = kind === "strategy";
-    const legendTopMargin = isStrategy ? (narrow ? 68 : 54) : (narrow ? 12 : 24);
+    const legendRows = isStrategy
+      ? Math.max(1, Math.ceil((strategyLegend.children.length || 1) / (narrow ? 3 : 4)))
+      : 1;
+    const legendTopMargin = isStrategy ? (narrow ? legendRows * 24 + 8 : 54) : (narrow ? 12 : 24);
     layout.margin = {
       ...layout.margin,
       t: Math.max(layout.margin.t, legendTopMargin),
@@ -874,13 +873,9 @@ function update(result) {
   renderMetrics(kind === "annual_return" ? (figure.layout.meta.annual_metrics || []) : []);
   renderIndustrySelector(metadata?.mcp_industry_selector);
   status.hidden = false;
-  const allowZoom = hasSliderZoom(figure);
-  rendering = rendering.catch(() => {}).then(() => Plotly.react(
-    chart, figure.data, figure.layout,
-    kind
-      ? {responsive: false, displayModeBar: false, doubleClick: allowZoom ? "reset" : false, scrollZoom: false}
-      : {responsive: true, displaylogo: false, doubleClick: allowZoom ? "reset" : false, scrollZoom: false}
-  )).then(async function () {
+  rendering = rendering.catch(() => {}).then(() =>
+    Plotly.react(chart, figure.data, figure.layout, getPlotlyConfig(figure, kind))
+  ).then(async function () {
     await applyChatTheme();
     await applyChatLineWidth();
     status.hidden = true;
