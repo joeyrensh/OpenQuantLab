@@ -25,6 +25,11 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   overflow:visible !important;
 }
 #chart .annotation-layer {position:relative;z-index:10}
+/* 2. 提高 rangeslider 选区/遮罩通透度（按需微调 opacity） */
+#chart .rangeslider-mask-min,
+#chart .rangeslider-mask-max {
+  opacity: 0.25;
+}
 #status {margin:1rem}
 .industry-selector {padding:.45rem .65rem;font-size:.875rem}
 .industry-selector summary {cursor:pointer;font-weight:600}
@@ -229,7 +234,7 @@ const CHART_CAPABILITIES = {
   kline: {
     sliderZoom: true,
     dragmode: false,
-    sliderThicknessMobile: 0.065,
+    sliderThicknessMobile: 0.045,
     sliderThicknessDesktop: 0.06,
     traceTypes: ["candlestick", "ohlc"],
     metaKeys: ["mcp_backtest_chart", "mcp_strategy_chart"]
