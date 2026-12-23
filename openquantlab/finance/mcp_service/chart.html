@@ -5,157 +5,359 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>OpenQuantLab 图表</title>
 <style>
-html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:system-ui,sans-serif}
-#presentation {
-  container-type:inline-size;
-  --metric-border:#d8dce3;
-  --metric-positive:#b42330;
-  --metric-negative:#087554;
+/* ==========================================================================
+   1. Base & Theme Tokens (通用基础样式与明暗主题变量)
+   ========================================================================== */
+html, body {
+  margin: 0;
+  min-height: 100%;
+  color: #273043;
+  background: #fff;
+  font-family: system-ui, sans-serif;
 }
+
+#presentation {
+  container-type: inline-size;
+  --metric-border: #d8dce3;
+  --metric-positive: #b42330;
+  --metric-negative: #087554;
+  --rangeslider-mask-opacity: 0.25;
+}
+
+#presentation[data-theme="light"] {
+  color: #273043;
+  background: #fff;
+  --metric-border: #d8dce3;
+  --metric-positive: #b42330;
+  --metric-negative: #087554;
+  --rangeslider-mask-opacity: 0.25;
+}
+
+#presentation[data-theme="dark"] {
+  color: #e8edf4;
+  background: #151a22;
+  --metric-border: #465267;
+  --metric-positive: #ff8991;
+  --metric-negative: #55c999;
+  --rangeslider-mask-opacity: 0.25;
+}
+
+@media (prefers-color-scheme: dark) {
+  html, body {
+    color: #e8edf4;
+    background: #151a22;
+  }
+}
+
+html[data-mobile-chat] {
+  color-scheme: light dark;
+  background: transparent;
+}
+
+html[data-mobile-chat] body,
+#presentation[data-mobile-chat][data-theme] {
+  background: transparent;
+}
+
+/* ==========================================================================
+   2. Common Chart Shell (通用图表画布容器与状态提示)
+   ========================================================================== */
 /* Dash's 10px root makes its 1.05-1.3rem plot scale 10.5-13px here. */
 #chart {
-  position:relative;
-  z-index:5;
-  overflow:visible;
-  width:100%;
-  min-height:380px;
-  --plot-font-size:clamp(10.5px, 2.5cqw, 13px);
+  position: relative;
+  z-index: 5;
+  overflow: visible;
+  width: 100%;
+  min-height: 380px;
+  --plot-font-size: clamp(1.5rem, 2.5cqw, 1.05rem);
 }
+
+#presentation[data-responsive-chart] #chart {
+  min-height: 0;
+}
+
 #chart :is(.plotly, .svg-container, .main-svg, .annotation-layer, .annotation, .annotation-text-g) {
-  overflow:visible !important;
+  overflow: visible !important;
 }
-#chart .annotation-layer {position:relative;z-index:10}
-/* 2. 提高 rangeslider 选区/遮罩通透度（按需微调 opacity） */
+
+#chart .annotation-layer {
+  position: relative;
+  z-index: 10;
+}
+
+#status {
+  margin: 1rem;
+}
+
+/* ==========================================================================
+   3. Shared UI Components (图表外挂 DOM 组件：行业选择器 / 策略图例 / 年度指标)
+   ========================================================================== */
+/* 3.1 Industry Selector */
+.industry-selector {
+  padding: .45rem .65rem;
+  font-size: .875rem;
+}
+
+.industry-selector summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.industry-selector fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: .35rem;
+  padding: .55rem 0 0;
+  margin: 0;
+  border: 0;
+}
+
+.industry-selector label {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  overflow-wrap: anywhere;
+}
+
+/* 3.2 Strategy Custom Legend */
+#strategy-legend {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center;
+  gap: 0 .35rem;
+  margin: 0 0.3rem 0 5rem;
+  padding: 0;
+  font-size: var(--plot-font-size, 12px);
+  line-height: 1.15;
+}
+
+#strategy-legend[hidden] {
+  display: none;
+}
+
+.strategy-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: .32rem;
+  min-height: 1.65rem;
+  padding: .1rem .14rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.strategy-legend-item[aria-pressed="false"] {
+  opacity: .42;
+  text-decoration: line-through;
+}
+
+.strategy-legend-swatch {
+  flex: none;
+  width: 1.05rem;
+  height: 2px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+/* 3.3 Annual Performance Metrics */
+#annual-metrics {
+  position: relative;
+  z-index: 1;
+}
+
+#annual-metrics:not([hidden]) {
+  display: grid;
+  gap: .3rem;
+  margin: 0 .5rem .5rem;
+  padding: .3rem 0 0;
+  border-top: 1px solid var(--metric-border);
+}
+
+.metric-year {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
+  gap: .5rem;
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-year-label {
+  padding-top: .5rem;
+  font-weight: 650;
+}
+
+.metric-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: .25rem;
+}
+
+.metric {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .25rem;
+  padding: .5rem;
+  border: 1px solid var(--metric-border);
+  border-radius: .5rem;
+}
+
+.metric span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.metric strong {
+  flex: none;
+}
+
+.metric[data-tone="positive"] {
+  border-top-color: var(--metric-positive);
+  color: var(--metric-positive);
+}
+
+.metric[data-tone="negative"] {
+  border-top-color: var(--metric-negative);
+  color: var(--metric-negative);
+}
+
+.metric abbr {
+  display: none;
+  text-decoration: none;
+}
+
+[data-mobile-chat] .metric-list {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+[data-mobile-chat] .metric {
+  display: grid;
+  gap: .2rem;
+  justify-content: stretch;
+  align-content: start;
+}
+
+[data-mobile-chat] .metric span {
+  overflow: visible;
+  white-space: normal;
+}
+
+[data-mobile-chat] .metric strong {
+  justify-self: end;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   4. Chart-Specific Overrides (单图表定制样式覆盖)
+   ========================================================================== */
+/* 4.1 kline: 滑块遮罩通透度与悬停字号（保留 #chart 作用范围兼容无 meta 的 K 线） */
 #chart .rangeslider-mask-min,
 #chart .rangeslider-mask-max {
-  opacity: 0.25;
+  opacity: var(--rangeslider-mask-opacity, 0.25);
 }
-#status {margin:1rem}
-.industry-selector {padding:.45rem .65rem;font-size:.875rem}
-.industry-selector summary {cursor:pointer;font-weight:600}
-.industry-selector fieldset {
-  display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.35rem;
-  padding:.55rem 0 0;margin:0;border:0
-}
-.industry-selector label {display:flex;align-items:center;gap:.35rem;overflow-wrap:anywhere}
-#strategy-legend {
-  position:relative;
-  z-index:1;
-  display:grid;
-  grid-template-columns:repeat(4,minmax(0,1fr));
-  align-items:center;
-  gap:0 .35rem;
-  margin:0 .35rem;
-  padding:0;
-  font-size:var(--plot-font-size, 12px);
-  line-height:1.15;
-}
-#strategy-legend[hidden] {display:none}
-.strategy-legend-item {
-  display:inline-flex;
-  align-items:center;
-  gap:.32rem;
-  min-height:1.65rem;
-  padding:.1rem .14rem;
-  border:0;
-  background:transparent;
-  color:inherit;
-  font:inherit;
-  cursor:pointer;
-  min-width:0;
-  text-align:left;
-  white-space:nowrap;
-  overflow:hidden;
-  text-overflow:ellipsis;
-}
-.strategy-legend-item[aria-pressed="false"] {opacity:.42;text-decoration:line-through}
-.strategy-legend-swatch {
-  flex:none;
-  width:1.05rem;
-  height:2px;
-  border-radius:999px;
-  background:currentColor;
-}
-@container (max-width:550px) {
-  #strategy-legend {grid-template-columns:repeat(3,minmax(0,1fr));gap:0 .35rem;line-height:1.02}
-  .strategy-legend-item {min-height:1.35rem;padding:.04rem .1rem;gap:.24rem}
-}
-#presentation[data-responsive-chart] #chart {min-height:0}
-#presentation[data-mobile-chat][data-responsive-chart="strategy"] #chart {margin-top:-2px}
-#annual-metrics {position:relative;z-index:1}
-#annual-metrics:not([hidden]) {
-  display:grid;
-  gap:.3rem;
-  margin:0 .5rem .5rem;
-  padding:.3rem 0 0;
-  border-top:1px solid var(--metric-border);
-}
+
 #presentation[data-mobile-chat][data-responsive-chart="kline"] .plotly .hoverlayer text {
   /* Dash's 0.1rem offset is 1px with that root size. */
-  font-size:calc(var(--plot-font-size) - 1px) !important;
+  font-size: calc(var(--plot-font-size) - 1px) !important;
 }
+
+/* 4.2 strategy: 收紧外置图例与画布之间的顶部间隙 */
+#presentation[data-mobile-chat][data-responsive-chart="strategy"] #chart {
+  margin-top: -2px;
+}
+
+/* 4.3 annual_return: 悬停溢出可见与透明背景/黑底兜底 */
 #presentation[data-responsive-chart="annual_return"] :is(.plotly, .svg-container, .main-svg, .hoverlayer) {
-  overflow:visible !important;
+  overflow: visible !important;
 }
-#presentation[data-responsive-chart="annual_return"] .svg-container {background:transparent !important}
+
+#presentation[data-responsive-chart="annual_return"] .svg-container {
+  background: transparent !important;
+}
+
 #presentation[data-responsive-chart="annual_return"] :is(.layer-above .shapelayer, .fills) :is(path, rect)[fill="rgb(0, 0, 0)"] {
-  fill:transparent !important;
+  fill: transparent !important;
 }
-#presentation[data-theme="light"] {color:#273043;background:#fff}
-#presentation[data-theme="dark"] {
-  color:#e8edf4;
-  background:#151a22;
-  --metric-border:#465267;
-  --metric-positive:#ff8991;
-  --metric-negative:#55c999;
+
+/* ==========================================================================
+   5. Responsive Breakpoints (宽窄屏断点收口，与 JS NARROW_BREAKPOINT = 550 同步)
+   ========================================================================== */
+@container (max-width: 550px) {
+  #strategy-legend {
+    gap: 0 .35rem;
+    line-height: 1.02;
+    margin: 0 0.3rem 0 1.5rem;
+  }
+
+  .strategy-legend-item {
+    min-height: 1.35rem;
+    padding: .04rem .1rem;
+    gap: .24rem;
+  }
+
+  .metric-year {
+    gap: .25rem;
+    font-size: .75rem;
+  }
+
+  .metric-list {
+    grid-template-columns: repeat(auto-fit, minmax(4.4rem, 1fr));
+  }
+
+  .metric-year-label,
+  .metric {
+    padding: .3rem .2rem;
+  }
+
+  .metric span {
+    display: none;
+  }
+
+  .metric abbr {
+    display: inline;
+  }
+
+  [data-mobile-chat] .metric-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  [data-mobile-chat] .metric {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-content: center;
+    padding: .35rem .3rem;
+  }
+
+  [data-mobile-chat] .metric abbr {
+    font-size: .7rem;
+  }
+
+  [data-mobile-chat] .industry-selector {
+    font-size: .8rem;
+    padding: .3rem .5rem .1rem;
+    margin-bottom: -4px;
+  }
+
+  [data-mobile-chat] .industry-selector label {
+    min-height: 1rem;
+  }
 }
-.metric-year {
-  display:grid;
-  grid-template-columns:max-content minmax(0,1fr);
-  align-items:start;
-  gap:.5rem;
-  font-size:.875rem;
-  font-variant-numeric:tabular-nums;
+
+@container (max-width: 270px) {
+  [data-mobile-chat] .metric {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
-.metric-year-label {padding-top:.5rem;font-weight:650}
-.metric-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.25rem}
-.metric {
-  display:flex;
-  justify-content:space-between;
-  align-items:center;
-  gap:.25rem;
-  padding:.5rem;
-  border:1px solid var(--metric-border);
-  border-radius:.5rem;
-}
-.metric span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.metric strong {flex:none}
-.metric[data-tone="positive"] {border-top-color:var(--metric-positive);color:var(--metric-positive)}
-.metric[data-tone="negative"] {border-top-color:var(--metric-negative);color:var(--metric-negative)}
-.metric abbr {display:none;text-decoration:none}
-[data-mobile-chat] .metric-list {grid-template-columns:repeat(4,minmax(0,1fr))}
-[data-mobile-chat] .metric {display:grid;gap:.2rem;justify-content:stretch;align-content:start}
-[data-mobile-chat] .metric span {overflow:visible;white-space:normal}
-[data-mobile-chat] .metric strong {justify-self:end;white-space:nowrap}
-@container (max-width:550px) {
-  .metric-year {gap:.25rem;font-size:.75rem}
-  .metric-list {grid-template-columns:repeat(auto-fit,minmax(4.4rem,1fr))}
-  .metric-year-label,.metric {padding:.3rem .2rem}
-  .metric span {display:none}
-  .metric abbr {display:inline}
-  [data-mobile-chat] .metric-list {grid-template-columns:repeat(2,minmax(0,1fr))}
-  [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr) max-content;align-content:center;padding:.35rem .3rem}
-  [data-mobile-chat] .metric abbr {font-size:.7rem}
-  [data-mobile-chat] .industry-selector {font-size:.8rem;padding:.3rem .5rem .1rem;margin-bottom:-4px}
-  [data-mobile-chat] .industry-selector label {min-height:1rem}
-}
-@container (max-width:270px) {
-  [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr)}
-}
-@media(prefers-color-scheme:dark){html,body{color:#e8edf4;background:#151a22}}
-html[data-mobile-chat] {color-scheme:light dark;background:transparent}
-html[data-mobile-chat] body,
-#presentation[data-mobile-chat][data-theme] {background:transparent}
 </style>
 <script src="https://cdn.plot.ly/plotly-__PLOTLY_VERSION__.min.js"></script>
 </head>
@@ -177,34 +379,44 @@ const metrics = document.getElementById("annual-metrics");
 const status = document.getElementById("status");
 const industrySelector = document.getElementById("industry-selector");
 const strategyLegend = document.getElementById("strategy-legend");
-const metricLabels = {
+
+/* ==========================================================================
+   1. Global Viewport, Typography & Common Layout Config (通用断点/字体/边距配置)
+   ========================================================================== */
+const NARROW_BREAKPOINT = 550; // 与 CSS @container (max-width: 550px) 保持一致
+
+const COMMON_LAYOUT_CONFIG = {
+  minHeight: 250,
+  baseMargin: narrow => ({l: 10, r: 10, t: narrow ? 12 : 20, b: 26}),
+  fontSize: (width, narrow, rootFontSize, isMobileChat) => (
+    narrow
+      ? (isMobileChat ? rootFontSize * 0.65625 : 11)
+      : Math.min(15, 13 + Math.round((width - NARROW_BREAKPOINT) / 400))
+  ),
+  chatLineWidth: narrow => (narrow ? 1 : 1.5),
+  mobileLegend: {
+    "legend.orientation": "h",
+    "legend.xref": "container",
+    "legend.yref": "container",
+    "legend.x": 0.02,
+    "legend.xanchor": "left",
+    "legend.y": 0.99,
+    "legend.yanchor": "top",
+    "legend.entrywidth": 0,
+    "legend.entrywidthmode": "pixels"
+  }
+};
+
+const METRIC_LABELS = {
   "Ann.R": ["AnnR", "Annual Return"],
   "Cum.R": ["CumR", "Cumulative Return"],
   "Max.DD": ["MDD", "Max Drawdown"],
   "Daily 5%": ["P5", "Daily Return P5"]
 };
 
-const query = new URLSearchParams(location.search);
-const mobileChat = query.get("embed") === "mobile-chat";
-let narrowChatViewport = query.has("viewport")
-  ? query.get("viewport") === "narrow"
-  : matchMedia("(max-width: 550px)").matches;
-const colorScheme = matchMedia("(prefers-color-scheme: dark)");
-if (mobileChat) {
-  document.documentElement.dataset.mobileChat = "";
-  presentation.dataset.mobileChat = "";
-  document.documentElement.lang = "en";
-  document.title = "OpenQuantLab Chart";
-  chart.setAttribute("aria-label", "OpenQuantLab chart");
-  metrics.setAttribute("aria-label", "Annual performance metrics");
-  status.textContent = "Loading chart…";
-}
-let activeFigure;
-let renderedWidth = 0;
-let resizeFrame = 0;
-let rendering = Promise.resolve();
-
-// Aligned with ChartBuilder.theme_config in chart_builder_2.py.
+/* ==========================================================================
+   2. Theme Color Tokens (明暗主题色板定义，对齐 ChartBuilder.theme_config)
+   ========================================================================== */
 const CHART_THEME_COLORS = {
   light: {
     text: "#424242",
@@ -229,18 +441,99 @@ const STRATEGY_BAND_THEME = {
   dark: {fill: "rgba(148, 163, 184, 0.14)", line: "rgba(203, 213, 225, 0.22)"}
 };
 
-// Chart capability registry: only kline enables x-axis slider zoom, with main-plot zoom disabled.
+/* ==========================================================================
+   3. Chart-Specific Config Registry (单图表交互能力与专属布局配置)
+   ========================================================================== */
+// 交互能力表：仅 kline 开启底部 rangeslider 横向缩放，主图禁止拖拽/双击缩放
 const CHART_CAPABILITIES = {
   kline: {
     sliderZoom: true,
     dragmode: false,
     sliderThicknessMobile: 0.045,
     sliderThicknessDesktop: 0.06,
-    traceTypes: ["candlestick", "ohlc"],
-    metaKeys: ["mcp_backtest_chart", "mcp_strategy_chart"]
+    traceTypes: ["candlestick", "ohlc"]
   }
 };
 
+// 布局定制表：集中定义不同图表的宽高比、边距、图例位置、子图区域与主题重绘策略
+const CHART_LAYOUT_PROFILES = {
+  default: {
+    ratio: narrow => (narrow ? 1.6 : 2.2),
+    mobileTopMargin: narrow => (narrow ? 12 : 24),
+    mobileLegendY: 0.99
+  },
+  kline: {
+    ratio: narrow => (narrow ? 1.6 : 2.2),
+    mobileMinHeight: 285,
+    mobileMargin: narrow => ({
+      l: narrow ? 26 : 32,
+      r: 8,
+      t: narrow ? 34 : 36,
+      b: 30,
+      autoexpand: false
+    }),
+    mobileLegendY: 1,
+    outsideAxisTicks: true,
+    xAxisNTicks: narrow => (narrow ? 3 : 6),
+    markerLabelSizeOffset: -2,
+    markerLabelMinSize: 9
+  },
+  annual_return: {
+    ratio: narrow => (narrow ? 1.6 : 2.6),
+    mobileMinHeight: 265,
+    mobileMargin: narrow => ({
+      l: narrow ? 26 : 32,
+      r: narrow ? 27 : 34,
+      t: 31,
+      b: 30,
+      autoexpand: false
+    }),
+    mobileLegendY: 1,
+    outsideAxisTicks: true,
+    xAxisNTicks: narrow => (narrow ? 3 : 6),
+    themeRequiresReact: true
+  },
+  strategy: {
+    ratio: narrow => (narrow ? 1.8 : 2.6),
+    mobileHeight: (width, narrow) => Math.max(200, Math.round(width / (narrow ? 2.05 : 2.85))),
+    mobileMargin: () => ({l: 6, r: 6, t: 0, b: 18, autoexpand: false}),
+    hidePlotlyLegendInMobile: true,
+    yDomains: hasY2 => (hasY2 ? {yaxis: [0.34, 0.99], yaxis2: [0.0, 0.25]} : {yaxis: [0.0, 0.99]})
+  }
+};
+
+function getChartLayoutProfile(kind) {
+  return CHART_LAYOUT_PROFILES[kind] || CHART_LAYOUT_PROFILES.default;
+}
+
+/* ==========================================================================
+   4. Runtime Environment & State (运行环境初始化与状态)
+   ========================================================================== */
+const query = new URLSearchParams(location.search);
+const mobileChat = query.get("embed") === "mobile-chat";
+let narrowChatViewport = query.has("viewport")
+  ? query.get("viewport") === "narrow"
+  : matchMedia(`(max-width: ${NARROW_BREAKPOINT}px)`).matches;
+const colorScheme = matchMedia("(prefers-color-scheme: dark)");
+
+if (mobileChat) {
+  document.documentElement.dataset.mobileChat = "";
+  presentation.dataset.mobileChat = "";
+  document.documentElement.lang = "en";
+  document.title = "OpenQuantLab Chart";
+  chart.setAttribute("aria-label", "OpenQuantLab chart");
+  metrics.setAttribute("aria-label", "Annual performance metrics");
+  status.textContent = "Loading chart…";
+}
+
+let activeFigure;
+let renderedWidth = 0;
+let resizeFrame = 0;
+let rendering = Promise.resolve();
+
+/* ==========================================================================
+   5. Chart Capability & Plotly Config Helpers (图表类型与交互能力解析)
+   ========================================================================== */
 function resolveChartKind(figure) {
   const meta = figure?.layout?.meta || {};
   const explicit = meta.mcp_backtest_chart || meta.mcp_strategy_chart;
@@ -269,6 +562,24 @@ function getPlotlyConfig(figure, kind) {
     : {responsive: true, displaylogo: false, doubleClick: allowDoubleClick ? "reset" : false, scrollZoom: false};
 }
 
+/* ==========================================================================
+   6. Light / Dark Theme Adaptation (主题切换适配清单与执行)
+   ==========================================================================
+   主题切换必刷项清单 (THEME_ADAPTATION_CONTRACT)：
+   1) DOM 主题属性与 CSS 变量：presentation.dataset.theme -> 文本/背景/--metric-/ --rangeslider-mask-opacity
+   2) Layout 全局色：font.color / title.font.color / legend.font.color / legend.bgcolor / paper_bgcolor / plot_bgcolor
+   3) 坐标轴（全部 x/yaxis*）：gridcolor / tickfont.color / title.font.color
+   4) 标注（annotations）：font.color / bgcolor / arrowcolor
+   5) 图表专属 shapes（基于 _baseShapesSnapshot 防止状态漂移）：
+      - kline：非透明 rect 按主题 upgrade 色 0.2 透明重染
+      - annual_return：below 层 rect 强制透明
+   6) Trace 专属颜色：
+      - strategy：区间带 fillcolor 与辅助线 line.color
+      - 含 textfont 或 text mode：textfont.color
+      - treemap：insidetextfont / outsidetextfont / marker.line.color
+   暂不覆写项（有意保留后端/默认值）：zerolinecolor / linecolor / hoverlabel / strategy 图例按钮内联色
+   ========================================================================== 
+*/
 function mapThemeColor(rawColor, theme) {
   const palette = CHART_THEME_COLORS[theme] || CHART_THEME_COLORS.light;
   if (!rawColor || typeof rawColor !== "string") return palette.text;
@@ -418,25 +729,35 @@ async function applyChatTheme() {
   presentation.dataset.theme = theme;
 }
 
-if (mobileChat) colorScheme.addEventListener("change", () => {
+// 统一主题切换重绘入口（annual_return 因历史填充层行为走完整 Plotly.react 重绘）
+async function refreshTheme() {
   if (!activeFigure) return;
   const kind = presentation.dataset.responsiveChart;
-  rendering = rendering.then(async () => {
-    if (kind === "annual_return") {
-      await Plotly.react(chart, activeFigure.data, activeFigure.layout, getPlotlyConfig(activeFigure, kind));
-      renderedWidth = 0;
-      await applyChatTheme();
-      await applyChatLineWidth();
-      await resizeChart();
-    } else {
-      await applyChatTheme();
-      await applyChatLineWidth();
-      if (kind === "strategy") renderStrategyLegend(activeFigure, kind);
-    }
-    if (hasSliderZoom(activeFigure)) hideRangesliderClones();
-  }).catch(showResizeError);
-});
+  const profile = getChartLayoutProfile(kind);
+  if (profile.themeRequiresReact) {
+    await Plotly.react(chart, activeFigure.data, activeFigure.layout, getPlotlyConfig(activeFigure, kind));
+    renderedWidth = 0;
+    await applyChatTheme();
+    await applyChatLineWidth();
+    await resizeChart();
+  } else {
+    await applyChatTheme();
+    await applyChatLineWidth();
+    if (kind === "strategy") renderStrategyLegend(activeFigure, kind);
+  }
+  if (hasSliderZoom(activeFigure)) hideRangesliderClones();
+}
 
+if (mobileChat) {
+  colorScheme.addEventListener("change", () => {
+    if (!activeFigure) return;
+    rendering = rendering.then(refreshTheme).catch(showResizeError);
+  });
+}
+
+/* ==========================================================================
+   7. K-line Rangeslider & Y-Axis Auto-Sync (K 线滑块缩放与 Y 轴联动)
+   ========================================================================== */
 function hideRangesliderClones() {
   const plot = chart.querySelector(".rangeslider-rangeplot");
   if (!plot) return;
@@ -569,6 +890,7 @@ async function enableTimeRangeZoom(figure) {
     return;
   }
 
+  // 保留历史兼容：按嵌入态 mobileChat 决定 slider 厚度
   await Plotly.relayout(chart, {
     dragmode: cap.dragmode ?? false,
     "xaxis.rangeslider.visible": true,
@@ -586,9 +908,12 @@ async function enableTimeRangeZoom(figure) {
   }
 }
 
+/* ==========================================================================
+   8. Viewport & DOM Component Renderers (视口同步与外挂 DOM 渲染)
+   ========================================================================== */
 async function applyChatLineWidth() {
   if (!mobileChat) return;
-  const width = narrowChatViewport ? 1 : 1.5;
+  const width = COMMON_LAYOUT_CONFIG.chatLineWidth(narrowChatViewport);
   const indices = [];
   chart.data.forEach((trace, index) => {
     if (trace.type === "scatter" && trace.mode?.split("+").includes("lines") &&
@@ -599,18 +924,20 @@ async function applyChatLineWidth() {
   if (indices.length) await Plotly.restyle(chart, {"line.width": width}, indices);
 }
 
-if (mobileChat) window.addEventListener("message", event => {
-  const message = event.data;
-  if (event.source !== window.parent || message?.method !== "openquantlab/chart-viewport" ||
-      typeof message.narrow !== "boolean" || message.narrow === narrowChatViewport) return;
-  narrowChatViewport = message.narrow;
-  if (!activeFigure) return;
-  rendering = rendering.then(async () => {
-    await applyChatLineWidth();
-    await resizeChart();
-    reportSize();
-  }).catch(showResizeError);
-});
+if (mobileChat) {
+  window.addEventListener("message", event => {
+    const message = event.data;
+    if (event.source !== window.parent || message?.method !== "openquantlab/chart-viewport" ||
+        typeof message.narrow !== "boolean" || message.narrow === narrowChatViewport) return;
+    narrowChatViewport = message.narrow;
+    if (!activeFigure) return;
+    rendering = rendering.then(async () => {
+      await applyChatLineWidth();
+      await resizeChart();
+      reportSize();
+    }).catch(showResizeError);
+  });
+}
 
 function renderMetrics(yearGroups) {
   metrics.replaceChildren();
@@ -626,7 +953,7 @@ function renderMetrics(yearGroups) {
     for (const metric of group.metrics) {
       const chip = document.createElement("div");
       chip.className = "metric";
-      const [shortLabel, fullLabel] = metricLabels[metric.label] || [metric.label, metric.label];
+      const [shortLabel, fullLabel] = METRIC_LABELS[metric.label] || [metric.label, metric.label];
       const short = document.createElement("abbr");
       short.textContent = shortLabel;
       short.title = fullLabel;
@@ -722,23 +1049,28 @@ function renderIndustrySelector(metadata) {
   }
 }
 
+/* ==========================================================================
+   9. Responsive Layout Engine (响应式尺寸与图表定制布局应用)
+   ========================================================================== */
 async function resizeChart() {
   const kind = presentation.dataset.responsiveChart;
   if (!kind) return;
   const width = Math.round(presentation.getBoundingClientRect().width);
   if (!width || width === renderedWidth) return;
-  const narrow = width <= 550;
+
+  const narrow = width <= NARROW_BREAKPOINT;
   const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
-  const fontSize = narrow
-    ? (mobileChat ? rootFontSize * .65625 : 11)
-    : Math.min(15, 13 + Math.round((width - 550) / 400));
-  const ratio = kind === "kline" ? (narrow ? 1.6 : 2.2) : (narrow ? 1.8 : 2.6);
-  const height = Math.max(250, Math.round(width / ratio));
+  const fontSize = COMMON_LAYOUT_CONFIG.fontSize(width, narrow, rootFontSize, mobileChat);
+  const profile = getChartLayoutProfile(kind);
+  const ratio = profile.ratio(narrow);
+  const height = Math.max(COMMON_LAYOUT_CONFIG.minHeight, Math.round(width / ratio));
+
+  // 通用基础布局
   const layout = {
     autosize: false,
     width,
     height,
-    margin: {l: 10, r: 10, t: narrow ? 12 : 20, b: 26},
+    margin: COMMON_LAYOUT_CONFIG.baseMargin(narrow),
     "font.size": fontSize,
     "legend.font.size": fontSize,
     "hoverlabel.font.size": fontSize
@@ -746,62 +1078,44 @@ async function resizeChart() {
   for (const key of Object.keys(activeFigure.layout)) {
     if (/^[xy]axis\d*$/.test(key)) layout[key + ".tickfont.size"] = fontSize;
   }
-  const defaultMobileLegend = {
-    "legend.orientation": "h",
-    "legend.xref": "container",
-    "legend.yref": "container",
-    "legend.x": .02,
-    "legend.xanchor": "left",
-    "legend.y": .99,
-    "legend.yanchor": "top",
-    "legend.entrywidth": 0,
-    "legend.entrywidthmode": "pixels"
-  };
-  if (mobileChat && (kind === "annual_return" || kind === "kline")) {
-    const annual = kind === "annual_return";
-    layout.height = Math.max(annual ? 265 : 285, height);
-    layout.margin = {
-      l: narrow ? 26 : 32,
-      r: annual ? (narrow ? 27 : 34) : 8,
-      t: annual ? 31 : (narrow ? 34 : 36),
-      b: 30,
-      autoexpand: false
-    };
-    Object.assign(layout, defaultMobileLegend, {"legend.y": 1});
-    for (const key of Object.keys(activeFigure.layout)) {
-      if (!/^[xy]axis\d*$/.test(key)) continue;
-      layout[key + ".ticklabelposition"] = "outside";
-      layout[key + ".automargin"] = false;
-      if (key.startsWith("x")) layout[key + ".ticklabeloverflow"] = "hide past div";
-      if (key.startsWith("x") && activeFigure.layout[key].tickmode !== "array") {
-        layout[key + ".nticks"] = narrow ? 3 : 6;
+
+  // mobileChat 下的图表专属布局覆盖（均由 CHART_LAYOUT_PROFILES 驱动）
+  if (mobileChat) {
+    if (profile.outsideAxisTicks) {
+      layout.height = Math.max(profile.mobileMinHeight, height);
+      layout.margin = profile.mobileMargin(narrow);
+      Object.assign(layout, COMMON_LAYOUT_CONFIG.mobileLegend, {"legend.y": profile.mobileLegendY});
+      for (const key of Object.keys(activeFigure.layout)) {
+        if (!/^[xy]axis\d*$/.test(key)) continue;
+        layout[key + ".ticklabelposition"] = "outside";
+        layout[key + ".automargin"] = false;
+        if (key.startsWith("x")) layout[key + ".ticklabeloverflow"] = "hide past div";
+        if (key.startsWith("x") && activeFigure.layout[key].tickmode !== "array") {
+          layout[key + ".nticks"] = profile.xAxisNTicks(narrow);
+        }
       }
-    }
-  } else if (mobileChat) {
-    const isStrategy = kind === "strategy";
-    const legendRows = isStrategy
-      ? Math.max(1, Math.ceil((strategyLegend.children.length || 1) / (narrow ? 3 : 4)))
-      : 1;
-    const legendTopMargin = isStrategy ? (narrow ? legendRows * 24 + 8 : 54) : (narrow ? 12 : 24);
-    layout.margin = {
-      ...layout.margin,
-      t: Math.max(layout.margin.t, legendTopMargin),
-      autoexpand: false
-    };
-    if (isStrategy) {
+    } else if (profile.hidePlotlyLegendInMobile) {
       layout.showlegend = false;
-      layout.height = Math.max(200, Math.round(width / (narrow ? 2.05 : 2.85)));
-      layout.margin = {l: 6, r: 6, t: 0, b: 18, autoexpand: false};
-      const hasY2 = Boolean(activeFigure.layout?.yaxis2);
-      layout["yaxis.domain"] = hasY2 ? [0.34, 0.99] : [0.0, 0.99];
-      if (hasY2) layout["yaxis2.domain"] = [0.0, 0.25];
+      layout.height = profile.mobileHeight(width, narrow);
+      layout.margin = profile.mobileMargin(narrow);
+      const domains = profile.yDomains(Boolean(activeFigure.layout?.yaxis2));
+      layout["yaxis.domain"] = domains.yaxis;
+      if (domains.yaxis2) layout["yaxis2.domain"] = domains.yaxis2;
     } else {
-      Object.assign(layout, defaultMobileLegend);
+      const topMargin = (profile.mobileTopMargin || CHART_LAYOUT_PROFILES.default.mobileTopMargin)(narrow);
+      layout.margin = {
+        ...layout.margin,
+        t: Math.max(layout.margin.t, topMargin),
+        autoexpand: false
+      };
+      Object.assign(layout, COMMON_LAYOUT_CONFIG.mobileLegend);
     }
   }
+
   (activeFigure.layout.annotations || []).forEach((_, index) => {
     layout[`annotations[${index}].font.size`] = fontSize;
   });
+
   await Plotly.relayout(chart, layout);
   if (hasSliderZoom(activeFigure)) hideRangesliderClones();
 
@@ -813,8 +1127,13 @@ async function resizeChart() {
   });
   if (hoverTraces.length) await Plotly.restyle(chart, {"hoverlabel.font.size": fontSize}, hoverTraces);
   if (labelTraces.length) {
-    const sizes = labelTraces.map(index => kind === "kline" && activeFigure.data[index].mode?.includes("markers")
-      ? Math.max(9, fontSize - 2) : fontSize);
+    const offset = profile.markerLabelSizeOffset || 0;
+    const minSize = profile.markerLabelMinSize || 0;
+    const sizes = labelTraces.map(index => (
+      offset && activeFigure.data[index].mode?.includes("markers")
+        ? Math.max(minSize, fontSize + offset)
+        : fontSize
+    ));
     await Plotly.restyle(chart, {"textfont.size": sizes}, labelTraces);
   }
   renderedWidth = width;
@@ -840,6 +1159,9 @@ function showResizeError(error) {
 
 new ResizeObserver(fitChart).observe(presentation);
 
+/* ==========================================================================
+   10. Lifecycle & Host RPC Bootstrap (数据更新与宿主通信)
+   ========================================================================== */
 function update(result) {
   const figure = result?._meta?.figure || result?.structuredContent?.figure || result?.figure;
   if (!figure) return;
@@ -868,6 +1190,7 @@ function update(result) {
   }
   pendingRelayoutEvent = null;
   renderedWidth = 0;
+
   if (kind) {
     presentation.dataset.responsiveChart = kind;
     presentation.dataset.theme = metadata.mcp_backtest_theme || metadata.mcp_strategy_theme || "light";
@@ -875,9 +1198,11 @@ function update(result) {
     delete presentation.dataset.responsiveChart;
     delete presentation.dataset.theme;
   }
+
   renderMetrics(kind === "annual_return" ? (figure.layout.meta.annual_metrics || []) : []);
   renderIndustrySelector(metadata?.mcp_industry_selector);
   status.hidden = false;
+
   rendering = rendering.catch(() => {}).then(() =>
     Plotly.react(chart, figure.data, figure.layout, getPlotlyConfig(figure, kind))
   ).then(async function () {
