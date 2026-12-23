@@ -272,6 +272,11 @@ html[data-mobile-chat] body,
   box-sizing: border-box;
 }
 
+/* Option A：收窄滑块手柄外扩视觉表现，不改拖拽热区 */
+#chart :is(.rangeslider-handle-min, .rangeslider-handle-max) {
+  vector-effect: non-scaling-stroke;
+}
+
 #chart .rangeslider-mask-min,
 #chart .rangeslider-mask-max {
   opacity: var(--rangeslider-mask-opacity, 0.25);
@@ -475,7 +480,7 @@ const CHART_LAYOUT_PROFILES = {
     ratio: narrow => (narrow ? 1.6 : 2.2),
     mobileMinHeight: 285,
     mobileMargin: narrow => ({
-      l: narrow ? 26 : 32,
+      l: narrow ? 30 : 40,
       r: 8,
       t: narrow ? 34 : 36,
       b: 30,
@@ -738,7 +743,10 @@ async function refreshTheme() {
     await applyChatLineWidth();
     if (kind === "strategy") renderStrategyLegend(activeFigure, kind);
   }
-  if (hasSliderZoom(activeFigure)) hideRangesliderClones();
+  if (hasSliderZoom(activeFigure)) {
+    hideRangesliderClones();
+    syncRangesliderHandleAlignment();
+  }
 }
 
 if (mobileChat) {
@@ -815,6 +823,49 @@ function normalizeKlineInitialAxisState(figure) {
     rangeslider.autorange = true;
     delete rangeslider.range;
   }
+}
+
+function syncRangesliderHandleAlignment() {
+  const slider = chart.querySelector(".rangeslider-container, .rangeslider");
+  const bg = chart.querySelector(".rangeslider-bg");
+  const minHandle = chart.querySelector(".rangeslider-handle-min");
+  const maxHandle = chart.querySelector(".rangeslider-handle-max");
+  if (!slider || !bg || !minHandle || !maxHandle) return;
+
+  const maskMinW = parseFloat(chart.querySelector(".rangeslider-mask-min")?.getAttribute("width") || "0");
+  const maskMaxW = parseFloat(chart.querySelector(".rangeslider-mask-max")?.getAttribute("width") || "0");
+  if (maskMinW > 2 || maskMaxW > 2) return;
+
+  const bgX = parseFloat(bg.getAttribute("x") || "NaN");
+  const bgW = parseFloat(bg.getAttribute("width") || "NaN");
+  if (!Number.isFinite(bgX) || !Number.isFinite(bgW) || bgW <= 0) return;
+
+  const syncSide = (handle, grabberSelector, side) => {
+    const grabber = handle.closest(grabberSelector) || chart.querySelector(grabberSelector);
+    const wAttr = parseFloat(handle.getAttribute("width") || "NaN");
+    if (Number.isFinite(wAttr)) {
+      handle.setAttribute("width", String(Math.min(wAttr, 4)));
+    }
+
+    const m = grabber?.getAttribute("transform")?.match(/translate\(\s*([-\d.]+)(?:[,\s]+([-\d.]+))?\s*\)/);
+    if (!grabber || !m) return;
+
+    const tx = parseFloat(m[1]);
+    const ty = m[2] ?? "0";
+    if (!Number.isFinite(tx)) return;
+
+    const handleW = Math.min(Number.isFinite(wAttr) ? wAttr : 4, 4);
+    const nextTx = side === "min"
+      ? Math.max(bgX, tx)
+      : Math.min(bgX + bgW - handleW, tx);
+
+    if (nextTx !== tx) {
+      grabber.setAttribute("transform", `translate(${nextTx},${ty})`);
+    }
+  };
+
+  syncSide(minHandle, ".rangeslider-grabber-min", "min");
+  syncSide(maxHandle, ".rangeslider-grabber-max", "max");
 }
 
 function hideRangesliderClones() {
@@ -976,6 +1027,7 @@ async function enableTimeRangeZoom(figure) {
     syncingYAxis = false;
   }
   hideRangesliderClones();
+  syncRangesliderHandleAlignment();
   buildTraceBoundsCache();
 
   if (!chart.dataset.rangeSliderHooked) {
@@ -1199,7 +1251,10 @@ async function resizeChart() {
   } finally {
     syncingYAxis = false;
   }
-  if (hasSliderZoom(activeFigure)) hideRangesliderClones();
+  if (hasSliderZoom(activeFigure)) {
+    hideRangesliderClones();
+    syncRangesliderHandleAlignment();
+  }
 
   const hoverTraces = [];
   const labelTraces = [];
