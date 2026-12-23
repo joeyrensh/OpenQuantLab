@@ -6,7 +6,12 @@
 <title>OpenQuantLab 图表</title>
 <style>
 html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:system-ui,sans-serif}
-#presentation {container-type:inline-size}
+#presentation {
+  container-type:inline-size;
+  --metric-border:#d8dce3;
+  --metric-positive:#b42330;
+  --metric-negative:#087554;
+}
 /* Dash's 10px root makes its 1.05-1.3rem plot scale 10.5-13px here. */
 #chart {
   position:relative;
@@ -16,18 +21,10 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   min-height:380px;
   --plot-font-size:clamp(10.5px, 2.5cqw, 13px);
 }
-#chart .plotly,
-#chart .svg-container,
-#chart .main-svg,
-#chart .annotation-layer,
-#chart .annotation,
-#chart .annotation-text-g {
+#chart :is(.plotly, .svg-container, .main-svg, .annotation-layer, .annotation, .annotation-text-g) {
   overflow:visible !important;
 }
-#chart .annotation-layer {
-  position:relative;
-  z-index:10;
-}
+#chart .annotation-layer {position:relative;z-index:10}
 #status {margin:1rem}
 .industry-selector {padding:.45rem .65rem;font-size:.875rem}
 .industry-selector summary {cursor:pointer;font-weight:600}
@@ -42,8 +39,8 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   display:grid;
   grid-template-columns:repeat(4,minmax(0,1fr));
   align-items:center;
-  gap:0 .55rem;
-  margin:0 .5rem;
+  gap:0 .35rem;
+  margin:0 .35rem;
   padding:0;
   font-size:var(--plot-font-size, 12px);
   line-height:1.15;
@@ -75,36 +72,15 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   background:currentColor;
 }
 @container (max-width:550px) {
-  #strategy-legend {
-    grid-template-columns:repeat(2,minmax(0,1fr));
-    gap:0 .35rem;
-    margin:0 .5rem;
-    padding:0;
-    line-height:1.02;
-  }
-  .strategy-legend-item {
-    min-height:1.35rem;
-    padding:.04rem .1rem;
-    gap:.24rem;
-  }
+  #strategy-legend {grid-template-columns:repeat(3,minmax(0,1fr));gap:0 .35rem;line-height:1.02}
+  .strategy-legend-item {min-height:1.35rem;padding:.04rem .1rem;gap:.24rem}
 }
 @media (max-width:550px) {
-  #strategy-legend {
-    grid-template-columns:repeat(2,minmax(0,1fr));
-    gap:0 .35rem;
-    line-height:1.02;
-  }
-  .strategy-legend-item {
-    min-height:1.35rem;
-    padding:.04rem .1rem;
-    gap:.24rem;
-  }
+  #strategy-legend {grid-template-columns:repeat(3,minmax(0,1fr));gap:0 .35rem;line-height:1.02}
+  .strategy-legend-item {min-height:1.35rem;padding:.04rem .1rem;gap:.24rem}
 }
 #presentation[data-responsive-chart] #chart {min-height:0}
-#presentation[data-mobile-chat][data-responsive-chart="strategy"] #chart {
-  margin-top:-2px;
-}
-
+#presentation[data-mobile-chat][data-responsive-chart="strategy"] #chart {margin-top:-2px}
 #annual-metrics {position:relative;z-index:1}
 #annual-metrics:not([hidden]) {
   display:grid;
@@ -113,28 +89,15 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   padding:.3rem 0 0;
   border-top:1px solid var(--metric-border);
 }
-#presentation {
-  --metric-border:#d8dce3;
-  --metric-positive:#b42330;
-  --metric-negative:#087554;
-}
 #presentation[data-mobile-chat][data-responsive-chart="kline"] .plotly .hoverlayer text {
   /* Dash's 0.1rem offset is 1px with that root size. */
   font-size:calc(var(--plot-font-size) - 1px) !important;
 }
-#presentation[data-responsive-chart="annual_return"] .plotly,
-#presentation[data-responsive-chart="annual_return"] .svg-container,
-#presentation[data-responsive-chart="annual_return"] .main-svg,
-#presentation[data-responsive-chart="annual_return"] .hoverlayer {
+#presentation[data-responsive-chart="annual_return"] :is(.plotly, .svg-container, .main-svg, .hoverlayer) {
   overflow:visible !important;
 }
-#presentation[data-responsive-chart="annual_return"] .svg-container {
-  background:transparent !important;
-}
-#presentation[data-responsive-chart="annual_return"] .layer-above .shapelayer path[fill="rgb(0, 0, 0)"],
-#presentation[data-responsive-chart="annual_return"] .layer-above .shapelayer rect[fill="rgb(0, 0, 0)"],
-#presentation[data-responsive-chart="annual_return"] .fills path[fill="rgb(0, 0, 0)"],
-#presentation[data-responsive-chart="annual_return"] .fills rect[fill="rgb(0, 0, 0)"] {
+#presentation[data-responsive-chart="annual_return"] .svg-container {background:transparent !important}
+#presentation[data-responsive-chart="annual_return"] :is(.layer-above .shapelayer, .fills) :is(path, rect)[fill="rgb(0, 0, 0)"] {
   fill:transparent !important;
 }
 #presentation[data-theme="light"] {color:#273043;background:#fff}
@@ -154,11 +117,7 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   font-variant-numeric:tabular-nums;
 }
 .metric-year-label {padding-top:.5rem;font-weight:650}
-.metric-list {
-  display:grid;
-  grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));
-  gap:.25rem;
-}
+.metric-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.25rem}
 .metric {
   display:flex;
   justify-content:space-between;
@@ -174,12 +133,7 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
 .metric[data-tone="negative"] {border-top-color:var(--metric-negative);color:var(--metric-negative)}
 .metric abbr {display:none;text-decoration:none}
 [data-mobile-chat] .metric-list {grid-template-columns:repeat(4,minmax(0,1fr))}
-[data-mobile-chat] .metric {
-  display:grid;
-  gap:.2rem;
-  justify-content:stretch;
-  align-content:start;
-}
+[data-mobile-chat] .metric {display:grid;gap:.2rem;justify-content:stretch;align-content:start}
 [data-mobile-chat] .metric span {overflow:visible;white-space:normal}
 [data-mobile-chat] .metric strong {justify-self:end;white-space:nowrap}
 @container (max-width:550px) {
@@ -189,14 +143,10 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   .metric span {display:none}
   .metric abbr {display:inline}
   [data-mobile-chat] .metric-list {grid-template-columns:repeat(2,minmax(0,1fr))}
-  [data-mobile-chat] .metric {
-    grid-template-columns:minmax(0,1fr) max-content;
-    align-content:center;
-    padding:.35rem .3rem;
-  }
+  [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr) max-content;align-content:center;padding:.35rem .3rem}
   [data-mobile-chat] .metric abbr {font-size:.7rem}
-  [data-mobile-chat] .industry-selector {font-size:.8rem}
-  [data-mobile-chat] .industry-selector label {min-height:2rem}
+  [data-mobile-chat] .industry-selector {font-size:.8rem;padding:.3rem .5rem .1rem;margin-bottom: -4px;}
+  [data-mobile-chat] .industry-selector label {min-height: 1rem}
 }
 @container (max-width:270px) {
   [data-mobile-chat] .metric {grid-template-columns:minmax(0,1fr)}
@@ -253,11 +203,12 @@ let renderedWidth = 0;
 let resizeFrame = 0;
 let rendering = Promise.resolve();
 
-// Aligned with ChartBuilder.theme_config in chart_builder.py.
+// Aligned with ChartBuilder.theme_config in chart_builder_2.py.
 const CHART_THEME_COLORS = {
   light: {
     text: "#424242",
     grid: "rgba(209, 213, 219, 0.8)",
+    border: "rgba(209, 213, 219, 0.8)",
     upgrade: "#1E56A0",
     short: "#0d876d",
     outsideText: "#777777"
@@ -265,10 +216,16 @@ const CHART_THEME_COLORS = {
   dark: {
     text: "#b8b8b8",
     grid: "rgba(45, 55, 72, 0.8)",
+    border: "rgba(45, 55, 72, 0.8)",
     upgrade: "#3B82F6",
     short: "#00875A",
     outsideText: "#334155"
   }
+};
+
+const STRATEGY_BAND_THEME = {
+  light: {fill: "rgba(203, 213, 225, 0.22)", line: "rgba(148, 163, 184, 0.30)"},
+  dark: {fill: "rgba(148, 163, 184, 0.14)", line: "rgba(203, 213, 225, 0.22)"}
 };
 
 // Chart capability registry: only kline enables x-axis slider zoom.
@@ -278,9 +235,6 @@ const CHART_CAPABILITIES = {
     dragmode: "zoom",
     sliderThicknessMobile: 0.065,
     sliderThicknessDesktop: 0.06,
-    minHeightMobile: 270,
-    marginBottomNarrow: 22,
-    marginBottomWide: 26,
     traceTypes: ["candlestick", "ohlc"],
     metaKeys: ["mcp_backtest_chart", "mcp_strategy_chart"]
   }
@@ -290,13 +244,9 @@ function resolveChartKind(figure) {
   const meta = figure?.layout?.meta || {};
   const explicit = meta.mcp_backtest_chart || meta.mcp_strategy_chart;
   if (explicit && CHART_CAPABILITIES[explicit]) return explicit;
-
   const traces = Array.isArray(figure?.data) ? figure.data : [];
   for (const [kind, spec] of Object.entries(CHART_CAPABILITIES)) {
-    const types = spec.traceTypes || [];
-    if (types.length && traces.some(trace => types.includes(trace.type))) {
-      return kind;
-    }
+    if (spec.traceTypes?.length && traces.some(trace => spec.traceTypes.includes(trace.type))) return kind;
   }
   return explicit || null;
 }
@@ -308,9 +258,7 @@ function getChartCapability(figure) {
 
 function hasSliderZoom(figure) {
   const cap = getChartCapability(figure);
-  if (!cap?.sliderZoom) return false;
-  if (figure?.layout?.xaxis?.rangeslider?.visible === false) return false;
-  return true;
+  return Boolean(cap?.sliderZoom && figure?.layout?.xaxis?.rangeslider?.visible !== false);
 }
 
 function mapThemeColor(rawColor, theme) {
@@ -323,17 +271,6 @@ function mapThemeColor(rawColor, theme) {
   if (normalized === "#777777" || normalized === "#334155") return palette.outsideText;
   return rawColor;
 }
-
-const STRATEGY_BAND_THEME = {
-  light: {
-    fill: "rgba(203, 213, 225, 0.22)",
-    line: "rgba(148, 163, 184, 0.30)"
-  },
-  dark: {
-    fill: "rgba(148, 163, 184, 0.14)",
-    line: "rgba(203, 213, 225, 0.22)"
-  }
-};
 
 function cloneShapesSnapshot(shapes) {
   if (!Array.isArray(shapes)) return [];
@@ -349,57 +286,36 @@ function isTransparentColor(rawColor) {
   return s === "transparent" || s === "rgba(0,0,0,0)" || s === "rgba(0, 0, 0, 0)";
 }
 
+function hexToRgba(hex, alpha) {
+  const match = String(hex || "").match(/^#([0-9a-f]{6})$/i);
+  if (!match) return null;
+  const h = match[1];
+  return `rgba(${parseInt(h.slice(0, 2), 16)}, ${parseInt(h.slice(2, 4), 16)}, ${parseInt(h.slice(4, 6), 16)}, ${alpha})`;
+}
+
 function isStrategyRangeFillTrace(trace) {
   return Boolean(
-    trace &&
-    trace.type === "scatter" &&
-    trace.fill === "tonexty" &&
-    trace.hoverinfo === "skip" &&
-    trace.showlegend === false &&
-    trace.line &&
-    Number(trace.line.width ?? 0) === 0
+    trace && trace.type === "scatter" && trace.fill === "tonexty" &&
+    trace.hoverinfo === "skip" && trace.showlegend === false &&
+    trace.line && Number(trace.line.width ?? 0) === 0
   );
 }
 
 function isStrategyRangeHelperTrace(trace) {
   return Boolean(
-    trace &&
-    trace.type === "scatter" &&
-    trace.hoverinfo === "skip" &&
-    trace.showlegend === false &&
-    trace.line
+    trace && trace.type === "scatter" && trace.hoverinfo === "skip" &&
+    trace.showlegend === false && trace.line
   );
 }
 
 function resolveKlineGapShapeForTheme(shape, theme) {
   const next = cloneShapesSnapshot([shape])[0] || {};
-  const isGapBand = (next.type === "rect" || !next.type) && !isTransparentColor(next.fillcolor);
-  if (!isGapBand) return next;
+  if ((next.type !== "rect" && next.type) || isTransparentColor(next.fillcolor)) return next;
   const palette = CHART_THEME_COLORS[theme] || CHART_THEME_COLORS.light;
-  const match = palette.upgrade.match(/^#([0-9a-f]{6})$/i);
-  if (match) {
-    const hex = match[1];
-    const r = parseInt(hex.slice(0, 2), 16);
-    const g = parseInt(hex.slice(2, 4), 16);
-    const b = parseInt(hex.slice(4, 6), 16);
-    next.fillcolor = `rgba(${r}, ${g}, ${b}, 0.2)`;
-  }
+  const rgba = hexToRgba(palette.upgrade, 0.2);
+  if (rgba) next.fillcolor = rgba;
   delete next.opacity;
   return next;
-}
-
-function axisGridPatch(layout, fullLayout, grid) {
-  const patch = {};
-  const keys = new Set([
-    ...Object.keys(layout || {}),
-    ...Object.keys(fullLayout || {})
-  ]);
-  for (const key of keys) {
-    if (/^[xy]axis\d*$/.test(key)) {
-      patch[`${key}.gridcolor`] = grid;
-    }
-  }
-  return patch;
 }
 
 async function applyStrategyBandTheme(theme) {
@@ -420,12 +336,8 @@ async function applyStrategyBandTheme(theme) {
     }
   });
 
-  if (fillIndices.length) {
-    await Plotly.restyle(chart, { fillcolor: bandPalette.fill }, fillIndices);
-  }
-  if (lineIndices.length) {
-    await Plotly.restyle(chart, { "line.color": lineColors }, lineIndices);
-  }
+  if (fillIndices.length) await Plotly.restyle(chart, {fillcolor: bandPalette.fill}, fillIndices);
+  if (lineIndices.length) await Plotly.restyle(chart, {"line.color": lineColors}, lineIndices);
 }
 
 async function applyChatTheme() {
@@ -440,16 +352,13 @@ async function applyChatTheme() {
     "legend.font.color": palette.text,
     "legend.bgcolor": "rgba(0,0,0,0)",
     paper_bgcolor: "rgba(0,0,0,0)",
-    plot_bgcolor: "rgba(0,0,0,0)",
-    ...axisGridPatch(layout, chart._fullLayout, palette.grid)
+    plot_bgcolor: "rgba(0,0,0,0)"
   };
 
-  const axisKeys = new Set([
-    ...Object.keys(layout),
-    ...Object.keys(chart._fullLayout || {})
-  ]);
+  const axisKeys = new Set([...Object.keys(layout), ...Object.keys(chart._fullLayout || {})]);
   for (const key of axisKeys) {
     if (!/^[xy]axis\d*$/.test(key)) continue;
+    patch[`${key}.gridcolor`] = palette.grid;
     patch[`${key}.tickfont.color`] = palette.text;
     patch[`${key}.title.font.color`] = palette.text;
   }
@@ -460,24 +369,17 @@ async function applyChatTheme() {
   annList.forEach((ann, i) => {
     patch[`annotations[${i}].font.color`] = mapThemeColor(ann?.font?.color, theme);
     patch[`annotations[${i}].bgcolor`] = "rgba(0,0,0,0)";
-    if (ann?.arrowcolor) {
-      patch[`annotations[${i}].arrowcolor`] = mapThemeColor(ann.arrowcolor, theme);
-    }
+    if (ann?.arrowcolor) patch[`annotations[${i}].arrowcolor`] = mapThemeColor(ann.arrowcolor, theme);
   });
 
   const kind = presentation.dataset.responsiveChart;
-  const baseShapes = Array.isArray(activeFigure._baseShapesSnapshot)
-    ? activeFigure._baseShapesSnapshot
-    : (Array.isArray(layout.shapes) ? layout.shapes : []);
+  const baseShapes = activeFigure._baseShapesSnapshot || layout.shapes || [];
   if (kind === "kline" && baseShapes.length) {
     patch.shapes = baseShapes.map(shape => resolveKlineGapShapeForTheme(shape, theme));
   }
 
   await Plotly.relayout(chart, patch);
-
-  if (kind === "strategy") {
-    await applyStrategyBandTheme(theme);
-  }
+  if (kind === "strategy") await applyStrategyBandTheme(theme);
 
   const textIndices = [];
   const textColors = [];
@@ -487,17 +389,14 @@ async function applyChatTheme() {
       textIndices.push(idx);
       textColors.push(mapThemeColor(tr.textfont?.color, theme));
     }
-    if (tr.type === "treemap") {
-      treemapIndices.push(idx);
-    }
+    if (tr.type === "treemap") treemapIndices.push(idx);
   });
-  if (textIndices.length) {
-    await Plotly.restyle(chart, {"textfont.color": textColors}, textIndices);
-  }
+  if (textIndices.length) await Plotly.restyle(chart, {"textfont.color": textColors}, textIndices);
   if (treemapIndices.length) {
     await Plotly.restyle(chart, {
       "insidetextfont.color": palette.text,
-      "outsidetextfont.color": palette.outsideText
+      "outsidetextfont.color": palette.outsideText,
+      "marker.line.color": palette.border
     }, treemapIndices);
   }
 
@@ -511,9 +410,7 @@ if (mobileChat) colorScheme.addEventListener("change", () => {
     if (kind === "annual_return") {
       const allowZoom = hasSliderZoom(activeFigure);
       await Plotly.react(
-        chart,
-        activeFigure.data,
-        activeFigure.layout,
+        chart, activeFigure.data, activeFigure.layout,
         {responsive: false, displayModeBar: false, doubleClick: allowZoom ? "reset" : false, scrollZoom: false}
       );
       renderedWidth = 0;
@@ -523,9 +420,7 @@ if (mobileChat) colorScheme.addEventListener("change", () => {
     } else {
       await applyChatTheme();
       await applyChatLineWidth();
-      if (kind === "strategy") {
-        renderStrategyLegend(activeFigure, kind);
-      }
+      if (kind === "strategy") renderStrategyLegend(activeFigure, kind);
     }
     if (hasSliderZoom(activeFigure)) hideRangesliderClones();
   }).catch(showResizeError);
@@ -561,7 +456,7 @@ function toMs(val) {
 }
 
 function buildTraceBoundsCache() {
-  const traces = (chart._fullData && chart._fullData.length ? chart._fullData : chart.data) || [];
+  const traces = (chart._fullData?.length ? chart._fullData : chart.data) || [];
   cachedTraceBounds = traces
     .filter(tr => (tr.type === "candlestick" || tr.type === "ohlc") && tr.visible !== false && tr.visible !== "legendonly")
     .map(tr => {
@@ -569,9 +464,7 @@ function buildTraceBoundsCache() {
       const lows = tr.low || [];
       const highs = tr.high || [];
       const len = Math.min(xs.length, lows.length, highs.length);
-      const times = new Array(len);
-      for (let i = 0; i < len; i++) times[i] = toMs(xs[i]);
-      return { times, lows, highs, len };
+      return {times: xs.slice(0, len).map(toMs), lows, highs, len};
     });
 }
 
@@ -597,21 +490,16 @@ async function syncYAxisOnZoom(eventData) {
     lastAppliedYRange = null;
     syncingYAxis = true;
     try {
-      await Plotly.relayout(chart, {
-        "yaxis.autorange": true,
-        "yaxis.fixedrange": false
-      });
+      await Plotly.relayout(chart, {"yaxis.autorange": true, "yaxis.fixedrange": false});
     } finally {
       syncingYAxis = false;
     }
     return;
   }
 
-  const xr =
-    (eventData?.["xaxis.range[0]"] !== undefined && eventData?.["xaxis.range[1]"] !== undefined)
-      ? [eventData["xaxis.range[0]"], eventData["xaxis.range[1]"]]
-      : (Array.isArray(eventData?.["xaxis.range"]) ? eventData["xaxis.range"] : chart.layout?.xaxis?.range);
-
+  const xr = (eventData?.["xaxis.range[0]"] !== undefined && eventData?.["xaxis.range[1]"] !== undefined)
+    ? [eventData["xaxis.range[0]"], eventData["xaxis.range[1]"]]
+    : (Array.isArray(eventData?.["xaxis.range"]) ? eventData["xaxis.range"] : chart.layout?.xaxis?.range);
   if (!Array.isArray(xr) || xr.length !== 2) return;
 
   const t0 = toMs(xr[0]);
@@ -621,7 +509,6 @@ async function syncYAxisOnZoom(eventData) {
   if (!cachedTraceBounds) buildTraceBoundsCache();
   const minT = Math.min(t0, t1);
   const maxT = Math.max(t0, t1);
-
   let lowMin = Infinity;
   let highMax = -Infinity;
 
@@ -635,7 +522,6 @@ async function syncYAxisOnZoom(eventData) {
       if (Number.isFinite(hi) && hi > highMax) highMax = hi;
     }
   }
-
   if (!Number.isFinite(lowMin) || !Number.isFinite(highMax)) return;
 
   const span = Math.max(highMax - lowMin, highMax * 0.02 || 0.5);
@@ -646,11 +532,7 @@ async function syncYAxisOnZoom(eventData) {
   lastAppliedYRange = nextRange;
   syncingYAxis = true;
   try {
-    await Plotly.relayout(chart, {
-      "yaxis.fixedrange": false,
-      "yaxis.autorange": false,
-      "yaxis.range": nextRange
-    });
+    await Plotly.relayout(chart, {"yaxis.fixedrange": false, "yaxis.autorange": false, "yaxis.range": nextRange});
   } finally {
     syncingYAxis = false;
   }
@@ -671,21 +553,15 @@ async function enableTimeRangeZoom(figure) {
   const cap = getChartCapability(figure);
   if (!cap?.sliderZoom) {
     const resetPatch = {dragmode: false};
-    if (figure?.layout?.xaxis?.rangeslider?.visible) {
-      resetPatch["xaxis.rangeslider.visible"] = false;
-    }
+    if (figure?.layout?.xaxis?.rangeslider?.visible) resetPatch["xaxis.rangeslider.visible"] = false;
     await Plotly.relayout(chart, resetPatch);
     return;
   }
 
-  const thickness = mobileChat
-    ? (cap.sliderThicknessMobile ?? 0.065)
-    : (cap.sliderThicknessDesktop ?? 0.06);
-
   await Plotly.relayout(chart, {
     dragmode: cap.dragmode || "zoom",
     "xaxis.rangeslider.visible": true,
-    "xaxis.rangeslider.thickness": thickness,
+    "xaxis.rangeslider.thickness": mobileChat ? (cap.sliderThicknessMobile ?? 0.065) : (cap.sliderThicknessDesktop ?? 0.06),
     "xaxis.rangeslider.bgcolor": "rgba(0,0,0,0)"
   });
   hideRangesliderClones();
@@ -694,9 +570,7 @@ async function enableTimeRangeZoom(figure) {
   if (!chart.dataset.rangeSliderHooked) {
     chart.dataset.rangeSliderHooked = "1";
     chart.on("plotly_relayout", eventData => {
-      if (activeFigure && hasSliderZoom(activeFigure) && hasXAxisRelayoutChange(eventData)) {
-        scheduleYAxisSync(eventData);
-      }
+      if (activeFigure && hasSliderZoom(activeFigure) && hasXAxisRelayoutChange(eventData)) scheduleYAxisSync(eventData);
     });
   }
 }
@@ -763,13 +637,12 @@ function renderMetrics(yearGroups) {
 }
 
 function reportSize() {
-  if (window.parent !== window) {
-    const responsive = presentation.dataset.responsiveChart;
-    const height = (responsive || !industrySelector.hidden) && status.hidden
-      ? Math.ceil(presentation.getBoundingClientRect().height)
-      : document.body.scrollHeight;
-    rpc("ui/notifications/size-changed", {height});
-  }
+  if (window.parent === window) return;
+  const responsive = presentation.dataset.responsiveChart;
+  const height = (responsive || !industrySelector.hidden) && status.hidden
+    ? Math.ceil(presentation.getBoundingClientRect().height)
+    : document.body.scrollHeight;
+  rpc("ui/notifications/size-changed", {height});
 }
 
 industrySelector.addEventListener("toggle", reportSize);
@@ -780,9 +653,8 @@ function renderStrategyLegend(figure, kind) {
     strategyLegend.hidden = true;
     return;
   }
-  const traces = Array.isArray(figure.data) ? figure.data : [];
   const items = [];
-  traces.forEach((tr, idx) => {
+  (figure.data || []).forEach((tr, idx) => {
     if (tr.showlegend === false || !tr.name) return;
     const color = tr.line?.color || tr.marker?.color || "#888";
     const visible = chart.data?.[idx]?.visible !== false && chart.data?.[idx]?.visible !== "legendonly";
@@ -804,7 +676,7 @@ function renderStrategyLegend(figure, kind) {
       const nextVisible = btn.getAttribute("aria-pressed") !== "true";
       btn.setAttribute("aria-pressed", nextVisible ? "true" : "false");
       rendering = rendering.then(() =>
-        Plotly.restyle(chart, { visible: nextVisible ? true : "legendonly" }, [idx])
+        Plotly.restyle(chart, {visible: nextVisible ? true : "legendonly"}, [idx])
       ).catch(showResizeError);
     });
     items.push(btn);
@@ -820,9 +692,7 @@ function renderIndustrySelector(metadata) {
   if (industrySelector.hidden) return;
   const selected = new Set(metadata.selected);
   const summary = industrySelector.querySelector("summary");
-  function updateSummary() {
-    summary.textContent = `Industries · ${selected.size} selected`;
-  }
+  const updateSummary = () => { summary.textContent = `Industries · ${selected.size} selected`; };
   updateSummary();
   for (const industry of metadata.options) {
     const label = document.createElement("label");
@@ -842,104 +712,99 @@ function renderIndustrySelector(metadata) {
 }
 
 async function resizeChart() {
-    const kind = presentation.dataset.responsiveChart;
-    if (!kind) return;
-    const width = Math.round(presentation.getBoundingClientRect().width);
-    if (!width || width === renderedWidth) return;
-    const narrow = width <= 550;
-    const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
-    const fontSize = narrow
-      ? (mobileChat ? rootFontSize * .65625 : 11)
-      : Math.min(15, 13 + Math.round((width - 550) / 400));
-    const backtest = Boolean(activeFigure.layout.meta?.mcp_backtest_chart);
-    const isKline = kind === "kline";
-    const ratio = isKline
-      ? (backtest && !narrow ? 2.2 : 1.6)
-      : (!narrow ? 2.2 : 1.6);
-    // The iframe grows to fit the cards below the plot.
-    const height = Math.max(250, Math.round(width / ratio));
-    const layout = {
-      autosize: false,
-      width,
-      height,
-      margin: {l: 10, r: 10, t: narrow ? 24 : 28, b: 26},
-      "font.size": fontSize,
-      "legend.font.size": fontSize,
-      "hoverlabel.font.size": fontSize
+  const kind = presentation.dataset.responsiveChart;
+  if (!kind) return;
+  const width = Math.round(presentation.getBoundingClientRect().width);
+  if (!width || width === renderedWidth) return;
+  const narrow = width <= 550;
+  const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
+  const fontSize = narrow
+    ? (mobileChat ? rootFontSize * .65625 : 11)
+    : Math.min(15, 13 + Math.round((width - 550) / 400));
+  const backtest = Boolean(activeFigure.layout.meta?.mcp_backtest_chart);
+  const ratio = (kind === "kline" && backtest && !narrow) || (kind !== "kline" && !narrow) ? 2.6 : 1.8;
+  const height = Math.max(250, Math.round(width / ratio));
+  const layout = {
+    autosize: false,
+    width,
+    height,
+    margin: {l: 10, r: 10, t: narrow ? 12 : 20, b: 26},
+    "font.size": fontSize,
+    "legend.font.size": fontSize,
+    "hoverlabel.font.size": fontSize
+  };
+  for (const key of Object.keys(activeFigure.layout)) {
+    if (/^[xy]axis\d*$/.test(key)) layout[key + ".tickfont.size"] = fontSize;
+  }
+  const defaultMobileLegend = {
+    "legend.orientation": "h",
+    "legend.xref": "container",
+    "legend.yref": "container",
+    "legend.x": .02,
+    "legend.xanchor": "left",
+    "legend.y": .99,
+    "legend.yanchor": "top",
+    "legend.entrywidth": 0,
+    "legend.entrywidthmode": "pixels"
+  };
+  if (mobileChat && (kind === "annual_return" || kind === "kline")) {
+    const annual = kind === "annual_return";
+    layout.height = Math.max(annual ? 265 : 285, height);
+    layout.margin = {
+      l: narrow ? 26 : 32,
+      r: annual ? (narrow ? 27 : 34) : 8,
+      t: annual ? 31 : (narrow ? 34 : 36), // 原为 annual ? 31 : 49
+      b: 30,
+      autoexpand: false
     };
+    Object.assign(layout, defaultMobileLegend, {"legend.y": 1});
     for (const key of Object.keys(activeFigure.layout)) {
-      if (/^[xy]axis\d*$/.test(key)) layout[key + ".tickfont.size"] = fontSize;
+      if (!/^[xy]axis\d*$/.test(key)) continue;
+      layout[key + ".ticklabelposition"] = "outside";
+      layout[key + ".automargin"] = false;
+      if (key.startsWith("x")) layout[key + ".ticklabeloverflow"] = "hide past div";
+      if (key.startsWith("x") && activeFigure.layout[key].tickmode !== "array") {
+        layout[key + ".nticks"] = narrow ? 3 : 6;
+      }
     }
-    const defaultMobileLegend = {
-      "legend.orientation": "h",
-      "legend.xref": "container",
-      "legend.yref": "container",
-      "legend.x": .02,
-      "legend.xanchor": "left",
-      "legend.y": .99,
-      "legend.yanchor": "top",
-      // Explicit entry widths from the Dash figure overlap when laid out horizontally.
-      "legend.entrywidth": 0,
-      "legend.entrywidthmode": "pixels"
+  } else if (mobileChat) {
+    const isStrategy = kind === "strategy";
+    const legendTopMargin = isStrategy ? (narrow ? 68 : 54) : (narrow ? 12 : 24);
+    layout.margin = {
+      ...layout.margin,
+      t: Math.max(layout.margin.t, legendTopMargin),
+      autoexpand: false
     };
-    if (mobileChat && (kind === "annual_return" || kind === "kline")) {
-      // Keep labels and the legend outside the drawing area at both widths.
-      const annual = kind === "annual_return";
-      layout.height = Math.max(annual ? 265 : 285, height);
-      layout.margin = {l: narrow ? 26 : 32, r: annual ? (narrow ? 27 : 34) : 8,
-        t: annual ? 31 : 49, b: 30, autoexpand: false};
-      Object.assign(layout, defaultMobileLegend, {"legend.y": 1});
-      for (const key of Object.keys(activeFigure.layout)) {
-        if (!/^[xy]axis\d*$/.test(key)) continue;
-        layout[key + ".ticklabelposition"] = "outside";
-        layout[key + ".automargin"] = false;
-        if (key.startsWith("x")) layout[key + ".ticklabeloverflow"] = "hide past div";
-        if (key.startsWith("x") && activeFigure.layout[key].tickmode !== "array") {
-          layout[key + ".nticks"] = narrow ? 3 : 6;
-        }
-      }
-    } else if (mobileChat) {
-      const isStrategy = kind === "strategy";
-      const cols = isStrategy ? (narrow ? 2 : 4) : 0;
-      const legendTopMargin = isStrategy ? (narrow ? 68 : 54) : 34;
-      layout.margin = {
-        ...layout.margin,
-        t: Math.max(layout.margin.t, legendTopMargin),
-        autoexpand: false
-      };
-      if (isStrategy) {
-        layout.showlegend = false;
-        layout.height = Math.max(200, Math.round(width / (narrow ? 2.05 : 2.85)));
-        layout.margin = { l: 6, r: 6, t: 0, b: 18, autoexpand: false };
-        const hasY2 = Boolean(activeFigure.layout?.yaxis2);
-        if (hasY2) {
-          layout["yaxis.domain"] = [0.34, 0.99];
-          layout["yaxis2.domain"] = [0.0, 0.25];
-        } else {
-          layout["yaxis.domain"] = [0.0, 0.99];
-        }
-      } else {
-        Object.assign(layout, defaultMobileLegend);
-      }
+    if (isStrategy) {
+      layout.showlegend = false;
+      layout.height = Math.max(200, Math.round(width / (narrow ? 2.05 : 2.85)));
+      layout.margin = {l: 6, r: 6, t: 0, b: 18, autoexpand: false};
+      const hasY2 = Boolean(activeFigure.layout?.yaxis2);
+      layout["yaxis.domain"] = hasY2 ? [0.34, 0.99] : [0.0, 0.99];
+      if (hasY2) layout["yaxis2.domain"] = [0.0, 0.25];
+    } else {
+      Object.assign(layout, defaultMobileLegend);
     }
-    (activeFigure.layout.annotations || []).forEach((_, index) => {
-      layout[`annotations[${index}].font.size`] = fontSize;
-    });
-    await Plotly.relayout(chart, layout);
-    if (hasSliderZoom(activeFigure)) hideRangesliderClones();
-    const hoverTraces = [];
-    const labelTraces = [];
-    activeFigure.data.forEach((trace, index) => {
-      if (trace.hoverlabel?.font?.size) hoverTraces.push(index);
-      if (trace.textfont) labelTraces.push(index);
-    });
-    if (hoverTraces.length) await Plotly.restyle(chart, {"hoverlabel.font.size": fontSize}, hoverTraces);
-    if (labelTraces.length) {
-      const sizes = labelTraces.map(index => kind === "kline" && activeFigure.data[index].mode?.includes("markers")
-        ? Math.max(9, fontSize - 2) : fontSize);
-      await Plotly.restyle(chart, {"textfont.size": sizes}, labelTraces);
-    }
-    renderedWidth = width;
+  }
+  (activeFigure.layout.annotations || []).forEach((_, index) => {
+    layout[`annotations[${index}].font.size`] = fontSize;
+  });
+  await Plotly.relayout(chart, layout);
+  if (hasSliderZoom(activeFigure)) hideRangesliderClones();
+
+  const hoverTraces = [];
+  const labelTraces = [];
+  activeFigure.data.forEach((trace, index) => {
+    if (trace.hoverlabel?.font?.size) hoverTraces.push(index);
+    if (trace.textfont) labelTraces.push(index);
+  });
+  if (hoverTraces.length) await Plotly.restyle(chart, {"hoverlabel.font.size": fontSize}, hoverTraces);
+  if (labelTraces.length) {
+    const sizes = labelTraces.map(index => kind === "kline" && activeFigure.data[index].mode?.includes("markers")
+      ? Math.max(9, fontSize - 2) : fontSize);
+    await Plotly.restyle(chart, {"textfont.size": sizes}, labelTraces);
+  }
+  renderedWidth = width;
 }
 
 function fitChart() {
@@ -960,8 +825,7 @@ function showResizeError(error) {
   reportSize();
 }
 
-const resizeObserver = new ResizeObserver(fitChart);
-resizeObserver.observe(presentation);
+new ResizeObserver(fitChart).observe(presentation);
 
 function update(result) {
   const figure = result?._meta?.figure || result?.structuredContent?.figure || result?.figure;
@@ -982,11 +846,6 @@ function update(result) {
   const kind = metadata?.mcp_backtest_chart || (mobileChat && metadata?.mcp_strategy_chart);
   const rawShapes = Array.isArray(figure.layout?.shapes) ? figure.layout.shapes : [];
   figure._baseShapesSnapshot = cloneShapesSnapshot(rawShapes);
-  figure._origShapesSnapshot = figure._baseShapesSnapshot;
-  figure._origShapeFills = rawShapes.map(s => s?.fillcolor ?? null);
-  figure._origTraceFills = (Array.isArray(figure.data) ? figure.data : []).map(
-    tr => (isStrategyRangeFillTrace(tr) ? (tr.fillcolor ?? null) : null)
-  );
   activeFigure = figure;
   cachedTraceBounds = null;
   lastAppliedYRange = null;
@@ -1017,11 +876,7 @@ function update(result) {
     await applyChatLineWidth();
     status.hidden = true;
     if (kind) {
-      try {
-        await resizeChart();
-      } catch (error) {
-        showResizeError(error);
-      }
+      try { await resizeChart(); } catch (error) { showResizeError(error); }
     }
     renderStrategyLegend(figure, kind);
     await enableTimeRangeZoom(figure);
@@ -1045,11 +900,8 @@ if (payload) {
   window.addEventListener("message", function (event) {
     if (event.source !== window.parent) return;
     const message = event.data;
-    if (message?.id === 1 && message.result) {
-      rpc("ui/notifications/initialized", {});
-    } else if (message?.method === "ui/notifications/tool-result") {
-      update(message.params);
-    }
+    if (message?.id === 1 && message.result) rpc("ui/notifications/initialized", {});
+    else if (message?.method === "ui/notifications/tool-result") update(message.params);
   });
   rpc("ui/initialize", {
     appInfo: {name: "OpenQuantLab Chart", version: "1.0.0"},
