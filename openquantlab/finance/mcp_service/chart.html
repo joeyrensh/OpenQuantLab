@@ -10,11 +10,23 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
 /* Dash's 10px root makes its 1.05-1.3rem plot scale 10.5-13px here. */
 #chart {
   position:relative;
-  z-index:2;
+  z-index:5;
   overflow:visible;
   width:100%;
   min-height:380px;
   --plot-font-size:clamp(10.5px, 2.5cqw, 13px);
+}
+#chart .plotly,
+#chart .svg-container,
+#chart .main-svg,
+#chart .annotation-layer,
+#chart .annotation,
+#chart .annotation-text-g {
+  overflow:visible !important;
+}
+#chart .annotation-layer {
+  position:relative;
+  z-index:10;
 }
 #status {margin:1rem}
 .industry-selector {padding:.45rem .65rem;font-size:.875rem}
@@ -24,7 +36,75 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
   padding:.55rem 0 0;margin:0;border:0
 }
 .industry-selector label {display:flex;align-items:center;gap:.35rem;overflow-wrap:anywhere}
+#strategy-legend {
+  position:relative;
+  z-index:1;
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  align-items:center;
+  gap:0 .55rem;
+  margin:0 .5rem;
+  padding:0;
+  font-size:var(--plot-font-size, 12px);
+  line-height:1.15;
+}
+#strategy-legend[hidden] {display:none}
+.strategy-legend-item {
+  display:inline-flex;
+  align-items:center;
+  gap:.32rem;
+  min-height:1.65rem;
+  padding:.1rem .14rem;
+  border:0;
+  background:transparent;
+  color:inherit;
+  font:inherit;
+  cursor:pointer;
+  min-width:0;
+  text-align:left;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.strategy-legend-item[aria-pressed="false"] {opacity:.42;text-decoration:line-through}
+.strategy-legend-swatch {
+  flex:none;
+  width:1.05rem;
+  height:2px;
+  border-radius:999px;
+  background:currentColor;
+}
+@container (max-width:550px) {
+  #strategy-legend {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:0 .35rem;
+    margin:0 .5rem;
+    padding:0;
+    line-height:1.02;
+  }
+  .strategy-legend-item {
+    min-height:1.35rem;
+    padding:.04rem .1rem;
+    gap:.24rem;
+  }
+}
+@media (max-width:550px) {
+  #strategy-legend {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:0 .35rem;
+    line-height:1.02;
+  }
+  .strategy-legend-item {
+    min-height:1.35rem;
+    padding:.04rem .1rem;
+    gap:.24rem;
+  }
+}
 #presentation[data-responsive-chart] #chart {min-height:0}
+#presentation[data-mobile-chat][data-responsive-chart="strategy"] #chart {
+  margin-top:-2px;
+}
+
 #annual-metrics {position:relative;z-index:1}
 #annual-metrics:not([hidden]) {
   display:grid;
@@ -47,6 +127,15 @@ html,body {margin:0;min-height:100%;color:#273043;background:#fff;font-family:sy
 #presentation[data-responsive-chart="annual_return"] .main-svg,
 #presentation[data-responsive-chart="annual_return"] .hoverlayer {
   overflow:visible !important;
+}
+#presentation[data-responsive-chart="annual_return"] .svg-container {
+  background:transparent !important;
+}
+#presentation[data-responsive-chart="annual_return"] .layer-above .shapelayer path[fill="rgb(0, 0, 0)"],
+#presentation[data-responsive-chart="annual_return"] .layer-above .shapelayer rect[fill="rgb(0, 0, 0)"],
+#presentation[data-responsive-chart="annual_return"] .fills path[fill="rgb(0, 0, 0)"],
+#presentation[data-responsive-chart="annual_return"] .fills rect[fill="rgb(0, 0, 0)"] {
+  fill:transparent !important;
 }
 #presentation[data-theme="light"] {color:#273043;background:#fff}
 #presentation[data-theme="dark"] {
@@ -125,6 +214,7 @@ html[data-mobile-chat] body,
     <summary></summary>
     <fieldset aria-label="Industries"></fieldset>
   </details>
+  <nav id="strategy-legend" aria-label="Strategy legend" hidden></nav>
   <div id="chart" role="img" aria-label="OpenQuantLab 图表"></div>
   <section id="annual-metrics" aria-label="年度收益指标" hidden></section>
 </main>
@@ -135,6 +225,7 @@ const chart = document.getElementById("chart");
 const metrics = document.getElementById("annual-metrics");
 const status = document.getElementById("status");
 const industrySelector = document.getElementById("industry-selector");
+const strategyLegend = document.getElementById("strategy-legend");
 const metricLabels = {
   "Ann.R": ["AnnR", "Annual Return"],
   "Cum.R": ["CumR", "Cumulative Return"],
@@ -161,9 +252,26 @@ let activeFigure;
 let renderedWidth = 0;
 let resizeFrame = 0;
 let rendering = Promise.resolve();
-let sourceColors;
 
-// Chart capability registry: add new chart kinds here without touching zoom/resize logic.
+// Aligned with ChartBuilder.theme_config in chart_builder.py.
+const CHART_THEME_COLORS = {
+  light: {
+    text: "#424242",
+    grid: "rgba(209, 213, 219, 0.8)",
+    upgrade: "#1E56A0",
+    short: "#0d876d",
+    outsideText: "#777777"
+  },
+  dark: {
+    text: "#b8b8b8",
+    grid: "rgba(45, 55, 72, 0.8)",
+    upgrade: "#3B82F6",
+    short: "#00875A",
+    outsideText: "#334155"
+  }
+};
+
+// Chart capability registry: only kline enables x-axis slider zoom.
 const CHART_CAPABILITIES = {
   kline: {
     sliderZoom: true,
@@ -205,22 +313,60 @@ function hasSliderZoom(figure) {
   return true;
 }
 
-function chatColors(layout, color, grid) {
-  const patch = {
-    "font.color": color ?? null,
-    "title.font.color": color ?? null,
-    "legend.font.color": color ?? null
-  };
-  for (const key of Object.keys(layout || {})) {
-    if (!/^[xy]axis\d*$/.test(key)) continue;
-    patch[key + ".tickfont.color"] = color ?? null;
-    patch[key + ".title.font.color"] = color ?? null;
-    if (grid !== undefined) patch[key + ".gridcolor"] = grid;
+function mapThemeColor(rawColor, theme) {
+  const palette = CHART_THEME_COLORS[theme] || CHART_THEME_COLORS.light;
+  if (!rawColor || typeof rawColor !== "string") return palette.text;
+  const normalized = rawColor.trim().toLowerCase();
+  if (normalized === "#424242" || normalized === "#b8b8b8") return palette.text;
+  if (normalized === "#1e56a0" || normalized === "#3b82f6") return palette.upgrade;
+  if (normalized === "#0d876d" || normalized === "#00875a") return palette.short;
+  if (normalized === "#777777" || normalized === "#334155") return palette.outsideText;
+  return rawColor;
+}
+
+const STRATEGY_BAND_THEME = {
+  light: {
+    fill: "rgba(203, 213, 225, 0.22)",
+    line: "rgba(148, 163, 184, 0.30)"
+  },
+  dark: {
+    fill: "rgba(148, 163, 184, 0.14)",
+    line: "rgba(203, 213, 225, 0.22)"
   }
-  (layout?.annotations || []).forEach((_, index) => {
-    patch[`annotations[${index}].font.color`] = color ?? null;
-  });
-  return patch;
+};
+
+function cloneShapesSnapshot(shapes) {
+  if (!Array.isArray(shapes)) return [];
+  if (typeof structuredClone === "function") {
+    try { return structuredClone(shapes); } catch (_) {}
+  }
+  return JSON.parse(JSON.stringify(shapes));
+}
+
+function isTransparentColor(rawColor) {
+  if (!rawColor || typeof rawColor !== "string") return true;
+  const s = rawColor.trim().toLowerCase();
+  return s === "transparent" || s === "rgba(0,0,0,0)" || s === "rgba(0, 0, 0, 0)";
+}
+
+function resolveStrategyShapeForTheme(shape, theme) {
+  const next = cloneShapesSnapshot([shape])[0] || {};
+  const isBand = (next.type === "rect" || !next.type) && !isTransparentColor(next.fillcolor);
+  if (!isBand) return next;
+
+  const resolvedTheme = theme === "dark" ? "dark" : "light";
+  const palette = STRATEGY_BAND_THEME[resolvedTheme];
+  // Always use the explicit theme palette so dark -> light never reuses a dark-tinted fill.
+  next.fillcolor = palette.fill;
+  delete next.opacity;
+
+  if (next.line && !isTransparentColor(next.line.color)) {
+    next.line = {
+      ...next.line,
+      color: palette.line
+    };
+  }
+  return next;
 }
 
 function axisGridPatch(layout, fullLayout, grid) {
@@ -236,34 +382,21 @@ function axisGridPatch(layout, fullLayout, grid) {
   }
   return patch;
 }
-function annotationColorPatch(layout, fullLayout, color) {
-  const patch = {};
-  const list = Array.isArray(layout?.annotations) && layout.annotations.length
-    ? layout.annotations
-    : (Array.isArray(fullLayout?.annotations) ? fullLayout.annotations : []);
-  list.forEach((annotation, index) => {
-    patch[`annotations[${index}].font.color`] = color ?? annotation?.font?.color ?? null;
-  });
-  return patch;
-}
 
 async function applyChatTheme() {
   if (!mobileChat || !activeFigure) return;
   const layout = activeFigure.layout || {};
-  const metadata = layout.meta || {};
-  const source = metadata.mcp_backtest_theme || metadata.mcp_strategy_theme || "light";
   const theme = colorScheme.matches ? "dark" : "light";
-  const targetColor = theme === "dark" ? "#e8edf4" : "#273043";
-  const targetGrid = theme === "dark" ? "#354454" : "#d8dce3";
+  const palette = CHART_THEME_COLORS[theme] || CHART_THEME_COLORS.light;
 
   const patch = {
-    "font.color": targetColor,
-    "title.font.color": targetColor,
-    "legend.font.color": targetColor,
+    "font.color": palette.text,
+    "title.font.color": palette.text,
+    "legend.font.color": palette.text,
     "legend.bgcolor": "rgba(0,0,0,0)",
     paper_bgcolor: "rgba(0,0,0,0)",
     plot_bgcolor: "rgba(0,0,0,0)",
-    ...axisGridPatch(layout, chart._fullLayout, targetGrid)
+    ...axisGridPatch(layout, chart._fullLayout, palette.grid)
   };
 
   const axisKeys = new Set([
@@ -272,29 +405,59 @@ async function applyChatTheme() {
   ]);
   for (const key of axisKeys) {
     if (!/^[xy]axis\d*$/.test(key)) continue;
-    patch[`${key}.tickfont.color`] = targetColor;
-    patch[`${key}.title.font.color`] = targetColor;
+    patch[`${key}.tickfont.color`] = palette.text;
+    patch[`${key}.title.font.color`] = palette.text;
   }
 
   const annList = Array.isArray(layout.annotations) && layout.annotations.length
     ? layout.annotations
     : (Array.isArray(chart._fullLayout?.annotations) ? chart._fullLayout.annotations : []);
   annList.forEach((ann, i) => {
-    const keepSource = theme === source && ann?.font?.color;
-    patch[`annotations[${i}].font.color`] = keepSource ? ann.font.color : targetColor;
+    patch[`annotations[${i}].font.color`] = mapThemeColor(ann?.font?.color, theme);
+    patch[`annotations[${i}].bgcolor`] = "rgba(0,0,0,0)";
+    if (ann?.arrowcolor) {
+      patch[`annotations[${i}].arrowcolor`] = mapThemeColor(ann.arrowcolor, theme);
+    }
   });
+
+  const kind = presentation.dataset.responsiveChart;
+  const baseShapes = Array.isArray(activeFigure._baseShapesSnapshot)
+    ? activeFigure._baseShapesSnapshot
+    : (Array.isArray(layout.shapes) ? layout.shapes : []);
+  if (kind === "strategy" && baseShapes.length) {
+    patch.shapes = baseShapes.map(shape => resolveStrategyShapeForTheme(shape, theme));
+  }
 
   await Plotly.relayout(chart, patch);
 
-  // 同步 trace 级文本颜色（如 K 线上的 "3"），不改 textfont.size
-  const textTraceIndices = [];
-  (chart.data || []).forEach((tr, idx) => {
+  // Only clear explicit inline fill overrides on strategy shapes if needed;
+  // never wipe fill-opacity on annual_return or kline shape layers.
+  if (kind === "strategy") {
+    chart.querySelectorAll(".shapelayer path, .shapelayer rect").forEach(el => {
+      el.style.removeProperty("fill");
+    });
+  }
+
+  const textIndices = [];
+  const textColors = [];
+  const treemapIndices = [];
+  (activeFigure.data || []).forEach((tr, idx) => {
     if (tr.textfont || (typeof tr.mode === "string" && tr.mode.includes("text"))) {
-      textTraceIndices.push(idx);
+      textIndices.push(idx);
+      textColors.push(mapThemeColor(tr.textfont?.color, theme));
+    }
+    if (tr.type === "treemap") {
+      treemapIndices.push(idx);
     }
   });
-  if (textTraceIndices.length) {
-    await Plotly.restyle(chart, { "textfont.color": targetColor }, textTraceIndices);
+  if (textIndices.length) {
+    await Plotly.restyle(chart, {"textfont.color": textColors}, textIndices);
+  }
+  if (treemapIndices.length) {
+    await Plotly.restyle(chart, {
+      "insidetextfont.color": palette.text,
+      "outsidetextfont.color": palette.outsideText
+    }, treemapIndices);
   }
 
   presentation.dataset.theme = theme;
@@ -302,8 +465,44 @@ async function applyChatTheme() {
 
 if (mobileChat) colorScheme.addEventListener("change", () => {
   if (!activeFigure) return;
+  const kind = presentation.dataset.responsiveChart;
   rendering = rendering.then(async () => {
-    await applyChatTheme();
+    if (kind === "annual_return") {
+      const allowZoom = hasSliderZoom(activeFigure);
+      await Plotly.react(
+        chart,
+        activeFigure.data,
+        activeFigure.layout,
+        {responsive: false, displayModeBar: false, doubleClick: allowZoom ? "reset" : false, scrollZoom: false}
+      );
+      renderedWidth = 0;
+      await applyChatTheme();
+      await applyChatLineWidth();
+      await resizeChart();
+    } else {
+      await applyChatTheme();
+      await applyChatLineWidth();
+      if (kind === "strategy") {
+        // Explicit per-shape fillcolor/line.color update so Plotly _fullLayout
+        // does not ignore array-level shapes relayout on dark/light toggle.
+        const theme = colorScheme.matches ? "dark" : "light";
+        const baseShapes = Array.isArray(activeFigure._baseShapesSnapshot)
+          ? activeFigure._baseShapesSnapshot
+          : (Array.isArray(activeFigure.layout?.shapes) ? activeFigure.layout.shapes : []);
+        if (baseShapes.length) {
+          const shapePatch = {};
+          baseShapes.forEach((shape, i) => {
+            const resolved = resolveStrategyShapeForTheme(shape, theme);
+            if (resolved.fillcolor !== undefined) shapePatch[`shapes[${i}].fillcolor`] = resolved.fillcolor;
+            if (resolved.line?.color !== undefined) shapePatch[`shapes[${i}].line.color`] = resolved.line.color;
+          });
+          if (Object.keys(shapePatch).length) {
+            await Plotly.relayout(chart, shapePatch);
+          }
+        }
+        renderStrategyLegend(activeFigure, kind);
+      }
+    }
     if (hasSliderZoom(activeFigure)) hideRangesliderClones();
   }).catch(showResizeError);
 });
@@ -447,9 +646,11 @@ function scheduleYAxisSync(eventData) {
 async function enableTimeRangeZoom(figure) {
   const cap = getChartCapability(figure);
   if (!cap?.sliderZoom) {
+    const resetPatch = {dragmode: false};
     if (figure?.layout?.xaxis?.rangeslider?.visible) {
-      await Plotly.relayout(chart, {"xaxis.rangeslider.visible": false});
+      resetPatch["xaxis.rangeslider.visible"] = false;
     }
+    await Plotly.relayout(chart, resetPatch);
     return;
   }
 
@@ -549,6 +750,45 @@ function reportSize() {
 
 industrySelector.addEventListener("toggle", reportSize);
 
+function renderStrategyLegend(figure, kind) {
+  strategyLegend.replaceChildren();
+  if (!mobileChat || kind !== "strategy" || !figure) {
+    strategyLegend.hidden = true;
+    return;
+  }
+  const traces = Array.isArray(figure.data) ? figure.data : [];
+  const items = [];
+  traces.forEach((tr, idx) => {
+    if (tr.showlegend === false || !tr.name) return;
+    const color = tr.line?.color || tr.marker?.color || "#888";
+    const visible = chart.data?.[idx]?.visible !== false && chart.data?.[idx]?.visible !== "legendonly";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "strategy-legend-item";
+    btn.setAttribute("aria-pressed", visible ? "true" : "false");
+    btn.title = tr.name;
+
+    const swatch = document.createElement("span");
+    swatch.className = "strategy-legend-swatch";
+    swatch.style.background = color;
+
+    const label = document.createElement("span");
+    label.textContent = tr.name;
+
+    btn.append(swatch, label);
+    btn.addEventListener("click", () => {
+      const nextVisible = btn.getAttribute("aria-pressed") !== "true";
+      btn.setAttribute("aria-pressed", nextVisible ? "true" : "false");
+      rendering = rendering.then(() =>
+        Plotly.restyle(chart, { visible: nextVisible ? true : "legendonly" }, [idx])
+      ).catch(showResizeError);
+    });
+    items.push(btn);
+  });
+  strategyLegend.hidden = items.length === 0;
+  strategyLegend.append(...items);
+}
+
 function renderIndustrySelector(metadata) {
   industrySelector.hidden = !metadata?.options?.length;
   const fieldset = industrySelector.querySelector("fieldset");
@@ -635,12 +875,28 @@ async function resizeChart() {
         }
       }
     } else if (mobileChat) {
+      const isStrategy = kind === "strategy";
+      const cols = isStrategy ? (narrow ? 2 : 4) : 0;
+      const legendTopMargin = isStrategy ? (narrow ? 68 : 54) : 34;
       layout.margin = {
         ...layout.margin,
-        t: Math.max(layout.margin.t, 34),
+        t: Math.max(layout.margin.t, legendTopMargin),
         autoexpand: false
       };
-      Object.assign(layout, defaultMobileLegend);
+      if (isStrategy) {
+        layout.showlegend = false;
+        layout.height = Math.max(200, Math.round(width / (narrow ? 2.05 : 2.85)));
+        layout.margin = { l: 6, r: 6, t: 0, b: 18, autoexpand: false };
+        const hasY2 = Boolean(activeFigure.layout?.yaxis2);
+        if (hasY2) {
+          layout["yaxis.domain"] = [0.34, 0.99];
+          layout["yaxis2.domain"] = [0.0, 0.25];
+        } else {
+          layout["yaxis.domain"] = [0.0, 0.99];
+        }
+      } else {
+        Object.assign(layout, defaultMobileLegend);
+      }
     }
     (activeFigure.layout.annotations || []).forEach((_, index) => {
       layout[`annotations[${index}].font.size`] = fontSize;
@@ -700,6 +956,11 @@ function update(result) {
 
   const metadata = figure.layout?.meta;
   const kind = metadata?.mcp_backtest_chart || (mobileChat && metadata?.mcp_strategy_chart);
+  const rawShapes = Array.isArray(figure.layout?.shapes) ? figure.layout.shapes : [];
+  figure._baseShapesSnapshot = cloneShapesSnapshot(rawShapes);
+  figure._origShapesSnapshot = figure._baseShapesSnapshot;
+  figure._origShapeFills = rawShapes.map(s => s?.fillcolor ?? null);
+  figure._origTraceFills = null;
   activeFigure = figure;
   cachedTraceBounds = null;
   lastAppliedYRange = null;
@@ -708,7 +969,6 @@ function update(result) {
     yAxisSyncTimer = 0;
   }
   pendingRelayoutEvent = null;
-  if (mobileChat) sourceColors = chatColors(figure.layout);
   renderedWidth = 0;
   if (kind) {
     presentation.dataset.responsiveChart = kind;
@@ -720,11 +980,12 @@ function update(result) {
   renderMetrics(kind === "annual_return" ? (figure.layout.meta.annual_metrics || []) : []);
   renderIndustrySelector(metadata?.mcp_industry_selector);
   status.hidden = false;
+  const allowZoom = hasSliderZoom(figure);
   rendering = rendering.catch(() => {}).then(() => Plotly.react(
     chart, figure.data, figure.layout,
     kind
-      ? {responsive: false, displayModeBar: false, doubleClick: "reset", scrollZoom: false}
-      : {responsive: true, displaylogo: false, doubleClick: "reset"}
+      ? {responsive: false, displayModeBar: false, doubleClick: allowZoom ? "reset" : false, scrollZoom: false}
+      : {responsive: true, displaylogo: false, doubleClick: allowZoom ? "reset" : false, scrollZoom: false}
   )).then(async function () {
     await applyChatTheme();
     await applyChatLineWidth();
@@ -736,8 +997,9 @@ function update(result) {
         showResizeError(error);
       }
     }
+    renderStrategyLegend(figure, kind);
     await enableTimeRangeZoom(figure);
-    reportSize();
+    requestAnimationFrame(() => reportSize());
   }).catch(function () {
     status.textContent = mobileChat ? "Could not render the chart." : "无法渲染图表。";
     reportSize();
