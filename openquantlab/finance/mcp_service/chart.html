@@ -18,6 +18,7 @@ html, body {
 
 #presentation {
   container-type: inline-size;
+  --plot-font-size: clamp(10.5px, 2.5cqw, 13px);
   --metric-border: #d8dce3;
   --metric-positive: #b42330;
   --metric-negative: #087554;
@@ -69,7 +70,7 @@ html[data-mobile-chat] body,
   overflow: visible;
   width: 100%;
   min-height: 380px;
-  --plot-font-size: clamp(1.5rem, 2.5cqw, 1.05rem);
+  font-size: var(--plot-font-size);
 }
 
 #presentation[data-responsive-chart] #chart {
@@ -388,11 +389,10 @@ const NARROW_BREAKPOINT = 550; // 与 CSS @container (max-width: 550px) 保持�
 const COMMON_LAYOUT_CONFIG = {
   minHeight: 250,
   baseMargin: narrow => ({l: 10, r: 10, t: narrow ? 12 : 20, b: 26}),
-  fontSize: (width, narrow, rootFontSize, isMobileChat) => (
-    narrow
-      ? (isMobileChat ? rootFontSize * 0.65625 : 11)
-      : Math.min(15, 13 + Math.round((width - NARROW_BREAKPOINT) / 400))
-  ),
+  fontSize: () => {
+    const px = parseFloat(getComputedStyle(chart).fontSize);
+    return Number.isFinite(px) && px > 0 ? Math.round(px * 100) / 100 : 12;
+  },
   chatLineWidth: narrow => (narrow ? 1 : 1.5),
   mobileLegend: {
     "legend.orientation": "h",
