@@ -349,23 +349,42 @@ function isTransparentColor(rawColor) {
   return s === "transparent" || s === "rgba(0,0,0,0)" || s === "rgba(0, 0, 0, 0)";
 }
 
-function resolveStrategyShapeForTheme(shape, theme) {
+function isStrategyRangeFillTrace(trace) {
+  return Boolean(
+    trace &&
+    trace.type === "scatter" &&
+    trace.fill === "tonexty" &&
+    trace.hoverinfo === "skip" &&
+    trace.showlegend === false &&
+    trace.line &&
+    Number(trace.line.width ?? 0) === 0
+  );
+}
+
+function isStrategyRangeHelperTrace(trace) {
+  return Boolean(
+    trace &&
+    trace.type === "scatter" &&
+    trace.hoverinfo === "skip" &&
+    trace.showlegend === false &&
+    trace.line
+  );
+}
+
+function resolveKlineGapShapeForTheme(shape, theme) {
   const next = cloneShapesSnapshot([shape])[0] || {};
-  const isBand = (next.type === "rect" || !next.type) && !isTransparentColor(next.fillcolor);
-  if (!isBand) return next;
-
-  const resolvedTheme = theme === "dark" ? "dark" : "light";
-  const palette = STRATEGY_BAND_THEME[resolvedTheme];
-  // Always use the explicit theme palette so dark -> light never reuses a dark-tinted fill.
-  next.fillcolor = palette.fill;
-  delete next.opacity;
-
-  if (next.line && !isTransparentColor(next.line.color)) {
-    next.line = {
-      ...next.line,
-      color: palette.line
-    };
+  const isGapBand = (next.type === "rect" || !next.type) && !isTransparentColor(next.fillcolor);
+  if (!isGapBand) return next;
+  const palette = CHART_THEME_COLORS[theme] || CHART_THEME_COLORS.light;
+  const match = palette.upgrade.match(/^#([0-9a-f]{6})$/i);
+  if (match) {
+    const hex = match[1];
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    next.fillcolor = `rgba(${r}, ${g}, ${b}, 0.2)`;
   }
+  delete next.opacity;
   return next;
 }
 
@@ -381,6 +400,32 @@ function axisGridPatch(layout, fullLayout, grid) {
     }
   }
   return patch;
+}
+
+async function applyStrategyBandTheme(theme) {
+  const traces = Array.isArray(activeFigure?.data) ? activeFigure.data : [];
+  const bandPalette = STRATEGY_BAND_THEME[theme] || STRATEGY_BAND_THEME.light;
+  const fillIndices = [];
+  const lineIndices = [];
+  const lineColors = [];
+
+  traces.forEach((tr, idx) => {
+    if (isStrategyRangeFillTrace(tr)) {
+      fillIndices.push(idx);
+      lineIndices.push(idx);
+      lineColors.push("rgba(0,0,0,0)");
+    } else if (isStrategyRangeHelperTrace(tr)) {
+      lineIndices.push(idx);
+      lineColors.push(bandPalette.line);
+    }
+  });
+
+  if (fillIndices.length) {
+    await Plotly.restyle(chart, { fillcolor: bandPalette.fill }, fillIndices);
+  }
+  if (lineIndices.length) {
+    await Plotly.restyle(chart, { "line.color": lineColors }, lineIndices);
+  }
 }
 
 async function applyChatTheme() {
@@ -424,18 +469,14 @@ async function applyChatTheme() {
   const baseShapes = Array.isArray(activeFigure._baseShapesSnapshot)
     ? activeFigure._baseShapesSnapshot
     : (Array.isArray(layout.shapes) ? layout.shapes : []);
-  if (kind === "strategy" && baseShapes.length) {
-    patch.shapes = baseShapes.map(shape => resolveStrategyShapeForTheme(shape, theme));
+  if (kind === "kline" && baseShapes.length) {
+    patch.shapes = baseShapes.map(shape => resolveKlineGapShapeForTheme(shape, theme));
   }
 
   await Plotly.relayout(chart, patch);
 
-  // Only clear explicit inline fill overrides on strategy shapes if needed;
-  // never wipe fill-opacity on annual_return or kline shape layers.
   if (kind === "strategy") {
-    chart.querySelectorAll(".shapelayer path, .shapelayer rect").forEach(el => {
-      el.style.removeProperty("fill");
-    });
+    await applyStrategyBandTheme(theme);
   }
 
   const textIndices = [];
@@ -483,23 +524,6 @@ if (mobileChat) colorScheme.addEventListener("change", () => {
       await applyChatTheme();
       await applyChatLineWidth();
       if (kind === "strategy") {
-        // Explicit per-shape fillcolor/line.color update so Plotly _fullLayout
-        // does not ignore array-level shapes relayout on dark/light toggle.
-        const theme = colorScheme.matches ? "dark" : "light";
-        const baseShapes = Array.isArray(activeFigure._baseShapesSnapshot)
-          ? activeFigure._baseShapesSnapshot
-          : (Array.isArray(activeFigure.layout?.shapes) ? activeFigure.layout.shapes : []);
-        if (baseShapes.length) {
-          const shapePatch = {};
-          baseShapes.forEach((shape, i) => {
-            const resolved = resolveStrategyShapeForTheme(shape, theme);
-            if (resolved.fillcolor !== undefined) shapePatch[`shapes[${i}].fillcolor`] = resolved.fillcolor;
-            if (resolved.line?.color !== undefined) shapePatch[`shapes[${i}].line.color`] = resolved.line.color;
-          });
-          if (Object.keys(shapePatch).length) {
-            await Plotly.relayout(chart, shapePatch);
-          }
-        }
         renderStrategyLegend(activeFigure, kind);
       }
     }
@@ -960,7 +984,9 @@ function update(result) {
   figure._baseShapesSnapshot = cloneShapesSnapshot(rawShapes);
   figure._origShapesSnapshot = figure._baseShapesSnapshot;
   figure._origShapeFills = rawShapes.map(s => s?.fillcolor ?? null);
-  figure._origTraceFills = null;
+  figure._origTraceFills = (Array.isArray(figure.data) ? figure.data : []).map(
+    tr => (isStrategyRangeFillTrace(tr) ? (tr.fillcolor ?? null) : null)
+  );
   activeFigure = figure;
   cachedTraceBounds = null;
   lastAppliedYRange = null;
