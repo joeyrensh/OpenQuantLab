@@ -570,22 +570,7 @@ function getPlotlyConfig(figure, kind) {
 
 /* ==========================================================================
    6. Light / Dark Theme Adaptation (主题切换适配清单与执行)
-   ==========================================================================
-   主题切换必刷项清单 (THEME_ADAPTATION_CONTRACT)：
-   1) DOM 主题属性与 CSS 变量：presentation.dataset.theme -> 文本/背景/--metric-/ --rangeslider-mask-opacity
-   2) Layout 全局色：font.color / title.font.color / legend.font.color / legend.bgcolor / paper_bgcolor / plot_bgcolor
-   3) 坐标轴（全部 x/yaxis*）：gridcolor / tickfont.color / title.font.color
-   4) 标注（annotations）：font.color / bgcolor / arrowcolor
-   5) 图表专属 shapes（基于 _baseShapesSnapshot 防止状态漂移）：
-      - kline：非透明 rect 按主题 upgrade 色 0.2 透明重染
-      - annual_return：below 层 rect 强制透明
-   6) Trace 专属颜色：
-      - strategy：区间带 fillcolor 与辅助线 line.color
-      - 含 textfont 或 text mode：textfont.color
-      - treemap：insidetextfont / outsidetextfont / marker.line.color
-   暂不覆写项（有意保留后端/默认值）：zerolinecolor / linecolor / hoverlabel / strategy 图例按钮内联色
-   ========================================================================== 
-*/
+   ========================================================================== */
 function mapThemeColor(rawColor, theme) {
   const palette = CHART_THEME_COLORS[theme] || CHART_THEME_COLORS.light;
   if (!rawColor || typeof rawColor !== "string") return palette.text;
@@ -735,7 +720,6 @@ async function applyChatTheme() {
   presentation.dataset.theme = theme;
 }
 
-// 统一主题切换重绘入口（annual_return 因历史填充层行为走完整 Plotly.react 重绘）
 async function refreshTheme() {
   if (!activeFigure) return;
   const kind = presentation.dataset.responsiveChart;
@@ -765,24 +749,79 @@ if (mobileChat) {
    7. K-line Rangeslider & Y-Axis Auto-Sync (K 线滑块缩放与 Y 轴联动)
    ========================================================================== */
 const SLIDER_DBL_TAP_CONFIG = {
-  intervalMs: 420,
-  maxPressMs: 350,
+  intervalMs: 520,
+  maxPressMs: 420,
   cooldownMs: 300,
   moveTolMouse: 6,
   moveTolTouch: 14,
-  tapDistMouse: 16,
-  tapDistTouch: 30
+  tapDistMouse: 20,
+  tapDistTouch: 32
 };
 
-function snapshotInitialAxisState(figure) {
-  const xa = figure?.layout?.xaxis;
-  const ya = figure?.layout?.yaxis;
-  const rs = xa?.rangeslider;
-  return {
-    xRange: Array.isArray(xa?.range) && xa.range.length === 2 && xa?.autorange !== true ? [...xa.range] : null,
-    yRange: Array.isArray(ya?.range) && ya.range.length === 2 && ya?.autorange !== true ? [...ya.range] : null,
-    sliderRange: Array.isArray(rs?.range) && rs.range.length === 2 && rs?.autorange !== true ? [...rs.range] : null
-  };
+function toMs(val) {
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.getTime() : null;
+  if (val == null) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const iso = s.includes("T")
+    ? s.replace(/(\.\d{3})\d+/, "$1")
+    : s.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1");
+  const t = Date.parse(iso);
+  if (!Number.isNaN(t)) return t;
+  const dayOnly = Date.parse(s.slice(0, 10));
+  return Number.isNaN(dayOnly) ? null : dayOnly;
+}
+
+// 从 candlestick / ohlc 数据提取首尾 K 线边界（不改动 chart_builder.py）
+function getKlineXBounds(figure) {
+  const traces = Array.isArray(figure?.data) ? figure.data : [];
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+  let minRaw = null;
+  let maxRaw = null;
+
+  for (const tr of traces) {
+    if (!tr || (tr.type !== "candlestick" && tr.type !== "ohlc")) continue;
+    if (tr.visible === false || tr.visible === "legendonly") continue;
+    const xs = Array.isArray(tr.x) ? tr.x : [];
+    for (const raw of xs) {
+      const t = toMs(raw);
+      if (t === null) continue;
+      if (t < minMs) {
+        minMs = t;
+        minRaw = raw;
+      }
+      if (t > maxMs) {
+        maxMs = t;
+        maxRaw = raw;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) return null;
+  return {minMs, maxMs, minRaw, maxRaw};
+}
+
+function normalizeKlineInitialAxisState(figure) {
+  if (!hasSliderZoom(figure)) return;
+  figure.layout = figure.layout || {};
+  const xaxis = figure.layout.xaxis = {...(figure.layout.xaxis || {})};
+  const rangeslider = xaxis.rangeslider = {...(xaxis.rangeslider || {})};
+  const bounds = getKlineXBounds(figure);
+
+  if (bounds) {
+    const range = [bounds.minRaw, bounds.maxRaw];
+    xaxis.autorange = false;
+    xaxis.range = range;
+    rangeslider.autorange = false;
+    rangeslider.range = range;
+  } else {
+    xaxis.autorange = true;
+    delete xaxis.range;
+    rangeslider.autorange = true;
+    delete rangeslider.range;
+  }
 }
 
 function isSliderHit(event) {
@@ -791,7 +830,6 @@ function isSliderHit(event) {
   const target = event.target;
   if (target instanceof Element && target.closest(".rangeslider-container, .rangeslider")) return true;
 
-  // 兜底：快速双击命中尚未移除的 .dragcover，或窄屏触控落在滑块边缘容差内
   const canUseRectFallback =
     target instanceof Element &&
     (target.classList.contains("dragcover") || chart.contains(target));
@@ -808,8 +846,16 @@ function isSliderHit(event) {
   );
 }
 
+let sliderTapState = {activeTap: null, lastTap: null, lastResetAt: 0};
+
+function clearSliderTapState() {
+  sliderTapState.activeTap = null;
+  sliderTapState.lastTap = null;
+}
+
 function resetKlineRange() {
   if (!activeFigure || !hasSliderZoom(activeFigure)) return;
+  clearSliderTapState();
 
   if (yAxisSyncTimer) {
     clearTimeout(yAxisSyncTimer);
@@ -818,64 +864,177 @@ function resetKlineRange() {
   pendingRelayoutEvent = null;
   lastAppliedYRange = null;
 
-  rendering = rendering.catch(() => {}).then(async () => {
+  const bounds = getKlineXBounds(activeFigure);
+  const targetRange = bounds ? [bounds.minRaw, bounds.maxRaw] : null;
+
+  const runReset = async () => {
     if (!activeFigure || !hasSliderZoom(activeFigure)) return;
     syncingYAxis = true;
     try {
-      await Plotly.relayout(chart, {
-        "xaxis.autorange": true,
-        "xaxis.rangeslider.autorange": true,
-        "yaxis.fixedrange": false,
-        "yaxis.autorange": true
-      });
+      if (targetRange) {
+        // 单次原子更新主轴、滑块与 Y 轴，避免分步 relayout 导致 xaxis.range 被夹回
+        await Plotly.relayout(chart, {
+          "xaxis.autorange": false,
+          "xaxis.range": targetRange,
+          "xaxis.rangeslider.autorange": false,
+          "xaxis.rangeslider.range": targetRange,
+          "yaxis.fixedrange": false,
+          "yaxis.autorange": true
+        });
+      } else {
+        await Plotly.relayout(chart, {
+          "xaxis.autorange": true,
+          "xaxis.rangeslider.autorange": true,
+          "yaxis.fixedrange": false,
+          "yaxis.autorange": true
+        });
+      }
+
+      await new Promise(resolve => requestAnimationFrame(resolve));
+
+      // 校验主图左边界是否仍被缩放态夹住（例如 2025-11-26 vs 2025-01-02）
+      const actualX = chart._fullLayout?.xaxis?.range;
+      const actualMinMs = Array.isArray(actualX) ? toMs(actualX[0]) : null;
+      const maskMax = chart.querySelector(".rangeslider-mask-max");
+      const maskWidth = parseFloat(maskMax?.getAttribute("width") || "0");
+      const leftDrifted =
+        bounds &&
+        actualMinMs !== null &&
+        Math.abs(actualMinMs - bounds.minMs) > 86400 * 1000 * 2;
+
+      if (leftDrifted || (Number.isFinite(maskWidth) && maskWidth > 2)) {
+        await Plotly.relayout(chart, {
+          "xaxis.autorange": true,
+          "xaxis.rangeslider.autorange": true,
+          "yaxis.fixedrange": false,
+          "yaxis.autorange": true
+        });
+        if (targetRange) {
+          await Plotly.relayout(chart, {
+            "xaxis.autorange": false,
+            "xaxis.range": targetRange,
+            "xaxis.rangeslider.autorange": false,
+            "xaxis.rangeslider.range": targetRange
+          });
+        }
+      }
     } finally {
       syncingYAxis = false;
     }
-    hideRangesliderClones();
+
+    if (yAxisSyncTimer) {
+      clearTimeout(yAxisSyncTimer);
+      yAxisSyncTimer = 0;
+    }
+    pendingRelayoutEvent = null;
+    lastAppliedYRange = null;
     buildTraceBoundsCache();
-  }).catch(console.error);
+    hideRangesliderClones();
+  };
+
+  rendering = Promise.resolve(rendering).catch(() => {}).then(runReset).catch(err => {
+    console.error("resetKlineRange failed", err);
+    rendering = Promise.resolve();
+  });
 }
 
 function bindSliderDoubleClickReset() {
   if (chart.dataset.sliderDblResetBound === "1") return;
   chart.dataset.sliderDblResetBound = "1";
 
-  let lastTapAt = 0;
-  let lastTapX = 0;
-  let lastTapY = 0;
-  let lastResetAt = 0;
-
-  const fireReset = () => {
-    const now = performance.now();
-    if (now - lastResetAt < 250) return;
-    lastResetAt = now;
-    lastTapAt = 0;
+  const fireReset = now => {
+    if (now - sliderTapState.lastResetAt < SLIDER_DBL_TAP_CONFIG.cooldownMs) return;
+    sliderTapState.lastResetAt = now;
+    clearSliderTapState();
     setTimeout(resetKlineRange, 0);
   };
 
-  chart.addEventListener("dblclick", event => {
+  window.addEventListener("pointerdown", event => {
+    if (!activeFigure || !hasSliderZoom(activeFigure)) return;
+    if (event.isPrimary === false) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+
+    if (!isSliderHit(event)) {
+      clearSliderTapState();
+      return;
+    }
+    sliderTapState.activeTap = {
+      pointerId: event.pointerId,
+      pointerType: event.pointerType || "mouse",
+      downX: event.clientX,
+      downY: event.clientY,
+      downAt: performance.now(),
+      moved: false,
+      figure: activeFigure
+    };
+  }, true);
+
+  window.addEventListener("pointermove", event => {
+    const tap = sliderTapState.activeTap;
+    if (!tap || event.pointerId !== tap.pointerId) return;
+    const tol = tap.pointerType === "touch"
+      ? SLIDER_DBL_TAP_CONFIG.moveTolTouch
+      : SLIDER_DBL_TAP_CONFIG.moveTolMouse;
+    if (Math.hypot(event.clientX - tap.downX, event.clientY - tap.downY) > tol) {
+      tap.moved = true;
+      sliderTapState.lastTap = null;
+    }
+  }, true);
+
+  window.addEventListener("pointercancel", event => {
+    if (sliderTapState.activeTap && event.pointerId === sliderTapState.activeTap.pointerId) {
+      clearSliderTapState();
+    }
+  }, true);
+
+  window.addEventListener("blur", clearSliderTapState);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearSliderTapState();
+  });
+
+  window.addEventListener("pointerup", event => {
+    const tap = sliderTapState.activeTap;
+    if (!tap || event.pointerId !== tap.pointerId) return;
+    sliderTapState.activeTap = null;
+
+    if (!activeFigure || tap.figure !== activeFigure || !hasSliderZoom(activeFigure)) {
+      sliderTapState.lastTap = null;
+      return;
+    }
+
+    const now = performance.now();
+    const tol = tap.pointerType === "touch"
+      ? SLIDER_DBL_TAP_CONFIG.moveTolTouch
+      : SLIDER_DBL_TAP_CONFIG.moveTolMouse;
+    const moveDist = Math.hypot(event.clientX - tap.downX, event.clientY - tap.downY);
+    if (tap.moved || moveDist > tol || now - tap.downAt > SLIDER_DBL_TAP_CONFIG.maxPressMs) {
+      sliderTapState.lastTap = null;
+      return;
+    }
+
+    const tapDistLimit = tap.pointerType === "touch"
+      ? SLIDER_DBL_TAP_CONFIG.tapDistTouch
+      : SLIDER_DBL_TAP_CONFIG.tapDistMouse;
+    const prev = sliderTapState.lastTap;
+    const isDoubleTap =
+      prev !== null &&
+      prev.figure === activeFigure &&
+      tap.downAt - prev.upAt <= SLIDER_DBL_TAP_CONFIG.intervalMs &&
+      Math.hypot(event.clientX - prev.x, event.clientY - prev.y) <= tapDistLimit;
+
+    if (isDoubleTap) {
+      fireReset(now);
+    } else {
+      sliderTapState.lastTap = {upAt: now, x: event.clientX, y: event.clientY, figure: activeFigure};
+    }
+  }, true);
+
+  window.addEventListener("dblclick", event => {
     if (!activeFigure || !hasSliderZoom(activeFigure)) return;
     if (!isSliderHit(event)) return;
     event.preventDefault();
     event.stopPropagation();
-    fireReset();
-  }, true);
-
-  window.addEventListener("pointerup", event => {
-    if (!activeFigure || !hasSliderZoom(activeFigure)) return;
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (!isSliderHit(event)) return;
-
-    const now = performance.now();
-    const withinWindow = now - lastTapAt <= 550;
-    const nearPoint = Math.hypot(event.clientX - lastTapX, event.clientY - lastTapY) <= 24;
-    if (withinWindow && nearPoint) {
-      fireReset();
-    } else {
-      lastTapAt = now;
-      lastTapX = event.clientX;
-      lastTapY = event.clientY;
-    }
+    fireReset(performance.now());
   }, true);
 }
 
@@ -892,21 +1051,6 @@ let yAxisSyncTimer = 0;
 let pendingRelayoutEvent = null;
 let lastAppliedYRange = null;
 let cachedTraceBounds = null;
-
-function toMs(val) {
-  if (typeof val === "number") return Number.isFinite(val) ? val : null;
-  if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.getTime() : null;
-  if (val == null) return null;
-  const s = String(val).trim();
-  if (!s) return null;
-  const iso = s.includes("T")
-    ? s.replace(/(\.\d{3})\d+/, "$1")
-    : s.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1");
-  const t = Date.parse(iso);
-  if (!Number.isNaN(t)) return t;
-  const dayOnly = Date.parse(s.slice(0, 10));
-  return Number.isNaN(dayOnly) ? null : dayOnly;
-}
 
 function buildTraceBoundsCache() {
   const traces = (chart._fullData?.length ? chart._fullData : chart.data) || [];
@@ -1011,13 +1155,26 @@ async function enableTimeRangeZoom(figure) {
     return;
   }
 
-  // 保留历史兼容：按嵌入态 mobileChat 决定 slider 厚度
-  await Plotly.relayout(chart, {
+  const bounds = getKlineXBounds(figure);
+  const patch = {
     dragmode: cap.dragmode ?? false,
     "xaxis.rangeslider.visible": true,
     "xaxis.rangeslider.thickness": mobileChat ? (cap.sliderThicknessMobile ?? 0.065) : (cap.sliderThicknessDesktop ?? 0.06),
     "xaxis.rangeslider.bgcolor": "rgba(0,0,0,0)"
-  });
+  };
+
+  if (bounds) {
+    const range = [bounds.minRaw, bounds.maxRaw];
+    patch["xaxis.autorange"] = false;
+    patch["xaxis.range"] = range;
+    patch["xaxis.rangeslider.autorange"] = false;
+    patch["xaxis.rangeslider.range"] = range;
+  } else {
+    patch["xaxis.autorange"] = true;
+    patch["xaxis.rangeslider.autorange"] = true;
+  }
+
+  await Plotly.relayout(chart, patch);
   hideRangesliderClones();
   bindSliderDoubleClickReset();
   buildTraceBoundsCache();
@@ -1187,7 +1344,6 @@ async function resizeChart() {
   const ratio = profile.ratio(narrow);
   const height = Math.max(COMMON_LAYOUT_CONFIG.minHeight, Math.round(width / ratio));
 
-  // 通用基础布局
   const layout = {
     autosize: false,
     width,
@@ -1201,7 +1357,6 @@ async function resizeChart() {
     if (/^[xy]axis\d*$/.test(key)) layout[key + ".tickfont.size"] = fontSize;
   }
 
-  // mobileChat 下的图表专属布局覆盖（均由 CHART_LAYOUT_PROFILES 驱动）
   if (mobileChat) {
     if (profile.outsideAxisTicks) {
       layout.height = Math.max(profile.mobileMinHeight, height);
@@ -1303,8 +1458,9 @@ function update(result) {
   const kind = metadata?.mcp_backtest_chart || (mobileChat && metadata?.mcp_strategy_chart);
   const rawShapes = Array.isArray(figure.layout?.shapes) ? figure.layout.shapes : [];
   figure._baseShapesSnapshot = cloneShapesSnapshot(rawShapes);
-  figure._initialAxisSnapshot = snapshotInitialAxisState(figure);
+  normalizeKlineInitialAxisState(figure);
   activeFigure = figure;
+  clearSliderTapState();
   cachedTraceBounds = null;
   lastAppliedYRange = null;
   if (yAxisSyncTimer) {
