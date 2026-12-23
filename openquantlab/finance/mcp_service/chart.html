@@ -376,6 +376,13 @@ async function applyChatTheme() {
   const baseShapes = activeFigure._baseShapesSnapshot || layout.shapes || [];
   if (kind === "kline" && baseShapes.length) {
     patch.shapes = baseShapes.map(shape => resolveKlineGapShapeForTheme(shape, theme));
+  } else if (kind === "annual_return" && baseShapes.length) {
+    patch.shapes = cloneShapesSnapshot(baseShapes).map(shape => {
+      if (shape?.type === "rect" && shape?.layer === "below") {
+        return { ...shape, fillcolor: "rgba(0,0,0,0)" };
+      }
+      return shape;
+    });
   }
 
   await Plotly.relayout(chart, patch);
@@ -722,7 +729,9 @@ async function resizeChart() {
     ? (mobileChat ? rootFontSize * .65625 : 11)
     : Math.min(15, 13 + Math.round((width - 550) / 400));
   const backtest = Boolean(activeFigure.layout.meta?.mcp_backtest_chart);
-  const ratio = (kind === "kline" && backtest && !narrow) || (kind !== "kline" && !narrow) ? 2.6 : 1.8;
+  const ratio = kind === "kline"
+    ? (backtest ? (narrow ? 1.6 : 2.2) : (narrow ? 1.8 : 2.6))
+    : (narrow ? 1.8 : 2.6);
   const height = Math.max(250, Math.round(width / ratio));
   const layout = {
     autosize: false,
