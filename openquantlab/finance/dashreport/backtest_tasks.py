@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import pickle
 import re
@@ -21,11 +22,14 @@ from uuid import uuid4
 import psutil
 
 from finance import FINANCE_ROOT
+from finance.dashreport.chat_state import ChatState
+from finance.utility.app_config import get_task_limits
+from finance.utility.db import open_database
 from finance.utility.fileinfo import FileInfo
 
 
+LOG = logging.getLogger(__name__)
 _RESULT_TTL = 24 * 60 * 60
-_MAX_ACTIVE_TASKS = 2
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
 _NAMESPACE = hashlib.sha256(str(FINANCE_ROOT.resolve()).encode()).hexdigest()[:16]
 _UID = os.getuid() if hasattr(os, "getuid") else "local"
@@ -66,9 +70,7 @@ def backtest_valuations(result):
 
 
 def _connect():
-    db = sqlite3.connect(_DB, timeout=5)
-    db.row_factory = sqlite3.Row
-    return db
+    return open_database(_DB, timeout=5)
 
 
 def _prepare_storage():
@@ -113,10 +115,15 @@ def _ensure_tasks_table(db):
             process_started REAL NOT NULL,
             request TEXT,
             error TEXT,
-            finished_at REAL
+            finished_at REAL,
+            account TEXT
         )
         """
     )
+    # Databases created before runs became account-owned gain the column in place,
+    # and a worker from the previous release simply leaves it NULL.
+    if "account" not in {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}:
+        db.execute("ALTER TABLE tasks ADD COLUMN account TEXT")
 
 
 def _active_tasks(db):
@@ -153,21 +160,46 @@ def _request_tab_id(task):
 
 
 def start_backtest_task(
-    stocks, date, market, *, configuration=None, previous_task_id=None, tab_id=None
+    stocks, date, market, *, configuration=None, previous_task_id=None, tab_id=None, account=None
 ):
-    """Reserve a run unless its tab is busy or the worker pool is full."""
+    """Reserve a run for the owning account, then for the global worker pool.
+
+    The per-account ceiling comes from the shared task quota, so it also counts the
+    account's AI analysis jobs and cannot be widened by opening another browser,
+    device or tab. ``tab_id`` only keeps a single tab from losing track of its own
+    run, and ``global_backtest_concurrency`` protects the server itself.
+    """
     request = {"arguments": [stocks, date, market], "configuration": configuration, "tab_id": tab_id}
     payload = json.dumps(request, allow_nan=False)
+    limits = get_task_limits()
     _prepare_storage()
+    task_id = uuid4().hex
+    quota = ChatState() if account else None
+    reserved = False
     process = None
     try:
+        if quota is not None:
+            claim = quota.reserve_task(
+                account, task_id, "backtest", limit=limits["per_account_concurrency"],
+            )
+            if not claim["reserved"]:
+                return None
+            reserved = True
+
         with closing(_connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             _ensure_tasks_table(db)
             active = _active_tasks(db)
-            if len(active) >= _MAX_ACTIVE_TASKS or any(
-                task["id"] == previous_task_id
-                or (tab_id is not None and _request_tab_id(task) == tab_id)
+
+            def tab_busy(task):
+                if tab_id is None or _request_tab_id(task) != tab_id:
+                    return False
+                # A tab belongs to one account, so it can only block that account's
+                # own runs. Without an account the tab id is the only owner we have.
+                return account is None or task["account"] == account
+
+            if len(active) >= limits["global_backtest_concurrency"] or any(
+                task["id"] == previous_task_id or tab_busy(task)
                 for task in active
             ):
                 return None
@@ -188,27 +220,56 @@ def start_backtest_task(
                     continue
                 db.execute("DELETE FROM tasks WHERE id=?", (expired_id,))
 
-            task_id = uuid4().hex
             process = subprocess.Popen(
                 [sys.executable, "-m", "finance.dashreport.backtest_tasks", task_id],
                 stdin=subprocess.DEVNULL,
             )
             db.execute(
                 """
-                INSERT INTO tasks (id, status, pid, process_started, request)
-                VALUES (?, 'running', ?, ?, ?)
+                INSERT INTO tasks (id, status, pid, process_started, request, account)
+                VALUES (?, 'running', ?, ?, ?, ?)
                 """,
                 (
                     task_id,
                     process.pid,
                     psutil.Process(process.pid).create_time(),
                     payload,
+                    account,
                 ),
             )
     finally:
+        if reserved and process is None:
+            # A refusal or a failed spawn must not strand the account's slot.
+            quota.release_task(task_id)
         if process is not None:
             Thread(target=process.wait, name="backtest-reaper", daemon=True).start()
     return task_id
+
+
+def backtest_capacity_detail(account=None):
+    """Report which ceiling a refused submission hit, for user-facing wording."""
+    limits = get_task_limits()
+    detail = {
+        "per_account": limits["per_account_concurrency"],
+        "global_backtest": limits["global_backtest_concurrency"],
+        "account_active": 0,
+        "pool_active": 0,
+        "tasks": [],
+    }
+    if account:
+        try:
+            state = ChatState()
+            detail["account_active"] = state.active_task_count(account)
+            detail["tasks"] = state.list_active_tasks(account)
+        except (sqlite3.Error, OSError, PermissionError):
+            # Capacity wording must never block a submission.
+            LOG.warning("Could not read the task quota for capacity details", exc_info=True)
+    if _DB.is_file():
+        _prepare_storage()
+        with closing(_connect()) as db, db:
+            _ensure_tasks_table(db)
+            detail["pool_active"] = len(_active_tasks(db))
+    return detail
 
 
 def get_backtest_task(task_id):
@@ -332,6 +393,14 @@ def _run_worker(task_id):
             """,
             (status, error, time(), task_id),
         )
+
+    # Free the account's shared slot the moment this worker is done so a follow-up
+    # submission does not wait for the quota TTL. The quota is best-effort: losing
+    # this write must not turn a finished backtest into a failure.
+    try:
+        ChatState().release_task(task_id)
+    except (sqlite3.Error, OSError, PermissionError):
+        LOG.warning("Could not release the task quota for %s", task_id, exc_info=True)
 
 
 if __name__ == "__main__":

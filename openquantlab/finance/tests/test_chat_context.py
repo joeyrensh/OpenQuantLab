@@ -284,7 +284,7 @@ class ConversationContextTest(TestCase):
         session = SimpleNamespace(list_tools=AsyncMock(return_value=SimpleNamespace(tools=tools)))
 
         @asynccontextmanager
-        async def connect(role):
+        async def connect(role, account=None):
             yield session
 
         async def call(_session, name, arguments=None, **kwargs):
@@ -539,7 +539,7 @@ class ConversationContextTest(TestCase):
         self.assertEqual(res["confirmation"]["kind"], "stock_analysis")
         self.assertEqual(res["confirmation"]["symbol"], "SH601808")
 
-    def test_context_retains_bounded_lists_and_isolates_tabs(self):
+    def test_context_retains_bounded_lists_and_shares_one_row_per_account(self):
         state = self.conversations.get("list-owner", CONVERSATION)
         lists = [
             chat.InstrumentSet("us", (f"List {index}",), (f"SYM{index}",))
@@ -551,19 +551,19 @@ class ConversationContextTest(TestCase):
         self.assertEqual(len(groups), 6)
         self.assertNotIn(lists[0].id, {group.id for group in groups})
 
-        # An artifact in CONVERSATION is invisible in another tab
+        # Context belongs to the account: another tab identifier must not open a
+        # second context row for the same signed-in account.
         self.planner.side_effect = [
+            turn(("submit_backtest", {"market": "cn", "symbols": ["SH601808"]})),
             turn(("submit_backtest", {"market": "cn", "symbols": ["SH601808"]})),
         ]
         self.message("回测中海油服", conversation_id=CONVERSATION, tab_scoped=True)
-        saved_id = self.conversations.conversations[next(iter(self.conversations.conversations))].instrument_set.id
-
-        self.planner.side_effect = [
-            turn(("submit_preset_analysis", {"preset": "holdings", "artifact_id": saved_id})),
-            turn(text="该标签页没有这个列表引用，请提供股票名称？"),
-        ]
-        other = self.message("对刚才的列表执行预设分析", conversation_id="d" * 32, tab_scoped=True)
-        self.assertTrue(other.get("clarification"))
+        other = self.message("再回测一次中海油服", conversation_id="d" * 32, tab_scoped=True)
+        self.assertEqual(other["confirmation"]["symbols"], ["SH601808"])
+        self.assertEqual(
+            [key for key in self.conversations.conversations if key[0] == "fixture-user"],
+            [("fixture-user", None)],
+        )
 
     def test_prior_history_turns_are_paired_with_assistant_completions_never_bare_user_backlog(self):
         captured_messages = []

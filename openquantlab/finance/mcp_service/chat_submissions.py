@@ -5,8 +5,9 @@ import hashlib
 import json
 import logging
 import os
-import sqlite3
 from uuid import uuid4
+
+from finance.utility.db import open_database
 
 
 LOG = logging.getLogger(__name__)
@@ -49,9 +50,7 @@ class ChatSubmissions:
             db.execute(_SCHEMA)
 
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        return db
+        return open_database(self.path, timeout=5)
 
     def _receipt(self, submission_id, row):
         if row is None:

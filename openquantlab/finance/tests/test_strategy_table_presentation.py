@@ -47,7 +47,7 @@ class StrategyTablePresentationTest(TestCase):
         state_dir = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(state_dir) / "auth.sqlite3")}))
         app = FastAPI()
-        register_mobile_chat(app, lambda: {"role": "admin", "sid": "table-layout-test"})
+        register_mobile_chat(app, lambda: {"role": "admin", "sid": "table-layout-test", "user_id": "table-layout-user"})
         with TestClient(app, base_url="https://chat.test") as client:
             presentation = client.get(PREFIX + "/session").json()["table_presentation"]
         self.assertEqual(presentation["labels"]["STRATEGY CNT"], "Strat Int")

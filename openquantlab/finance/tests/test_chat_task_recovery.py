@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -16,6 +16,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from finance.dashreport import chat, gateway
+from finance.utility import app_config
+from finance.utility.llm_client import LLMConfigurationError
 from finance.utility.task_stream import CRON_LOG_PREFIX, SCHEDULED_LOG_STATE_PREFIX
 
 
@@ -41,7 +43,7 @@ class ScheduledLogStreamingTest(unittest.TestCase):
             return SimpleNamespace(is_error=False, structured_content=complete)
 
         @asynccontextmanager
-        async def connect(role):
+        async def connect(role, account=None):
             self.assertEqual(role, "admin")
             yield SimpleNamespace(call_tool=call_tool)
 
@@ -49,7 +51,7 @@ class ScheduledLogStreamingTest(unittest.TestCase):
             os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(root) / "auth.sqlite3")},
         ), patch.object(gateway, "connect_mcp", connect):
             app = FastAPI()
-            gateway.register_mobile_chat(app, lambda: {"role": "admin", "sid": "log-test"})
+            gateway.register_mobile_chat(app, lambda: {"role": "admin", "sid": "log-test", "user_id": "log-account"})
             with TestClient(app, base_url=ORIGIN) as browser:
                 response = browser.get(chat.PREFIX + "/scheduled-logs/cn_stock/events")
 
@@ -66,7 +68,7 @@ class ScheduledLogStreamingTest(unittest.TestCase):
             os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(root) / "auth.sqlite3")},
         ), patch.object(gateway, "connect_mcp") as connect:
             app = FastAPI()
-            gateway.register_mobile_chat(app, lambda: {"role": "admin", "sid": "log-test"})
+            gateway.register_mobile_chat(app, lambda: {"role": "admin", "sid": "log-test", "user_id": "log-account"})
             with TestClient(app, base_url=ORIGIN) as browser:
                 response = browser.get(
                     chat.PREFIX + "/scheduled-logs/cn_stock/events",
@@ -134,9 +136,13 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         self.drop_reply = False
         self.receipts_offline = False
         self.status = {BACKTEST: "running", ANALYSIS: "done"}
+        self.mcp_connections = []
 
     @asynccontextmanager
-    async def connect(self, role):
+    async def connect(self, role, account=None):
+        # MCP must be told which signed-in account this is, because the token it
+        # authenticates with only names the role.
+        self.mcp_connections.append((role, account))
         yield role
 
     async def tool(self, role, name, arguments=None, **kwargs):
@@ -183,7 +189,7 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         pending = getclosurevars(pending_for).nonlocals["pending"]
         identity = browser.get(chat.PREFIX + "/session").json().get("identity", "session-one")
         args = {"market": "us", "symbols": ["SE"]} if action == "submit_backtest" else {"kind": "stock_analysis"}
-        owner = chat.conversation_owner(identity, conversation_id)
+        owner = identity
         pending[owner] = chat.Pending(preview_id, action, args, monotonic() + 300, {}, "light")
 
     def confirm(self, browser, preview_id=PREVIEW, *, conversation_id=None):
@@ -204,7 +210,17 @@ class ChatTaskRecoveryTests(unittest.TestCase):
             {item["job_id"]: item["status"] for item in reloaded.get(chat.PREFIX + "/jobs").json()["jobs"]},
             {BACKTEST: "running", ANALYSIS: "done"},
         )
-        for foreign in (self.browser(sid="session-two"), self.browser(user_id="account-two")):
+        # A task belongs to the account, so a second browser or device on the same
+        # account keeps recovering the same runs.
+        second_device = self.browser(sid="session-two")
+        self.assertEqual(second_device.get(job_url).json().get("status"), "running")
+        self.assertEqual(
+            {item["job_id"]: item["status"] for item in second_device.get(chat.PREFIX + "/jobs").json()["jobs"]},
+            {BACKTEST: "running", ANALYSIS: "done"},
+        )
+        # Another account sees nothing, on any device.
+        for foreign in (self.browser(user_id="account-two"),
+                        self.browser(user_id="account-two", sid="session-two")):
             self.assertEqual(foreign.get(job_url).status_code, 404)
             self.assertEqual(foreign.get(chat.PREFIX + "/jobs").json()["jobs"], [])
         self.assertEqual(self.writes.count("submit_backtest"), 1)
@@ -237,31 +253,154 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         self.assertEqual(second.json(), first.json())
         self.assertEqual(self.writes, ["submit_backtest"])
 
-    def test_other_tab_cannot_restore_or_submit_the_first_tabs_preview_or_job(self):
+    def test_confirmation_and_jobs_follow_the_account_across_tabs(self):
+        # A preview and its tasks belong to the account, so a second tab, a reload
+        # or another device of the same account continues the same work, while a
+        # different account still sees nothing.
         browser = self.browser()
         first = {"conversation_id": FIRST_TAB}
         second = {"conversation_id": SECOND_TAB}
         self.preview(browser, conversation_id=FIRST_TAB)
-        self.preview(browser, SECOND_PREVIEW, action="submit_analysis", conversation_id=SECOND_TAB)
         conversation_url = chat.PREFIX + "/conversation"
         self.assertEqual(browser.get(conversation_url, params=first).json()["confirmation"]["id"], PREVIEW)
-        self.assertEqual(browser.get(conversation_url, params=second).json()["confirmation"]["id"], SECOND_PREVIEW)
-        self.assertEqual(self.confirm(browser, conversation_id=SECOND_TAB).status_code, 409)
-        self.assertEqual(self.writes, [])
-        submitted = self.confirm(browser, conversation_id=FIRST_TAB)
-        self.assertEqual(submitted.json()["job"]["job_id"], BACKTEST)
-        self.assertEqual(browser.get(conversation_url, params=first).json(), {})
-        self.assertEqual(browser.get(conversation_url, params=second).json()["confirmation"]["id"], SECOND_PREVIEW)
-        self.assertEqual(self.confirm(browser, conversation_id=FIRST_TAB).json(), submitted.json())
-        reloaded = self.browser()
-        for path in (f"/submissions/{PREVIEW}", f"/jobs/{BACKTEST}"):
-            self.assertEqual(reloaded.get(chat.PREFIX + path, params=first).status_code, 200)
-            self.assertEqual(reloaded.get(chat.PREFIX + path, params=second).status_code, 404)
-        job_list = chat.PREFIX + "/jobs"
-        self.assertEqual(reloaded.get(job_list, params=first).json()["jobs"][0]["job_id"], BACKTEST)
-        self.assertEqual(reloaded.get(job_list, params=second).json()["jobs"], [])
-        self.assertEqual(reloaded.get(job_list).json()["jobs"], [])
+        self.assertEqual(browser.get(conversation_url, params=second).json()["confirmation"]["id"], PREVIEW)
+        self.assertEqual(self.confirm(browser, conversation_id=FIRST_TAB).json()["job"]["job_id"], BACKTEST)
+        self.assertEqual(self.confirm(browser, conversation_id=SECOND_TAB).json(),
+                         self.confirm(browser, conversation_id=FIRST_TAB).json())
         self.assertEqual(self.writes, ["submit_backtest"])
+        # The chat told MCP which account it was acting for, not just its role.
+        self.assertIn(("admin", "account-one"), self.mcp_connections)
+
+        reloaded = self.browser()
+        job_list = chat.PREFIX + "/jobs"
+        for params in (first, second, {}):
+            for path in (f"/submissions/{PREVIEW}", f"/jobs/{BACKTEST}"):
+                self.assertEqual(reloaded.get(chat.PREFIX + path, params=params).status_code, 200)
+            self.assertEqual(reloaded.get(job_list, params=params).json()["jobs"][0]["job_id"], BACKTEST)
+        self.assertEqual(reloaded.get(job_list).json()["jobs"][0]["job_id"], BACKTEST)
+
+        second_device = self.browser(sid="session-two")
+        self.assertEqual(second_device.get(chat.PREFIX + f"/jobs/{BACKTEST}").json()["status"], "running")
+
+        stranger = self.browser(user_id="account-two")
+        self.assertEqual(stranger.get(chat.PREFIX + f"/jobs/{BACKTEST}").status_code, 404)
+        self.assertEqual(stranger.get(job_list).json()["jobs"], [])
+        # The restore endpoint now answers with the account's kept rounds as well.
+        self.assertEqual(stranger.get(conversation_url, params=first).json(), {"turns": []})
+
+
+    def test_llm_credentials_never_take_the_chat_offline(self):
+        # Requirement: a missing key may fail one reply, never the page or the sign-in.
+        self.enterContext(patch.object(
+            gateway, "get_llm_settings",
+            side_effect=LLMConfigurationError("Missing API key in environment variable API_KEY"),
+        ))
+        browser = self.browser()
+        self.assertEqual(browser.get(chat.PREFIX).status_code, 200)
+        self.assertEqual(browser.get(chat.PREFIX + "/session").status_code, 200)
+        reply = browser.post(chat.PREFIX + "/messages", headers={"origin": ORIGIN},
+                             json={"text": "筛一下美股半导体"})
+        self.assertEqual(reply.status_code, 503, reply.text)
+        self.assertIn("Missing API key in environment variable API_KEY", reply.text)
+        self.assertEqual(self.writes, [])
+
+
+    def test_planner_slots_follow_the_shared_configuration(self):
+        # The registered chat process limits planning to the configured ceiling rather
+        # than a number baked into the code, so a small server can lower it in one file.
+        self.enterContext(patch.object(gateway, "get_task_limits",
+                                       return_value=dict(app_config.TASK_LIMIT_DEFAULTS, planner_slots=1)))
+        server = FastAPI()
+        chat.register_mobile_chat(server, lambda: {"role": "admin", "sid": "slots", "user_id": "account-one"})
+        with TestClient(server, base_url=ORIGIN) as browser:
+            route = next(item for item in browser.app.routes if item.path == chat.PREFIX + "/messages")
+            planner = getclosurevars(route.endpoint).nonlocals["execute_message"]
+            slots = getclosurevars(planner).nonlocals["planner_slots"]
+            self.assertEqual(slots._value, 1)
+
+
+    def state_card(self, owner="account-one", *, identifier=PREVIEW, minutes=5,
+                   action="submit_backtest", turns=None):
+        """Write a preview card into the account state, as a previous process left it."""
+        card = chat.Pending(
+            identifier, action, {"market": "us", "symbols": ["NVDA"]},
+            monotonic() + minutes * 60, {"market": "us", "symbols": ["NVDA"], "trade_date": "2026-12-18"}, "light",
+        )
+        payload = {"confirmation": card.as_state()}
+        if turns is not None:
+            payload["turns"] = turns
+        chat.ChatState().save_conversation(owner, None, payload, ttl=7200)
+        return card
+
+    def test_a_saved_card_survives_a_dash_restart_for_the_account(self):
+        card = self.state_card()
+        # A fresh process holds no in-memory previews at all: the account state is enough.
+        after_restart = self.browser(sid="after-restart")
+        restored = after_restart.get(chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json()
+        self.assertEqual(restored["confirmation"]["id"], card.id)
+        self.assertEqual(restored["confirmation"]["symbols"], ["NVDA"])
+        # Another device of the same account is shown the same card, and nothing leaks out.
+        second_device = self.browser(sid="phone", user_id="account-one")
+        self.assertEqual(
+            second_device.get(chat.PREFIX + "/conversation",
+                              params={"conversation_id": SECOND_TAB}).json()["confirmation"]["id"], card.id,
+        )
+        self.assertEqual(
+            self.browser(user_id="account-two").get(
+                chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json(), {"turns": []},
+        )
+
+    def test_a_restored_card_can_be_confirmed_from_another_device(self):
+        card = self.state_card()
+        phone = self.browser(sid="phone")
+        confirmed = self.confirm(phone, card.id, conversation_id=SECOND_TAB)
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        self.assertEqual(confirmed.json()["job"]["job_id"], BACKTEST)
+        self.assertEqual(self.writes, ["submit_backtest"])
+        # Confirming consumed the card everywhere, so no device is prompted again.
+        for viewer in (phone, self.browser(sid="laptop")):
+            self.assertIsNone(viewer.get(chat.PREFIX + "/conversation",
+                                         params={"conversation_id": FIRST_TAB}).json().get("confirmation"))
+        self.assertEqual([job["job_id"] for job in phone.get(chat.PREFIX + "/jobs").json()["jobs"]], [BACKTEST])
+
+    def test_an_expired_card_is_not_restored_and_cancel_clears_the_state(self):
+        live = self.state_card()
+        self.state_card(owner="account-two", identifier=SECOND_PREVIEW, minutes=-1)
+        self.assertEqual(
+            self.browser().get(chat.PREFIX + "/conversation",
+                               params={"conversation_id": FIRST_TAB}).json()["confirmation"]["id"], live.id,
+        )
+        # The other account's card was already past its deadline, so it stays hidden.
+        self.assertEqual(self.browser(user_id="account-two").get(
+            chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json(), {"turns": []})
+        cancelled = self.browser().post(chat.PREFIX + "/cancel", headers={"origin": ORIGIN},
+                                        json={"id": live.id, "conversation_id": FIRST_TAB})
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        # Cancelling removes the stored copy too, so a restart cannot revive the card.
+        self.assertIsNone(self.browser(sid="after-restart").get(
+            chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json().get("confirmation"))
+
+    def test_recent_rounds_are_offered_to_a_fresh_device(self):
+        self.state_card(turns=[{"user": "查一下油服成分股", "assistant": "已保存 12 只"}, {"user": "缺字段"}])
+        body = self.browser(sid="phone").get(chat.PREFIX + "/conversation",
+                                             params={"conversation_id": FIRST_TAB}).json()
+        self.assertEqual(body["turns"], [{"user": "查一下油服成分股", "assistant": "已保存 12 只"}])
+
+    def test_a_card_never_keeps_credentials(self):
+        card = chat.Pending(
+            "a" * 32, "create_dash_user", {"username": "bob", "password": "hunter2"},
+            monotonic() + 300, {"username": "bob", "api_key": "sk-ABCDEFGHIJKLMNOP1234"}, "light",
+        )
+        stored = json.dumps(card.as_state())
+        self.assertNotIn("hunter2", stored)
+        self.assertNotIn("sk-ABCDEFGHIJKLMNOP1234", stored)
+        rebuilt = chat.Pending.from_state(card.as_state())
+        self.assertEqual((rebuilt.id, rebuilt.name, rebuilt.arguments["username"]),
+                         ("a" * 32, "create_dash_user", "bob"))
+        for junk in (None, "text", {}, {"id": "zz", "tool": "submit_backtest", "expires_at": time() + 60},
+                     {"id": "a" * 32, "tool": "submit_backtest", "expires_at": time() - 1}):
+            with self.subTest(stored=junk):
+                self.assertIsNone(chat.Pending.from_state(junk))
 
 
 if __name__ == "__main__":

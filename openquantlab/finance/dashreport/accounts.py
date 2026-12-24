@@ -22,6 +22,7 @@ import warnings
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
 from finance.utility.app_config import get_positive_config_int
+from finance.utility.db import open_database
 from werkzeug.security import check_password_hash
 
 
@@ -195,8 +196,7 @@ class AccountStore:
         self._check_directory()
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
             raise PermissionError("The account database must be a file with permissions 0600.")
-        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(open_database(self.path, timeout=5, must_exist=True)) as conn:
             conn.execute("PRAGMA foreign_keys = ON")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):

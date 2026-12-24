@@ -1744,10 +1744,24 @@
     }
   }
 
-  async function restoreConfirmation(signal) {
+  async function restoreConfirmation(signal, resumed) {
     try {
-      const {confirmation} = await api(conversationPath("/conversation"));
+      const {confirmation, turns} = await api(conversationPath("/conversation"));
       if (signal.aborted) return;
+      // Another device of this account has no local transcript. The server kept the
+      // recent rounds, so show them instead of an empty screen, and say plainly that
+      // the tables and charts stay on the device that produced them.
+      if (!resumed && !transcript.length && Array.isArray(turns) && turns.length) {
+        for (const turn of turns.slice(-6)) {
+          if (typeof turn?.user !== "string" || typeof turn?.assistant !== "string") continue;
+          transcript.push({text: turn.user, heading: "Earlier reply (summary)", reply: turn.assistant,
+            results: [], restored: true});
+        }
+        if (transcript.length) {
+          showTranscript();
+          saveConversation();
+        }
+      }
       const awaiting = [...transcript].reverse().filter(item => item.awaitingConfirmation &&
         !displayedSubmissions.has(item.confirmationId));
       const turn = awaiting.find(item => item.confirmationId === confirmation?.id) || awaiting[0];
@@ -1799,7 +1813,9 @@
     status.textContent = "";
     try {
       await restoreTasks();
-      if (resumed && !current.aborted) await restoreConfirmation(current);
+      // The pending card and the kept rounds belong to the account, so ask for them even
+      // when this tab has no local conversation of its own (a second device or browser).
+      if (!current.aborted) await restoreConfirmation(current, resumed);
     } finally {
       if (!current.aborted) sendButton.disabled = false;
     }

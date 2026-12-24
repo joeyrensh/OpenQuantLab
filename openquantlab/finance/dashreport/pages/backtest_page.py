@@ -9,9 +9,9 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 
-from finance.dashreport.asgi import session_role
+from finance.dashreport.asgi import session_claims, session_role
 from finance.dashreport.backtest_tasks import (
-    backtest_valuations, read_backtest_snapshot, snapshot_valuations,
+    backtest_capacity_detail, backtest_valuations, read_backtest_snapshot, snapshot_valuations,
     start_backtest_task, stream_backtest,
 )
 from finance.dashreport.chart_builder import ChartBuilder
@@ -556,7 +556,8 @@ class BacktestPage:
         async def submit_backtest(
             n_clicks, market, date, stocks, previous_task_id, tab_id, is_running,
         ):
-            if session_role() is None or not n_clicks or not stocks or is_running:
+            claims = session_claims()
+            if claims.get("role") is None or not n_clicks or not stocks or is_running:
                 return no_update, no_update
             if not tab_id:
                 return no_update, "This tab is still loading. Try again once it is ready."
@@ -570,10 +571,23 @@ class BacktestPage:
                 symbols = await asyncio.to_thread(FileInfo.resolve_backtest_symbols, market, stock_list)
                 task_id = await asyncio.to_thread(
                     start_backtest_task, symbols, date_str, market,
-                    previous_task_id=previous_task_id, tab_id=tab_id,
+                    previous_task_id=previous_task_id, tab_id=tab_id, account=claims.get("user_id"),
                 )
                 if task_id is None:
-                    return no_update, "Backtest capacity is busy. Wait for an active run to finish."
+                    # Say which ceiling was hit: waiting for an own task helps for the
+                    # account quota, but not when the server pool is what is saturated.
+                    capacity = await asyncio.to_thread(backtest_capacity_detail, claims.get("user_id"))
+                    if capacity["pool_active"] >= capacity["global_backtest"]:
+                        return no_update, (
+                            f"The backtest pool is full ({capacity['global_backtest']} concurrent runs). "
+                            "Wait for an active run to finish."
+                        )
+                    if claims.get("user_id") and capacity["account_active"] >= capacity["per_account"]:
+                        return no_update, (
+                            f"This account already has {capacity['account_active']} task(s) running "
+                            f"(limit {capacity['per_account']}, shared with AI analysis). Wait for one to finish."
+                        )
+                    return no_update, "This tab already has a backtest running. Wait for it to finish."
                 return task_id, "Backtest task submitted, running in background..."
             except Exception as exc:
                 print(f"Failed to submit task: {exc}")

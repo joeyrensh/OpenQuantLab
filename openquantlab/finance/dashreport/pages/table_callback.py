@@ -22,7 +22,7 @@ from dash import (
     dcc,
 )
 from finance.dashreport.analysis_markdown import prepare_analysis_markdown, stock_analysis_markdown
-from finance.dashreport.asgi import session_role
+from finance.dashreport.asgi import session_claims, session_role
 from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
@@ -98,8 +98,14 @@ def _format_reasoning_fallback(reasoning: dict) -> str:
     return "\n\n".join(parts)
 
 
-async def stream_mcp_analysis(cell_info: dict, edited_text: str):
-    """Submit an AI analysis via MCP and yield throttled Dash UI snapshots including live Markdown preview."""
+async def stream_mcp_analysis(cell_info: dict, edited_text: str, account=None):
+    """Submit an AI analysis via MCP and yield throttled Dash UI snapshots including live Markdown preview.
+
+    ``account`` is the signed-in Dash user. The MCP token behind this path names the
+    superadmin role as a whole, so without it every visitor of the page would share
+    one owner: their tasks, their quota and their results would be visible to each
+    other. Analysis stays on the MCP path; only the backtest submission is local.
+    """
     is_custom_query = bool(edited_text)
     symbol = cell_info.get("symbol", "")
     name = cell_info.get("name", "")
@@ -167,9 +173,16 @@ async def stream_mcp_analysis(cell_info: dict, edited_text: str):
             if not thinking_text:
                 publish_loading(force=False)
 
+    def analysis_failure(detail) -> str:
+        """Keep the reason MCP actually reported: the reader fixes that, not a guess."""
+        detail = str(detail).strip() or "Analysis job failed."
+        if preview_body:
+            return f"{preview_body}\n\nAI analysis call exception：{detail}"
+        return f"AI analysis call exception：{detail}"
+
     async def run_mcp_flow():
         try:
-            async with connect_mcp("admin") as session:
+            async with connect_mcp("admin", account) as session:
                 submitted = await call_tool(session, tool_name, submit_args)
                 job_id = submitted.get("job_id")
                 if not job_id:
@@ -184,13 +197,11 @@ async def stream_mcp_analysis(cell_info: dict, edited_text: str):
                 if final_state.get("status") == "done":
                     answer = (final_state.get("result") or {}).get("analysis") or preview_body
                 else:
-                    err = final_state.get("error") or "Analysis job failed."
-                    answer = f"{preview_body}\n\nAI analysis call exception：{err}" if preview_body else f"AI analysis call exception：{err}"
+                    answer = analysis_failure(final_state.get("error"))
         except HTTPException as exc:
-            detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
-            answer = f"{preview_body}\n\nAI analysis call exception：{detail}" if preview_body else f"AI analysis call exception：{detail}"
+            answer = analysis_failure(exc.detail if isinstance(exc.detail, str) else str(exc.detail))
         except Exception as exc:
-            answer = f"{preview_body}\n\nAI analysis call exception：{exc}" if preview_body else f"AI analysis call exception：{exc}"
+            answer = analysis_failure(exc)
         put_latest({
             "status": "success",
             "header": stock_header,
@@ -695,14 +706,17 @@ class TableCallback:
             compress_threshold=5_000,
         )
         async def start_ai(auto_clicks, cell_info, current_text, task):
-            if session_role() != "admin" or _analysis_running(task) or not auto_clicks:
+            claims = session_claims()
+            if claims.get("role") != "admin" or _analysis_running(task) or not auto_clicks:
                 return
             cell_info = _selected_analysis_cell(task, cell_info)
             if not cell_info:
                 return
 
             edited_text = (current_text or "").strip()
-            async for snapshot in stream_mcp_analysis(cell_info, edited_text):
+            async for snapshot in stream_mcp_analysis(
+                cell_info, edited_text, account=claims.get("user_id"),
+            ):
                 yield snapshot
 
         # Count the filtered rows before paging, entirely in this table's browser callback.

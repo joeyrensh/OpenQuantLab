@@ -89,16 +89,16 @@ class TestChatRecoveryBrowser(unittest.TestCase):
             route.fulfill(json={"logged_in": True})
         elif path == PREFIX + "/jobs":
             self.job_list_calls += 1
+            # Tasks belong to the account, so every tab of the account lists them.
             route.fulfill(json={
                 "jobs": [
                     {"job_id": job_id, "kind": job["kind"], "status": job["status"]}
                     for job_id, job in self.jobs.items()
-                    if job.get("conversation_id", conversation_id) == conversation_id
                 ],
                 "submissions": self.submissions,
             })
         elif path == PREFIX + "/conversation":
-            preview = self.previews.get(conversation_id)
+            preview = self.previews.get(self.session["identity"] if self.session else None)
             route.fulfill(json={"confirmation": preview} if preview else {})
         elif path.startswith(PREFIX + "/jobs/"):
             if self.failed_status_requests:
@@ -106,7 +106,7 @@ class TestChatRecoveryBrowser(unittest.TestCase):
                 route.fulfill(status=503, json={"detail": "Dash is restarting."})
             else:
                 job = self.jobs.get(path.rsplit("/", 1)[-1])
-                if job and job.get("conversation_id", conversation_id) == conversation_id:
+                if job:
                     route.fulfill(json=job)
                 else:
                     route.fulfill(status=404, json={"detail": "Task not found."})
@@ -116,7 +116,7 @@ class TestChatRecoveryBrowser(unittest.TestCase):
             if self.session is None:
                 route.fulfill(status=401, json={"detail": "Sign in to continue."})
             else:
-                owner = body["conversation_id"]
+                owner = self.session["identity"]
                 if self.required_filter and self.filter_owners.get(self.required_filter) != owner:
                     route.fulfill(json={"reply": "Which holdings should I analyze?", "clarification": True})
                 else:
@@ -129,7 +129,8 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         elif path == PREFIX + "/confirm":
             body = route.request.post_data_json
             self.confirm_calls.append(body)
-            self.previews.pop(body.get("conversation_id"), None)
+            # A confirmation card is account-wide, so confirming consumes it once.
+            self.previews.pop(self.session["identity"] if self.session else None, None)
             route.abort("connectionreset")
         elif path == PREFIX + "/submissions/" + SUBMISSION:
             self.receipt_calls.append((path, conversation_id))
@@ -263,10 +264,15 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         second = self.context.new_page()
         with second.expect_response(lambda response: urlsplit(response.url).path == PREFIX + "/jobs") as lookup:
             second.goto("http://127.0.0.1:8123" + PREFIX)
-        self.assertEqual([], lookup.value.json()["jobs"])
+        # Tasks follow the account, so a second tab restores the finished run.
+        self.assertEqual([COMPLETED_JOB], [item["job_id"] for item in lookup.value.json()["jobs"]])
         expect(second.locator("#chat")).to_be_visible()
-        expect(second.get_by_text(COMPLETED_JOB, exact=True)).to_have_count(0)
-        expect(second.get_by_role("heading", name="Review AI analysis")).to_have_count(0)
+        expect(second.locator("p.task-id", has_text=COMPLETED_JOB)).to_be_visible()
+        # A card the account still holds pending is offered to this tab as well: it belongs
+        # to the account rather than to the tab that created it. Merely opening it here
+        # never confirms anything.
+        expect(second.get_by_role("heading", name="Review AI analysis")).to_have_count(1)
+        self.assertEqual(1, len(self.confirm_calls))
 
     def test_dashboard_return_restores_filtered_holdings_task_and_confirmation(self):
         query = "筛选美股动态持仓最近10个交易日开仓的股票"
@@ -357,8 +363,10 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         second = popup.value
         expect(second.locator("#chat")).to_be_visible()
         self.assertEqual(conversation_id, second.evaluate("JSON.parse(window.initialChatSnapshot).conversationId"))
+        # The transcript stays with the tab that wrote it, while the account's
+        # finished tasks are still restored in the popup.
         expect(second.get_by_text(query, exact=True)).to_have_count(0)
-        expect(second.get_by_text("Prior completed analysis.", exact=True)).to_have_count(0)
+        expect(second.get_by_text("Prior completed analysis.", exact=True)).to_be_visible()
         self.reply = {"reply": "Which holdings should I analyze?", "clarification": True}
         self.send("对这些股票执行内置分析第一项", second)
         expect(second.get_by_text(self.reply["reply"], exact=True)).to_be_visible()

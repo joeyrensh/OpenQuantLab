@@ -27,8 +27,15 @@ from finance.dashreport.chat_state import ChatState
 from finance.dashreport.table_presentation import strategy_table_presentation
 from finance.dashreport.chat_context import Clarification, ConversationStore, InstrumentSet
 from finance.mcp_service.scheduled_runs import ScheduledTask
+from finance.utility.app_config import get_task_limits
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
-from finance.utility.llm_client import LLMOutputLimitError, LLMResponseError, get_llm_settings
+from finance.utility.llm_client import (
+    LLMConfigurationError,
+    LLMOutputLimitError,
+    LLMResponseError,
+    classify_llm_failure,
+    get_llm_settings,
+)
 from finance.utility.strategy_query import StrategyQuery, query_field_catalog, validate_query_fields
 from finance.utility.task_stream import (
     ANALYSIS_PREVIEW_PREFIX, ANALYSIS_REASONING_PREFIX, ANALYSIS_THINKING_PREFIX,
@@ -98,8 +105,26 @@ class ScheduledLogWatch:
                 self.expiry = asyncio.get_running_loop().call_later(3600, self.expire)
 
 
+_TOOL_ERROR_PREFIX = re.compile(r"^(?:Error executing tool [A-Za-z0-9_]+:\s*)+")
+
+
+def readable_tool_error(message):
+    """Keep the reason an MCP refusal carried, drop the kernel's framing.
+
+    The wrapper repeats "Error executing tool <name>:" once per nested call, which
+    buries the sentence the reader needs — "This account already has 2 task(s)
+    running (limit 2, shared with backtests); retry when one finishes".
+    """
+    text = str(message or "").strip()
+    while True:
+        stripped = _TOOL_ERROR_PREFIX.sub("", text).strip()
+        if stripped == text:
+            return text
+        text = stripped
+
+
 @asynccontextmanager
-async def connect_mcp(role):
+async def connect_mcp(role, account=None):
     name = "SUPERADMIN" if role == "admin" else "USER"
     directory = Path(os.environ.get("OPENQUANT_MOBILE_CHAT_TOKEN_DIR", "/etc/openquantlab-mcp"))
     default = directory / f"local-{name.lower()}.token"
@@ -113,8 +138,15 @@ async def connect_mcp(role):
         target = urlsplit(endpoint)
         if target.scheme != "http" or target.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("The mobile chat MCP endpoint must use private loopback HTTP.")
+        headers = {"Authorization": f"Bearer {token.strip()}"}
+        if account:
+            # A token names a whole role, so without this MCP groups every user of
+            # that role under one owner and they can read each other's tasks. The
+            # claim is safe to make here because the endpoint is checked above to be
+            # private loopback, and MCP only honors the header for such requests.
+            headers["X-OpenQuant-Account"] = str(account)[:64]
         async with httpx2.AsyncClient(
-            headers={"Authorization": f"Bearer {token.strip()}"},
+            headers=headers,
             timeout=httpx2.Timeout(None, connect=5, write=10, pool=5),
             trust_env=False,
         ) as http_client:
@@ -127,8 +159,23 @@ async def connect_mcp(role):
                     except Exception as exc:
                         # Keep application errors outside the MCP task group's ExceptionGroup.
                         rejection = exc
+    except MCPServiceError:
+        raise
+    except ValueError as exc:
+        # The loopback guard above: a deployment mistake, never worth retrying.
+        LOG.error("MCP endpoint rejected: %s", exc)
+        raise MCPServiceError(str(exc)) from exc
+    except FileNotFoundError as exc:
+        LOG.error("MCP token is not installed: %s", getattr(exc, "filename", None) or exc)
+        raise MCPServiceError(
+            "The MCP access token is not installed on this server (check /etc/openquantlab-mcp)."
+        ) from exc
+    except (httpx2.TransportError, OSError) as exc:
+        LOG.warning("MCP is unreachable: %s", type(exc).__name__)
+        raise MCPServiceError("The MCP service is not answering on its private loopback port.") from exc
     except Exception as exc:
-        raise MCPServiceError("Could not connect to MCP or complete the session.") from exc
+        LOG.warning("MCP session failed: %s: %s", type(exc).__name__, str(exc)[:200])
+        raise MCPServiceError("Could not complete the MCP session.") from exc
     if rejection is not None:
         raise rejection
 
@@ -178,7 +225,9 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
             raise MCPServiceError(f"MCP tool call failed for {name}.") from exc
         if result.is_error or not isinstance(result.structured_content, dict):
             message = next((item.text for item in result.content if item.type == "text"), "")
-            raise HTTPException(422, message[:350] or "The MCP tool could not complete this request.")
+            raise HTTPException(
+                422, readable_tool_error(message)[:350] or "The MCP tool could not complete this request.",
+            )
         if contract := OUTPUT_CONTRACTS.get(name):
             try:
                 contract.model_validate(result.structured_content)
@@ -227,18 +276,16 @@ def stream_events(produce, terminal, session_claims):
     })
 
 
-def conversation_owner(login_owner, conversation_id):
-    if conversation_id is None:
-        return login_owner
-    return sha256(f"{login_owner}\0{conversation_id}".encode()).hexdigest()
-
-
 def register_mobile_chat(server, session_claims):
-    # Each conversation owns its previews and recoverable submissions.
+    # The signed-in account owns its previews, tasks, context and caches, so a
+    # second browser, device or tab of the same account continues the same work.
     pending: dict[str, Pending] = {}
     scheduled_logs = {}
     state = ChatState()
-    planner_slots = asyncio.Semaphore(2)
+    # Planning is the memory-heavy stage: each slot holds a model conversation plus
+    # the tool payloads it collects. The ceiling comes from the same shared ``tasks``
+    # section as the account and job limits, so one file governs every entry point.
+    planner_slots = asyncio.Semaphore(get_task_limits()["planner_slots"])
     conversations = ConversationStore(state)
 
     def require_https(request):
@@ -258,13 +305,18 @@ def register_mobile_chat(server, session_claims):
             origin = urlsplit(request.headers.get("origin", ""))
             if origin.scheme != request.url.scheme or origin.netloc != request.headers.get("host"):
                 raise HTTPException(403, "Invalid request origin.")
-        owner = sha256(f"{claims.get('user_id', '')}\0{session}".encode()).hexdigest()
-        return role, conversation_owner(owner, conversation_id)
+        # Tasks, quota, context and caches belong to the account rather than to a
+        # browser, device or tab. ``conversation_id`` stays in the signature because
+        # clients still send it, but it no longer partitions ownership.
+        account = claims.get("user_id")
+        if not account:
+            raise HTTPException(401, "Sign in to continue.")
+        return role, str(account)
 
     def tracked_job(role, owner, job_id):
         job = state.job(owner, job_id) if isinstance(job_id, str) and JOB_ID.fullmatch(job_id) else None
         if not job:
-            raise HTTPException(404, "This task was not found in the current session.")
+            raise HTTPException(404, "This task was not found for this account.")
         if job.kind != "backtest" and role != "admin":
             raise HTTPException(403, "Only super admins can view this task.")
         return job
@@ -275,7 +327,7 @@ def register_mobile_chat(server, session_claims):
 
     def owned_job(request, job_id, conversation_id):
         role, owner = authorize(request, conversation_id=conversation_id)
-        return role, tracked_job(role, owner, job_id)
+        return role, owner, tracked_job(role, owner, job_id)
 
     async def preview_cron(call, arguments, *, reviewed=False):
         name = arguments.get("name")
@@ -340,17 +392,54 @@ def register_mobile_chat(server, session_claims):
             "role": role, "identity": owner, "table_presentation": strategy_table_presentation(),
         }, headers={"Cache-Control": "no-store"})
 
-    def pending_for(owner):
+    def pending_for(owner, stored=None):
         item = pending.get(owner)
-        return item if item and item.expires > monotonic() else None
+        if item:
+            if item.expires > monotonic():
+                return item
+            pending.pop(owner, None)
+        # A card belongs to the account rather than to this process, so it is also read
+        # back from the account state: after a Dash restart, or from another device, the
+        # same preview is still awaiting confirmation. from_state drops an expired or
+        # malformed copy, which then simply ages out with the row.
+        if stored is None:
+            stored = state.load_conversation(owner, None) or {}
+        restored = Pending.from_state(stored.get("confirmation"))
+        if restored is not None:
+            pending[owner] = restored
+        return restored
+
+    def remember_pending(owner, item, conversation):
+        """Publish a preview card in this process and in the account's stored state."""
+        pending[owner] = item
+        conversation.confirmation = item.as_state()
+        return item
+
+    def clear_pending(owner, conversation=None):
+        """Forget a card here and in the stored account state."""
+        pending.pop(owner, None)
+        target = conversation if conversation is not None else conversations.get(owner, None)
+        target.confirmation = None
+        conversations.flush_current()
 
     @server.get(PREFIX + "/conversation")
     async def restore_conversation(request: Request, conversation_id: ConversationId):
         role, owner = authorize(request, conversation_id=conversation_id)
-        item = pending_for(owner)
-        preview = {"confirmation": item.confirmation()} if item and (
-            role == "admin" or item.name not in ADMIN_WRITE
-        ) else {}
+        stored = state.load_conversation(owner, None) or {}
+        item = pending_for(owner, stored)
+        preview = {}
+        if item and (role == "admin" or item.name not in ADMIN_WRITE):
+            preview["confirmation"] = item.confirmation()
+        # A second device has its own browser storage, so also hand back the rounds this
+        # account left with the server. They are the kept summaries (6 rounds, reply
+        # truncated), which is enough to read the conversation again on another machine
+        # without pretending the full tables and charts travel with them.
+        preview["turns"] = [
+            {"user": str(turn.get("user", ""))[:1500], "assistant": str(turn.get("assistant", ""))[:600]}
+            for turn in (stored.get("turns") or [])[-6:]
+            if isinstance(turn, dict) and isinstance(turn.get("user"), str)
+            and isinstance(turn.get("assistant"), str)
+        ]
         return JSONResponse(preview, headers={"Cache-Control": "no-store"})
 
     async def session_status(role, owner):
@@ -364,10 +453,10 @@ def register_mobile_chat(server, session_claims):
 
     @server.post(PREFIX + "/table-page")
     async def table_page(request: Request, page: TablePageRequest):
-        role, _ = authorize(request, post=True)
+        role, owner = authorize(request, post=True)
         arguments = page.model_dump(exclude={"tool"})
         try:
-            async with connect_mcp(role) as session:
+            async with connect_mcp(role, owner) as session:
                 return await call_tool(session, page.tool, arguments)
         except HTTPException:
             raise
@@ -404,7 +493,16 @@ def register_mobile_chat(server, session_claims):
         try:
             text = message.text.strip()
             chinese = bool(re.search(r"[㐀-鿿]", text))
-            llm_settings = await asyncio.to_thread(get_llm_settings, "mobile_chat")
+            try:
+                llm_settings = await asyncio.to_thread(get_llm_settings, "mobile_chat")
+            except LLMConfigurationError as exc:
+                # Opening the chat or signing in never depends on the model; only this
+                # reply fails, and it names the setting the operator has to fix.
+                LOG.error("Mobile chat LLM settings are unusable: %s", exc)
+                raise HTTPException(
+                    503, f"模型服务在本机尚未配置可用：{exc}" if chinese else
+                    f"The model service is not configured on this server: {exc}",
+                ) from None
             try:
                 iterations = agent_iteration_limit(llm_settings)
             except ValueError as exc:
@@ -423,7 +521,7 @@ def register_mobile_chat(server, session_claims):
                 raise HTTPException(503, "The Strategy Assistant conversation retention settings are misconfigured.") from None
             if emit:
                 await emit("stage", {"message": "Connecting to MCP…"})
-            async with connect_mcp(role) as session:
+            async with connect_mcp(role, owner) as session:
                 shared_reads = {}
 
                 async def call(name, arguments=None):
@@ -472,7 +570,7 @@ def register_mobile_chat(server, session_claims):
                     for job in state.jobs(owner, allow_admin=role == "admin")
                 ]
                 conversation = conversations.get(
-                    owner, message.conversation_id, max_stock_lists=max_stock_lists,
+                    owner, None, max_stock_lists=max_stock_lists,
                     session_idle_seconds=session_idle_seconds, max_conversations=max_conversations,
                 )
                 pending_clarification = conversation.clarification
@@ -936,9 +1034,9 @@ def register_mobile_chat(server, session_claims):
                                 pending.pop(key)
                         if len(pending) >= 256 and owner not in pending:
                             raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
-                        item = pending[owner] = Pending(
+                        item = remember_pending(owner, Pending(
                             uuid4().hex, canonical_action, normalized_args, now + 300, card_data, message.theme,
-                        )
+                        ), conversation)
                         conversation.clarification = None
                         conversation.record_turn(
                             text, f"[Prepared confirmation card for {write_call.name}] {turn.text[:300]}",
@@ -1053,7 +1151,23 @@ def register_mobile_chat(server, session_claims):
                 if chinese else f"The model hit the {limit}-token output limit before completing the plan. Narrow the request and try again.",
             ) from None
         except (LLMResponseError, OpenAIError) as exc:
-            LOG.warning("Mobile chat model request failed: %s", type(exc).__name__)
+            reason = classify_llm_failure(exc)
+            LOG.warning("Mobile chat model request failed: %s (%s)", type(exc).__name__, reason or "model")
+            if reason == "credentials":
+                raise HTTPException(
+                    503, "模型服务拒绝了当前密钥，请管理员检查 LLM 配置后重试。" if chinese else
+                    "The model service rejected the configured key. Ask an administrator to review the LLM settings.",
+                ) from None
+            if reason == "quota":
+                raise HTTPException(
+                    503, "模型额度已用尽或触发限流，请稍后重试或联系管理员调整额度。" if chinese else
+                    "The model account is out of quota or rate limited. Try again later or ask for a larger budget.",
+                ) from None
+            if reason == "unreachable":
+                raise HTTPException(
+                    503, "无法连接模型服务，请检查网络或 base_url 配置。" if chinese else
+                    "The model service cannot be reached. Check the network or the configured base_url.",
+                ) from None
             raise HTTPException(
                 502, "模型服务未返回完整的规划结果。请稍后重试。" if chinese else
                 "The model service did not return a complete plan. Try again shortly.",
@@ -1080,7 +1194,7 @@ def register_mobile_chat(server, session_claims):
         item = pending_for(owner)
         if not item or item.id != confirmation.id:
             raise HTTPException(409, "This preview has expired.")
-        pending.pop(owner)
+        clear_pending(owner)
         return {"cancelled": True}
 
     @server.post(PREFIX + "/analysis-preview")
@@ -1132,20 +1246,21 @@ def register_mobile_chat(server, session_claims):
                 raise HTTPException(422, "Only a custom query has an editable question.")
             arguments["prompt"] = change.prompt
             preview.update(prompt=change.prompt)
+        if pending_for(owner) is not item:
+            raise HTTPException(409, "This analysis preview has changed. Review the latest preview.")
+        conversation = conversations.get(owner, None)
         if isinstance(symbols := arguments.get("symbols"), list):
-            conversation = conversations.get(owner, change.conversation_id)
             conversation.remember_instrument_set(InstrumentSet(
                 market, tuple(symbols), tuple(symbols), industry_source=preview.get("industry_source"),
             ))
         elif isinstance(symbol := arguments.get("symbol"), str):
-            conversation = conversations.get(owner, change.conversation_id)
             conversation.remember_instrument_set(InstrumentSet(
                 market, (symbol,), (symbol,), industry_source=preview.get("industry_source"),
             ))
-        if pending_for(owner) is not item:
-            raise HTTPException(409, "This analysis preview has changed. Review the latest preview.")
-        updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme)
-        pending[owner] = updated
+        updated = remember_pending(owner, Pending(
+            uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme,
+        ), conversation)
+        conversations.flush_current()
         return {"confirmation": updated.confirmation()}
 
     @server.post(PREFIX + "/backtest-preview")
@@ -1169,14 +1284,16 @@ def register_mobile_chat(server, session_claims):
         arguments["symbols"] = symbols
         preview = item.preview.copy()
         preview.update(symbols=symbols)
-        conversation = conversations.get(owner, change.conversation_id)
+        if pending_for(owner) is not item:
+            raise HTTPException(409, "This backtest preview has changed. Review the latest preview.")
+        conversation = conversations.get(owner, None)
         conversation.remember_instrument_set(InstrumentSet(
             market, tuple(symbols), tuple(symbols), industry_source=preview.get("industry_source"),
         ))
-        if pending_for(owner) is not item:
-            raise HTTPException(409, "This backtest preview has changed. Review the latest preview.")
-        updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme)
-        pending[owner] = updated
+        updated = remember_pending(owner, Pending(
+            uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme,
+        ), conversation)
+        conversations.flush_current()
         return {"confirmation": updated.confirmation()}
 
     @server.post(PREFIX + "/cron-preview")
@@ -1188,7 +1305,7 @@ def register_mobile_chat(server, session_claims):
         if not item or item.id != change.id or item.name != "run_cron_task":
             raise HTTPException(409, "This task preview has expired. Start a new request.")
         try:
-            async with connect_mcp(role) as session:
+            async with connect_mcp(role, owner) as session:
                 async def call(name, arguments=None):
                     return await call_tool(session, name, arguments)
 
@@ -1202,14 +1319,17 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(502, "Could not validate the task parameters through MCP.") from None
         if pending_for(owner) is not item:
             raise HTTPException(409, "This task preview has changed. Review the latest preview.")
-        updated = Pending(uuid4().hex, item.name, arguments, monotonic() + 300, data, item.theme)
-        pending[owner] = updated
+        conversation = conversations.get(owner, None)
+        updated = remember_pending(owner, Pending(
+            uuid4().hex, item.name, arguments, monotonic() + 300, data, item.theme,
+        ), conversation)
+        conversations.flush_current()
         return {"confirmation": updated.confirmation()}
 
     def read_submission(role, owner, submission_id):
         entry = state.get(owner, submission_id) if JOB_ID.fullmatch(submission_id) else None
         if not entry or (entry.action in ADMIN_WRITE and role != "admin"):
-            raise HTTPException(404, "This submission was not found in the current session.")
+            raise HTTPException(404, "This submission was not found for this account.")
         return entry
 
     def record_submission(owner, entry, status, *, job=None, saved=None, detail=None):
@@ -1264,7 +1384,7 @@ def register_mobile_chat(server, session_claims):
         if entry.status in {"accepted", "rejected"}:
             return entry.public()
         try:
-            async with asyncio.timeout(10), connect_mcp(role) as session:
+            async with asyncio.timeout(10), connect_mcp(role, owner) as session:
                 return await lookup_receipt(session, owner, entry)
         except Exception as exc:
             LOG.warning("Mobile chat submission lookup failed: %s", type(exc).__name__)
@@ -1277,9 +1397,9 @@ def register_mobile_chat(server, session_claims):
         if not claimed:
             return await reconcile_submission(role, owner, entry)
         if pending_for(owner) is item:
-            pending.pop(owner)
+            clear_pending(owner)
         try:
-            async with connect_mcp(role) as session:
+            async with connect_mcp(role, owner) as session:
                 if item.name == "run_cron_task":
                     check = await call_tool(session, item.name, {**arguments, "dry_run": True})
                     resolved = {key: check[key] for key in ("task", "args")}
@@ -1367,7 +1487,7 @@ def register_mobile_chat(server, session_claims):
             return {"jobs": [], "submissions": []}
         recovered = []
         try:
-            async with asyncio.timeout(15), connect_mcp(role) as session:
+            async with asyncio.timeout(15), connect_mcp(role, owner) as session:
                 for entry in unresolved:
                     try:
                         await lookup_receipt(session, owner, entry)
@@ -1410,9 +1530,9 @@ def register_mobile_chat(server, session_claims):
 
     @server.get(PREFIX + "/jobs/{job_id}")
     async def status(request: Request, job_id: str, conversation_id: ConversationId | None = None):
-        role, job = owned_job(request, job_id, conversation_id)
+        role, owner, job = owned_job(request, job_id, conversation_id)
         try:
-            async with connect_mcp(role) as session:
+            async with connect_mcp(role, owner) as session:
                 state = await call_tool(session, *task_call(job, job_id))
                 if job.kind == "backtest":
                     state["kind"] = "backtest"
@@ -1422,12 +1542,12 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(502, "Task status is temporarily unavailable.") from None
         return JSONResponse(await format_job_state(job, state), headers={"Cache-Control": "no-store"})
 
-    async def follow_log(role, task, emit, *, replayable=False):
+    async def follow_log(role, owner, task, emit, *, replayable=False):
         arguments = {"task": task}
         if replayable:
             arguments["stream_deltas"] = True
         try:
-            async with connect_mcp(role) as session:
+            async with connect_mcp(role, owner) as session:
                 state = await call_tool(session, SCHEDULED_LOG_WATCH, arguments, emit=emit, watch=True)
                 if replayable:
                     state = {key: value for key, value in state.items() if key != "cron_log"}
@@ -1451,7 +1571,9 @@ def register_mobile_chat(server, session_claims):
             if expired:
                 expired.task.cancel()
 
-        scheduled_logs[key] = ScheduledLogWatch(lambda emit: follow_log(role, task, emit, replayable=True), expire)
+        scheduled_logs[key] = ScheduledLogWatch(
+            lambda emit: follow_log(role, owner, task, emit, replayable=True), expire,
+        )
         return JSONResponse({"watch_id": watch_id}, headers={"Cache-Control": "no-store"})
 
     @server.get(PREFIX + "/scheduled-logs/{task}/events")
@@ -1464,7 +1586,7 @@ def register_mobile_chat(server, session_claims):
 
         async def watch(emit):
             if watch_id is None:
-                await follow_log(role, task, emit)
+                await follow_log(role, owner, task, emit)
                 return
             if subscription is None:
                 await emit("unavailable", {"error": "The original log watch is no longer available."})
@@ -1475,7 +1597,7 @@ def register_mobile_chat(server, session_claims):
 
     @server.get(PREFIX + "/jobs/{job_id}/events")
     async def events(request: Request, job_id: str, conversation_id: ConversationId | None = None):
-        role, job = owned_job(request, job_id, conversation_id)
+        role, owner, job = owned_job(request, job_id, conversation_id)
 
         async def watch(emit):
             async def forward(event, data):
@@ -1484,7 +1606,7 @@ def register_mobile_chat(server, session_claims):
                 await emit(event, data)
 
             try:
-                async with connect_mcp(role) as session:
+                async with connect_mcp(role, owner) as session:
                     state = await call_tool(session, *task_call(job, job_id), emit=emit)
                     if state["status"] in ACTIVE:
                         await emit("state", await format_job_state(job, state))

@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
+import functools
 import hashlib
 import hmac
 import json
@@ -81,9 +82,41 @@ Chart = Literal[
 class Identity:
     name: str
     role: str
+    account: str = ""
+
+    @property
+    def owner(self) -> str:
+        """The key every task, run and receipt of this caller is grouped under.
+
+        A token names a whole role, so many Dash users share it. When a trusted
+        local gateway tells us which signed-in account the work belongs to, that
+        account is the owner; otherwise we fall back to the token identity.
+        """
+        return self.account or self.name
 
 
 IDENTITY: ContextVar[Identity] = ContextVar("openquantlab_identity")
+
+
+def refusals_visible(function):
+    """Carry a deliberate refusal to the reader who has to act on it.
+
+    The MCP kernel keeps the text of a ``ToolError`` but reduces any other exception
+    to "Error executing tool <name>", so an over-quota answer or a missing API key
+    would otherwise reach the Dash card or the chat as a shrug while the real reason
+    sat in the service journal. Raising it as ``ToolError`` is also what the kernel
+    counts as anticipated, so the log stops carrying a traceback per refusal.
+    """
+    @functools.wraps(function)
+    def visible(*args, **kwargs):
+        from finance.utility.llm_client import LLMConfigurationError
+
+        try:
+            return function(*args, **kwargs)
+        except (ValueError, LLMConfigurationError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    return visible
 
 
 def admin() -> Identity:
@@ -182,7 +215,7 @@ def submit_chat_confirmation(submission_id: ChatSubmissionId, action: ChatAction
         return result
 
     try:
-        return CHAT_SUBMISSIONS.submit(f"{principal.role}:{principal.name}", submission_id,
+        return CHAT_SUBMISSIONS.submit(f"{principal.role}:{principal.owner}", submission_id,
                                        action, normalized, execute)
     except RejectedSubmission as exc:
         raise ToolError(str(exc)) from None
@@ -191,7 +224,7 @@ def submit_chat_confirmation(submission_id: ChatSubmissionId, action: ChatAction
 def get_chat_submission(submission_id: ChatSubmissionId) -> dict[str, Any]:
     """Read the current authenticated principal's confirmation receipt without submitting anything."""
     principal = IDENTITY.get()
-    return CHAT_SUBMISSIONS.get(f"{principal.role}:{principal.name}", submission_id)
+    return CHAT_SUBMISSIONS.get(f"{principal.role}:{principal.owner}", submission_id)
 
 
 user_server = MCPServer("openquantlab", tools=[private_input_tool(submit_chat_confirmation)])
@@ -215,7 +248,7 @@ def check_run(run_id: str) -> None:
         owner = (OWNER_DIR / run_id).read_text(encoding="utf-8")
     except FileNotFoundError:
         owner = None
-    if owner != principal.name:
+    if owner != principal.owner:
         raise ValueError("Backtest run not found for this account")
 
 
@@ -425,6 +458,7 @@ def list_backtest_candidates(market: Literal["cn", "us"], limit: int = 100) -> d
 
 
 @public_tool(annotations=WRITE)
+@refusals_visible
 def submit_backtest(market: Literal["cn", "us"] | None = None,
                     symbols: list[str] | None = None,
                     artifact_id: str | None = None,
@@ -463,10 +497,15 @@ def submit_backtest(market: Literal["cn", "us"] | None = None,
             raise ValueError("An MCP cron job is running; retry after it finishes")
         JOBS.slots["cron"].release()
         configuration = ops.backtest_configuration(parameter_overrides)
-        run_id = start_backtest_task(normalized, date_string, market, configuration=configuration)
+        identity = IDENTITY.get()
+        # A backtest submitted over MCP counts against the same account quota the
+        # Dash page uses, so the ceiling cannot be widened by choosing an entry point.
+        run_id = start_backtest_task(
+            normalized, date_string, market, configuration=configuration, account=identity.owner,
+        )
         if run_id is None:
             return {"status": "busy"}
-        (OWNER_DIR / run_id).write_text(IDENTITY.get().name, encoding="utf-8")
+        (OWNER_DIR / run_id).write_text(identity.owner, encoding="utf-8")
     result = {"status": "running", "run_id": run_id, "market": market, "symbols": normalized,
               "trade_date": trade_date}
     if configuration:
@@ -706,6 +745,7 @@ def backtest_is_running() -> bool:
 
 
 @admin_server.tool(annotations=WRITE)
+@refusals_visible
 def run_cron_task(name: str, args: dict[str, Any] | None = None, dry_run: bool = False) -> dict[str, Any]:
     """SUPERADMIN. Run a named existing stock, proxy, or corporate-actions cron job once.
     Only typed arguments from list_cron_tasks are accepted. Use dry_run to preview.
@@ -733,7 +773,7 @@ def run_cron_task(name: str, args: dict[str, Any] | None = None, dry_run: bool =
     with LOCK:
         if cron_is_running() or backtest_is_running():
             raise ValueError("A stock batch or backtest is already running; retry when it finishes")
-        return {**JOBS.start("cron", identity.name, execute), **preview}
+        return {**JOBS.start("cron", identity.owner, execute), **preview}
 
 
 @admin_server.tool(annotations=READ)
@@ -746,6 +786,7 @@ def list_analysis_presets() -> dict[str, Any]:
 
 
 @admin_server.tool(annotations=WRITE)
+@refusals_visible
 def submit_stock_analysis(symbol: str, view: View | None = None,
                           run_id: str | None = None,
                           backtest_context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -762,6 +803,7 @@ def submit_stock_analysis(symbol: str, view: View | None = None,
 
 
 @admin_server.tool(annotations=WRITE)
+@refusals_visible
 def submit_preset_analysis(preset: str, view: StrategyView | None = None,
                            symbol: str | None = None,
                            symbols: Annotated[list[str], Field(min_length=1, max_length=100)] | None = None,
@@ -782,6 +824,7 @@ def submit_preset_analysis(preset: str, view: StrategyView | None = None,
 
 
 @admin_server.tool(annotations=WRITE)
+@refusals_visible
 def submit_custom_research(prompt: str, view: View | None = None,
                            symbol: str | None = None,
                            symbols: Annotated[list[str], Field(min_length=1, max_length=100)] | None = None,
@@ -810,7 +853,30 @@ def submit_custom_research(prompt: str, view: View | None = None,
     )
 
 
+def preflight_llm_settings(kind, *, needs_planner):
+    """Resolve the model credentials before a task exists.
+
+    A job that can never reach the model is worse than a refused click: the reader
+    watches a card that ends as "failed" minutes later, and it held an account slot
+    the whole time. Reading the settings only loads the config and the key file, so
+    the real reason answers the request that caused it while the Dash page and the
+    chat itself stay usable.
+    """
+    from finance.utility.llm_client import LLMConfigurationError, get_llm_settings
+
+    features = ["stock_analysis"] if kind == "stock_analysis" else ["custom_query"]
+    if kind != "stock_analysis" and needs_planner:
+        # A list or a confirmed scope skips the planner and answers directly.
+        features.insert(0, "custom_query_plan")
+    for feature in features:
+        try:
+            get_llm_settings(feature)
+        except KeyError as exc:
+            raise LLMConfigurationError(exc.args[0] if exc.args else str(exc)) from exc
+
+
 @admin_server.tool(annotations=WRITE)
+@refusals_visible
 def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
                     symbol: str | None = None, prompt: str | None = None,
                     preset: str | None = None, run_id: str | None = None,
@@ -902,6 +968,10 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
             raise ValueError("A selected-symbol analysis requires one matching symbol in the confirmed holdings.")
         scope_symbols = verified_symbols
 
+    # A model that cannot be reached must not buy a job id first: this answers the
+    # click with the setting an operator has to fix, and frees the account slot.
+    preflight_llm_settings(kind, needs_planner=symbols is None and scope_symbols is None)
+
     def execute(job_id, progress, text_delta, reasoning_delta, thinking_delta=None):
         from finance.utility.llm_client import get_llm_settings, load_llm_prompt, request_llm
 
@@ -943,13 +1013,13 @@ def submit_analysis(view: View, kind: Literal["stock_analysis", "custom_query"],
             result["local_query"] = local_query.model_dump()
         return result
 
-    return JOBS.start("analysis", identity.name, execute, stream_output=True)
+    return JOBS.start("analysis", identity.owner, execute, stream_output=True)
 
 
 @admin_server.tool(annotations=READ)
 def get_job(job_id: str, include_cron_log: bool = False) -> dict[str, Any]:
     """SUPERADMIN. Read current job status, optionally including recent output from a cron job."""
-    return JOBS.get(job_id, admin().name, include_cron_log=include_cron_log)
+    return JOBS.get(job_id, admin().owner, include_cron_log=include_cron_log)
 
 
 @admin_server.tool(annotations=READ)
@@ -967,7 +1037,7 @@ async def watch_job(job_id: str, ctx: Context, stream_analysis: bool = False,
     previous_reasoning = {}
     previous_thinking = ""
     previous_log = None
-    async with aclosing(JOBS.watch(job_id, admin().name, include_cron_log=stream_cron_log)) as states:
+    async with aclosing(JOBS.watch(job_id, admin().owner, include_cron_log=stream_cron_log)) as states:
         async for state in states:
             messages = state.get("progress", [])
             # The on-disk history is bounded. Match the overlapping tail so
@@ -1022,7 +1092,7 @@ APPS = {
 }
 
 
-def identity_from(scope) -> Identity | None:
+def identity_from(scope, local_access=False) -> Identity | None:
     header = dict(scope.get("headers", []))
     raw = header.get(b"authorization", b"")
     if not raw.startswith(b"Bearer ") or len(raw) > 256:
@@ -1031,7 +1101,17 @@ def identity_from(scope) -> Identity | None:
     entries = json.loads(TOKENS.read_text(encoding="utf-8"))
     for entry in entries:
         if hmac.compare_digest(entry["sha256"], digest) and entry["role"] in APPS:
-            return Identity(entry["name"], entry["role"])
+            # The Dash page and the Strategy Assistant both authenticate the end user
+            # against the account database before dialing MCP over the private
+            # loopback, so on that path they may name the account whose tasks these
+            # are. Anything arriving over the public address cannot claim an account,
+            # and stays grouped by its token exactly as before.
+            account = ""
+            if local_access:
+                claimed = header.get(b"x-openquant-account", b"").decode("utf-8", "replace").strip()
+                if len(claimed) <= 64 and re.fullmatch(r"[A-Za-z0-9_-]+", claimed):
+                    account = claimed
+            return Identity(entry["name"], entry["role"], account)
     return None
 
 
@@ -1079,7 +1159,7 @@ async def app(scope, receive, send):
     if path != "/mcp":
         await Response(status_code=404)(scope, receive, send)
         return
-    identity = identity_from(scope)
+    identity = identity_from(scope, local_access)
     if identity is None:
         await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
         return

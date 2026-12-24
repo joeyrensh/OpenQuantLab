@@ -118,6 +118,9 @@ class Conversation:
     industry_catalogs: dict[tuple[str, str], dict] = field(default_factory=dict)
     listed_group_ids: tuple[str, ...] = ()
     turns: list[dict[str, str]] = field(default_factory=list)
+    # The account's pending preview card, in Pending.as_state() form. Keeping it here is
+    # what lets a preview survive a Dash restart and be confirmed from another device.
+    confirmation: dict | None = None
     last_activity: float = field(default_factory=monotonic)
     max_stock_lists: int = MAX_STOCK_LISTS
 
@@ -403,6 +406,7 @@ class ConversationStore:
             ],
             "listed_group_ids": state.listed_group_ids,
             "turns": state.turns[-6:],
+            "confirmation": state.confirmation,
         }
 
     @staticmethod
@@ -460,6 +464,9 @@ class ConversationStore:
                     for t in payload.get("turns", [])
                     if isinstance(t, dict) and isinstance(t.get("user"), str) and isinstance(t.get("assistant"), str)
                 ][-6:],
+                confirmation=(
+                    payload["confirmation"] if isinstance(payload.get("confirmation"), dict) else None
+                ),
             )
         except Exception as exc:
             LOG.warning("Discarding invalid mobile chat context payload: %s", type(exc).__name__)

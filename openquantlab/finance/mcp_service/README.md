@@ -15,6 +15,7 @@
 | openquantlab-mcp.service / install.sh | 安装依赖、配置入口并用 systemd 管理服务 |
 | Caddyfile / openquantlab-mcp-https.service | 提供公网 443 的 TLS 与自动续证，将 MCP 和图表代理到回环地址 |
 | smoke.py | 在已部署服务上验证权限、图表、配置无变更保存和 cron 预览 |
+| smoke_accounts.py | 在已部署服务上验证账号级并发：同令牌下不同账号各自计量、任务互不可见、拒绝原因直达调用方 |
 
 部署源文件和 unit 模板都在 /root/openquantlab/finance/mcp_service。安装脚本把生效的 unit 注册到 /etc/systemd/system。虚拟环境 .venv 由脚本生成。令牌和已配置的公网 IP 位于 /etc/openquantlab-mcp，任务状态和临时图表位于 /var/lib/openquantlab-mcp，HTTPS 私钥与 ACME 状态由 Caddy 保存在 /var/lib/openquantlab-mcp-https。将仓库源文件提交到 Git，部署凭据、私钥和运行状态留在服务器。
 
@@ -49,6 +50,7 @@ Codex 配置示例：
 - 普通用户可以查看策略和图表、读取设置、提交回测并查看本身份提交的结果。
 - superadmin 另外可以调用 AI Analysis、Custom Query、保存线上参数，以及按名称执行已配置的六项 cron 任务。
 - MCP 角色独立于 Dash 浏览器登录。服务端根据令牌身份返回不同工具目录，并在执行管理操作时校验角色。
+- Dash 与 Strategy Assistant 共用角色令牌，因此会在仅本机回环的请求里附带 `X-OpenQuant-Account` 说明实际操作者，任务、回执和额度据此归属到具体账号；来自非回环地址的该声明一律忽略，退回令牌身份。凭据或额度问题只让当次分析返回具体原因，MCP 的其余工具不受影响。
 - Strategy Assistant 每轮通过 MCP `tools/list` 获取当前角色可用的工具，并将工具描述和输入 schema 动态提供给规划器；`server.py` 中的工具 docstring、类型标注和 schema 是接口定义的事实来源，不另维护一份重复的静态工具目录。复杂返回结构应使用明确的返回类型或在工具描述中说明；角色权限、写操作确认和参数校验始终由服务端执行。
 - 如需给不同人或客户端单独发放凭据，可通过 provision.py add NAME user 或 provision.py add NAME superadmin 创建。provision.py revoke NAME 可撤销；服务会在下次请求时生效。完整命令的 Python 为 /root/openquantlab/finance/mcp_service/.venv/bin/python，脚本路径为 /root/openquantlab/finance/mcp_service/provision.py。
 
@@ -101,9 +103,9 @@ Strategy Assistant 区分请求级 Context 和会话级 Memory，不把一次请
 
 ### 边界、隔离和恢复
 
-- Context 和结构化 Memory 都按登录身份及可选的标签页会话隔离。只有同一登录会话下、同一个 `conversation_id` 可以恢复对应的股票列表、待续澄清和确认卡。
-- 新标签页、弹出页和复制存储的标签页不会继承另一标签页的历史、回测上下文、股票引用或待确认操作。
+- 任务、回执与确认卡按**登录账号**归属：同一账号在另一浏览器、设备或标签页可以恢复并确认同一待办；其他账号读取时返回未找到。对话正文、结果引用与股票列表仍按 `conversation_id` 组织，新标签页开启的是新对话。
+- 新标签页、弹出页和复制存储的标签页不会继承另一标签页的历史、回测上下文或股票引用；同一账号的待确认操作与任务除外，它们按账号归属，可在任意标签页确认。
 - 标签页闲置 30 分钟后，对话中的查询和标的状态失效；全局最多保留 256 个对话槽位。服务重启后，已持久化且未过期的结构化 Memory 会从本地 Chat SQLite 状态库恢复。
-- 操作确认预览有效期为 5 分钟。确认提交后，一次性回执和已提交任务记录保留 24 小时，用于重载恢复、幂等确认和状态查询。
-- 回执、任务和 Memory 不得跨标签页恢复：确认卡、`submission_id`、回测和分析任务只能由原标签页所有者读取。普通用户只能恢复其会话允许的任务；superadmin 执行的管理任务仍校验角色。
+- 操作确认预览有效期为 5 分钟，按登录账号保存在账号状态库中，因此 Dash 重启或另一台设备仍可恢复并确认，凭据字段不入库。确认提交后，一次性回执和已提交任务记录保留 24 小时，用于重载恢复、幂等确认和状态查询。
+- 回执与任务按登录账号恢复：确认卡、`submission_id`、回测和分析任务由提交账号在任意浏览器或设备读取，其他账号读取时按未找到处理。普通用户只能恢复其角色允许的任务；superadmin 执行的管理任务仍校验角色。
 - 重新登录会生成新的登录会话所有权和新标签页对话，不继承旧登录的历史或引用。后端不把密码、账户确认表单中的密钥或失效的临时确认参数写入对话 Memory。

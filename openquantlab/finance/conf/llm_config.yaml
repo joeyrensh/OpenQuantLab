@@ -4,8 +4,22 @@ dash:
   # Use true to display the complete model activity while a request is running.
   show_full_process: false
 
+tasks:
+  # Shared by the Dash app and the Strategy Assistant chat. Both read this same
+  # section, so an account's quota and the server-wide ceiling stay consistent
+  # across every entry point. Backtests and AI analysis share one per-account
+  # quota; scheduled task reruns are superadmin only and strictly serial.
+  # On a small-memory server, lower global_concurrency and global_backtest_concurrency.
+  per_account_concurrency: 2
+  global_concurrency: 4
+  global_backtest_concurrency: 2
+  cron_concurrency: 1
+  # Concurrent Strategy Assistant planning requests across the whole process.
+  planner_slots: 2
+
 mcp:
-  # Maximum concurrent AI analysis jobs across Chat and Dash panels.
+  # Deprecated aliases for servers configured before the tasks section existed.
+  # tasks.global_concurrency and tasks.cron_concurrency take precedence.
   analysis_concurrency: 2
   cron_concurrency: 1
 

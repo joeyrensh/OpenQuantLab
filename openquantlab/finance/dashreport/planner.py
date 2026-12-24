@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 import re
+from time import monotonic, time
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
@@ -277,6 +278,77 @@ class Pending:
 
     def confirmation(self):
         return {"id": self.id, "tool": self.name, **self.preview}
+
+    def as_state(self) -> dict:
+        """The account-state form of this card, safe to persist across restarts.
+
+        The live expiry is monotonic, which restarts with the process, so the stored
+        copy carries a wall-clock deadline instead. Credential fields are replaced even
+        though the card is rebuilt from server-side data: this row is readable by
+        whoever holds the account, and a password never belongs in it.
+        """
+        return {
+            "id": self.id,
+            "tool": self.name,
+            "arguments": state_safe(self.arguments),
+            "preview": state_safe(self.preview),
+            "theme": self.theme,
+            "expires_at": round(self.expires + _WALL_OFFSET, 3),
+        }
+
+    @classmethod
+    def from_state(cls, stored):
+        """Rebuild a persisted card, or return None if it is junk or out of time."""
+        if not isinstance(stored, dict):
+            return None
+        identifier, tool, deadline = stored.get("id"), stored.get("tool"), stored.get("expires_at")
+        if not (isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{32}", identifier)):
+            return None
+        if not (isinstance(tool, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", tool)):
+            return None
+        if not isinstance(deadline, (int, float)):
+            return None
+        remaining = float(deadline) - time()
+        if remaining <= 0:
+            return None
+        arguments, preview = stored.get("arguments"), stored.get("preview")
+        return cls(
+            identifier, tool,
+            arguments if isinstance(arguments, dict) else {},
+            monotonic() + remaining,
+            preview if isinstance(preview, dict) else {},
+            stored.get("theme") if stored.get("theme") in ("light", "dark") else "light",
+        )
+
+
+# A preview card lives on the monotonic clock, which restarts with the process. The
+# state database needs a wall-clock deadline so the same account can still confirm the
+# card after a Dash restart, or from another device.
+_WALL_OFFSET = time() - monotonic()
+_CREDENTIAL_FIELD = re.compile(r"password|passwd|secret|token|api[_-]?key|cookie|authorization", re.I)
+
+
+def state_safe(value, depth=0):
+    """Copy a preview into the account state without credentials or runaway size.
+
+    The row is readable by whoever holds the account and is rewritten on every message,
+    so it carries the card's shape, not arbitrary objects or long blobs.
+    """
+    if depth > 6:
+        return "[truncated]"
+    if isinstance(value, dict):
+        return {
+            str(key): ("[redacted]" if isinstance(key, str) and _CREDENTIAL_FIELD.search(key)
+                       else state_safe(item, depth + 1))
+            for key, item in list(value.items())[:64]
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [state_safe(item, depth + 1) for item in list(value)[:400]]
+    if isinstance(value, str):
+        return value[:4000]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:4000]
 
 
 def setting_paths(parameters, sections):

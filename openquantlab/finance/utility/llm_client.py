@@ -36,6 +36,15 @@ class LLMOutputLimitError(LLMResponseError):
         super().__init__(message, retryable=False)
 
 
+class LLMConfigurationError(RuntimeError):
+    """This server cannot reach the model because of its own settings.
+
+    The message names the environment variable or provider an operator has to
+    fix, so it is safe — and far more useful — to show the signed-in reader than
+    a blanket "see service journal".
+    """
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """Provider-neutral representation of one model-emitted function call."""
@@ -205,15 +214,47 @@ def get_llm_settings(feature, feature_settings=None):
     settings = feature_settings or get_llm_feature_settings(feature)
     api_key_env = settings.get("api_key_env")
     if not api_key_env:
-        raise ValueError(
+        raise LLMConfigurationError(
             f"LLM provider {settings.get('provider_name')!r} has no api_key_env configured"
         )
 
     load_dotenv()
     settings["api_key"] = os.getenv(api_key_env)
     if not settings["api_key"]:
-        raise RuntimeError(f"Missing API key in environment variable {api_key_env}")
+        raise LLMConfigurationError(f"Missing API key in environment variable {api_key_env}")
     return settings
+
+
+def classify_llm_failure(exc):
+    """Name the operator-level reason behind a failed model request.
+
+    Returns ``"credentials"`` (the configured key is refused), ``"quota"`` (budget or
+    rate limit spent), ``"unreachable"`` (the endpoint never answered), or ``None``
+    when the failure is not one the reader can act on. Callers keep their generic
+    wording for ``None``; the other three deserve their own message.
+    """
+    names = {kind.__name__ for kind in type(exc).__mro__}
+    if names & {"AuthenticationError", "PermissionDeniedError"}:
+        return "credentials"
+    if "RateLimitError" in names:
+        return "quota"
+    if names & {"APIConnectionError", "APITimeoutError"}:
+        return "unreachable"
+    status = getattr(exc, "status_code", None)
+    if status in (401, 403):
+        return "credentials"
+    if status == 429:
+        return "quota"
+    if status in (408, 500, 502, 503, 504) or isinstance(exc, (httpx.TransportError, OSError)):
+        return "unreachable"
+    text = str(exc).lower()
+    if any(marker in text for marker in ("insufficient_quota", "insufficient quota",
+                                         "quota", "credit", "billing", "arrearage")):
+        return "quota"
+    if any(marker in text for marker in ("api key", "unauthorized", "authentication",
+                                         "invalid access token")):
+        return "credentials"
+    return None
 
 
 def load_llm_prompt(feature, **values):

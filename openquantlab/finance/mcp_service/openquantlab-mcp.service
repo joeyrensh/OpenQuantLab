@@ -4,6 +4,10 @@ After=network.target
 
 [Service]
 Type=simple
+# Root is a requirement here, not a convenience: the shared task ledger sits beside the
+# account database under /var/lib/openquantlab-dash and the role tokens under
+# /etc/openquantlab-mcp, both mode 0700. Without reading the same files the Dash app
+# writes, an account's task quota would be counted against two different ledgers.
 User=root
 WorkingDirectory=/root/openquantlab
 Environment=PYTHONPATH=/root/openquantlab/finance/mcp_service:/root/openquantlab
@@ -12,12 +16,19 @@ Environment=OPENQUANT_MCP_STATE=/var/lib/openquantlab-mcp
 Environment=OPENQUANT_MCP_TOKENS=/etc/openquantlab-mcp/tokens.json
 Environment=OPENQUANT_MCP_CLIENT_URL=http://127.0.0.1:8765
 EnvironmentFile=-/etc/openquantlab-mcp/public.env
+# Exactly one worker: the job capacity, the queued submissions and the scheduled-log
+# watchers are in-process objects (the semaphores in jobs.py, the registries in
+# gateway.py). A second worker would double every global ceiling and let two processes
+# watch the same job file.
 ExecStart=/root/openquantlab/finance/mcp_service/.venv/bin/python -m uvicorn server:app --app-dir /root/openquantlab/finance/mcp_service --host 127.0.0.1 --port 8765 --workers 1 --no-proxy-headers
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectKernelTunables=true
+# Left false on purpose. This service spawns the scheduled reruns and backtests that
+# share server paths with the Dash process. Nothing under /root/openquantlab writes to
+# /tmp today, so moving to true needs a fresh check of both entry points first.
 PrivateTmp=false
 UMask=0077
 StateDirectory=openquantlab-mcp

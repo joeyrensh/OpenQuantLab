@@ -6,18 +6,20 @@ import json
 import logging
 import os
 from pathlib import Path
-import sqlite3
 import stat
 from time import time
 
 from finance.dashreport.accounts import database_path
 from finance.utility.app_config import get_positive_config_int
+from finance.utility.db import open_database
 
 
 LOG = logging.getLogger(__name__)
 CONVERSATION_SCHEMA_VERSION = 1
 SQLITE_TIMEOUT_SECONDS = 3
 CLEANUP_BATCH_SIZE = 64
+# A worker killed by an OOM or a restart must not strand an account slot forever.
+TASK_QUOTA_TTL_SECONDS = 30 * 60
 
 
 @dataclass(frozen=True)
@@ -112,12 +114,23 @@ class ChatState:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS artifacts_owner_kind ON artifacts (owner, kind, observed_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS artifacts_expiry ON artifacts (expires_at)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS task_quota (
+                    account TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY (account, task_id)
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS task_quota_expiry ON task_quota (expires_at)")
 
     @contextmanager
     def _connect(self):
-        with closing(sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_SECONDS)) as conn, conn:
-            conn.execute("PRAGMA busy_timeout = 3000")
-            conn.row_factory = sqlite3.Row
+        # This database holds expiring chat state plus the account task quota,
+        # so it takes the shared WAL policy without synchronous=FULL.
+        with closing(open_database(self.path, timeout=SQLITE_TIMEOUT_SECONDS, durable=False)) as conn, conn:
             yield conn
 
     @staticmethod
@@ -332,3 +345,62 @@ class ChatState:
             return conn.execute(
                 "DELETE FROM artifacts WHERE owner = ? AND artifact_id = ?", (owner, artifact_id),
             ).rowcount > 0
+
+    def active_task_count(self, account):
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT count(*) FROM task_quota WHERE account = ? AND expires_at > ?",
+                (account, time()),
+            ).fetchone()[0]
+
+    def list_active_tasks(self, account):
+        with self._connect() as conn:
+            return [
+                {"task_id": row["task_id"], "kind": row["kind"]}
+                for row in conn.execute(
+                    """SELECT task_id, kind FROM task_quota
+                       WHERE account = ? AND expires_at > ? ORDER BY started_at, task_id""",
+                    (account, time()),
+                )
+            ]
+
+    def reserve_task(self, account, task_id, kind, *, limit, ttl=TASK_QUOTA_TTL_SECONDS):
+        """Claim one account-wide task slot, or report the slots already held.
+
+        The Dash app and the MCP service reserve from these rows, so the per-account
+        ceiling written in ``llm_config.yaml`` holds across both entry points, both
+        processes and every browser or tab the account uses. Counting and inserting
+        share one IMMEDIATE transaction, which is what stops two simultaneous
+        submissions from each reading the same free slot. Re-submitting a task that
+        already holds a slot reuses it instead of consuming a second one, and the
+        expiry covers a worker killed before it could release.
+        """
+        now = time()
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM task_quota WHERE rowid IN "
+                "(SELECT rowid FROM task_quota WHERE expires_at <= ? LIMIT ?)",
+                (now, CLEANUP_BATCH_SIZE),
+            )
+            rows = conn.execute(
+                """SELECT task_id, kind FROM task_quota
+                   WHERE account = ? AND expires_at > ? ORDER BY started_at, task_id""",
+                (account, now),
+            ).fetchall()
+            if any(row["task_id"] == task_id for row in rows):
+                return {"reserved": True, "active": len(rows), "limit": limit, "task_id": task_id}
+            if len(rows) >= limit:
+                return {
+                    "reserved": False, "active": len(rows), "limit": limit,
+                    "tasks": [{"task_id": row["task_id"], "kind": row["kind"]} for row in rows],
+                }
+            conn.execute(
+                "INSERT INTO task_quota (account, task_id, kind, started_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                (account, task_id, kind, now, now + ttl),
+            )
+            return {"reserved": True, "active": len(rows) + 1, "limit": limit, "task_id": task_id}
+
+    def release_task(self, task_id):
+        with self._connect() as conn, conn:
+            return conn.execute("DELETE FROM task_quota WHERE task_id = ?", (task_id,)).rowcount > 0

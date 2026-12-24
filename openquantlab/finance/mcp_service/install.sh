@@ -49,6 +49,23 @@ if [ -n "$public_ip" ]; then
     install -m 644 openquantlab-mcp-https.service /etc/systemd/system/openquantlab-mcp-https.service
 fi
 
+# One account database, two processes: the per-account task ceiling only holds while
+# Dash and MCP count against the same ledger, and a malformed tasks: section must fail
+# the install rather than start a service that refuses to answer later.
+PYTHONPATH=/root/openquantlab "$python" - <<'PY'
+import sys
+from finance.dashreport.accounts import database_path
+from finance.utility.app_config import get_task_limits
+
+path = database_path()
+if not path.parent.is_dir():
+    sys.exit(f"Missing account directory {path.parent}. Deploy and migrate Dash first.")
+limits = get_task_limits()
+print("account database:", path)
+print("task ledger:     ", str(path.absolute()) + ".chat.sqlite3")
+print("task limits:     ", ", ".join(f"{key}={value}" for key, value in sorted(limits.items())))
+PY
+
 "$source_dir/.venv/bin/python" provision.py
 install -m 644 openquantlab-mcp.service /etc/systemd/system/openquantlab-mcp.service
 systemd-analyze verify /etc/systemd/system/openquantlab-mcp.service

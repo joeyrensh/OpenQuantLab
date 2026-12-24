@@ -165,6 +165,41 @@ DASH_PYTHON="$(command -v python)" sh finance/mcp_service/install.sh
 DASH_PYTHON="$(command -v python)" sh finance/mcp_service/install.sh PUBLIC_IPV4
 ```
 
+### 任务并发与账号配额
+
+提交回测、AI 分析和任务日志监控都按**登录账号**计量，不按浏览器、设备或标签页计量；
+Dash 与 Strategy Assistant 读取 `finance/conf/llm_config.yaml` 中同一个 `tasks` 段：
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `per_account_concurrency` | 2 | 单账号同时运行的回测与 AI 分析总数 |
+| `global_concurrency` | 6 | MCP 内 AI 分析的全局上限，超出排队的部分继续等待 |
+| `global_backtest_concurrency` | 2 | 全服务器同时运行的回测数 |
+| `cron_concurrency` | 1 | 调度任务重跑上限，仅超级管理员，串行执行 |
+| `planner_slots` | 2 | Strategy Assistant 同时规划的消息数，内存紧张时可下调 |
+
+超过额度时 Dash 卡片和聊天都会返回具体原因；未配置模型密钥或额度耗尽只让该次分析或
+该条回复失败，页面访问、登录与浏览不受影响。LLM 配置异常不会让 Dash 的提交回测路径
+失败，回测仍走原有本地实现而不经过 MCP。修改这些值后需重启 Dash 与 MCP 生效。
+
+账号配额依赖两个进程读写**同一个**账号库（root 部署默认
+`/var/lib/openquantlab-dash/auth.sqlite3`）。若 Dash 设置了 `OPENQUANT_DASH_AUTH_DB`，
+必须在 MCP 的 systemd 环境里设置同样的路径；`finance/mcp_service/install.sh` 在安装时
+打印两边解析到的路径与生效的上限，目录缺失或 `tasks` 段写错时直接终止安装。
+
+### 备份 SQLite 状态库
+
+账号库与其旁边的 `<账号库文件名>.chat.sqlite3` 现在使用 WAL 日志模式，备份必须交给
+SQLite 做一致性快照，**不能直接 `cp`**：
+
+```sh
+sqlite3 /var/lib/openquantlab-dash/auth.sqlite3 \
+  "VACUUM INTO '/backup/auth-$(date +%F).sqlite3'"
+```
+
+WAL 是数据库的持久属性：回滚代码不会让库退回 DELETE 模式，因此旧版本代码同样按上面的
+方式备份。
+
 ### 管理用户与重设密码
 
 `superadmin` 登录后在 **Settings → Users** 创建普通账号、修改用户名或密码、设置
@@ -197,6 +232,10 @@ Dash 进程需要能读取这两个令牌文件。若使用专用凭据，可设
 `OPENQUANT_MOBILE_CHAT_USER_TOKEN_FILE` 和 `OPENQUANT_MOBILE_CHAT_SUPERADMIN_TOKEN_FILE`
 指定服务器上的文件。浏览器只接收 Dash 会话 Cookie。
 
+验证“状态跟账号走”可执行 `python finance/dashreport/smoke_devices.py read`（不消耗模型
+额度）；`preview` 与 `restore` 两个模式用于在重启 Dash 前后确认同一张操作卡仍可被同账号的
+另一台设备恢复或取消，凭据通过 `SMOKE_USER`、`SMOKE_PASSWORD` 环境变量传入。
+
 聊天模型由 `finance/conf/llm_config.yaml` 的 `features.mobile_chat` 选择，启动 Dash 前
 需配置所选 provider 对应的 API 凭据。Dash 账号库与 MCP 服务令牌分别管理。
 
@@ -217,11 +256,13 @@ Strategy Assistant 在同一登录、同一标签页刷新后恢复近期聊天�
 对话中保留，仍按原快照校验。Dash 重启或引用过期后，重新查询即可建立筛选范围。
 内置分析的确认卡区分预设默认范围与已查询的筛选结果。
 
-未提交的操作预览保存在 Dash 进程中，有效期为五分钟。确认后，Dash 在账号库旁的
-`<账号库文件名>.chat.sqlite3` 记录提交和任务归属，MCP 在其状态目录内的
-`chat-submissions.sqlite3` 记录回执。同一确认 ID 用于回执查询和幂等校验。
+未提交的操作预览按**登录账号**保存在账号库旁的 `<账号库文件名>.chat.sqlite3` 对话状态中，
+有效期为五分钟；Dash 重启或同一账号在另一台设备、另一浏览器打开聊天时，仍可恢复这张卡并
+确认或取消，卡内的密码等凭据字段不会写入状态库。确认后，Dash 在同一状态库记录提交和任务归属，
+MCP 在其状态目录内的 `chat-submissions.sqlite3` 记录回执。同一确认 ID 用于回执查询和幂等校验。
 响应丢失时可以查询原提交的状态。状态未知时应先核查回执和任务列表，再发起新的操作。
 
-同一标签页刷新或遇到 Dash 重启时，可以恢复该对话的近期任务和已有结果。刷新还会恢复
-仍在有效期内的确认卡，提交仍需点击确认。其他标签页开启独立对话。任务执行状态由 MCP
+同一账号刷新或换设备打开聊天时，可以恢复该账号的近期任务、已有结果和仍在有效期内的确认卡，
+提交仍需点击确认。`/conversation` 同时返回服务端保留的最近 6 轮问答摘要（回复为截断摘要），
+新标签页仍开启独立对话，完整的表格与图表保留在产生它的那台设备上。任务执行状态由 MCP
 管理，MCP 重启时，未完成的分析或手动调度仍按服务中断处理。
