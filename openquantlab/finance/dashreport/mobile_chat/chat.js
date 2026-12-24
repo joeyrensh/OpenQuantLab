@@ -1310,6 +1310,9 @@
     }
     return {
       form,
+      setDisabled(disabled) {
+        for (const group of form.querySelectorAll("fieldset")) group.disabled = disabled;
+      },
       values() {
         if (!readers.length) return preview.args;
         return Object.fromEntries(readers.map(([name, read]) => [name, read()])
@@ -1582,7 +1585,9 @@
         editor = {
           form,
           input,
+          promptInput,
           values() {
+            if (!input) return isList ? [] : "";
             return isList
               ? input.textContent.split(/[,，;；、\n]+/).map(value => value.trim()).filter(Boolean)
               : input.textContent.trim();
@@ -1606,7 +1611,7 @@
       feedback.setAttribute("role", "status");
       feedback.className = isAnalysis ? "analysis-feedback" : "cron-feedback";
       button.disabled = Boolean(preview.needs_review);
-      if (review) review.disabled = true;
+      if (review) review.disabled = !preview.needs_review;
       if (isAnalysis) {
         review.type = "submit";
         editor.form.addEventListener("input", () => {
@@ -1618,6 +1623,8 @@
         if (isBacktest) {
           review.type = "button";
           review.addEventListener("click", () => editor.form.requestSubmit());
+        } else {
+          review.type = "submit";
         }
         function changed() {
           button.disabled = true;
@@ -1627,12 +1634,25 @@
         editor.form.addEventListener("input", changed);
         editor.form.addEventListener("change", changed);
       }
+      const setEditorDisabled = disabled => {
+        if (editor.setDisabled) {
+          editor.setDisabled(disabled);
+          return;
+        }
+        if (editor.input) {
+          if ("disabled" in editor.input) editor.input.disabled = disabled;
+          else editor.input.contentEditable = disabled ? "false" : "plaintext-only";
+        }
+        if (editor.promptInput) {
+          editor.promptInput.contentEditable = disabled ? "false" : "plaintext-only";
+        }
+      };
       editor.form.addEventListener("submit", async event => {
         event.preventDefault();
         if (review.disabled || !editor.form.reportValidity()) return;
         const values = editor.values();
         review.disabled = button.disabled = cancel.disabled = true;
-        editor.input.disabled = true;
+        setEditorDisabled(true);
         try {
           const body = isAnalysis
             ? {id: preview.id, conversation_id: conversationId,
@@ -1645,10 +1665,10 @@
             : isBacktest ? "/backtest-preview" : "/cron-preview";
           const result = await api(prefix + endpoint, body);
           parent.remove();
-          confirm(result.confirmation, onSettled).focus();
+          confirm(result.confirmation, onSettled)?.focus();
         } catch (error) {
           feedback.textContent = error.message;
-          editor.input.disabled = false;
+          setEditorDisabled(false);
           review.disabled = cancel.disabled = false;
         }
       });
