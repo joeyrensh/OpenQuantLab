@@ -76,7 +76,7 @@ async def main(mode):
     token = TOKEN_FILE.read_text().strip()
     async with httpx.AsyncClient(timeout=120) as client:
         sessions = {}
-        for account in ((FIRST, SECOND) if mode == "quota" else (FIRST, SECOND)):
+        for account in (FIRST, SECOND):
             session = Session(client, account)
             session.token = token
             await session.call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
