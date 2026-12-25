@@ -9,25 +9,29 @@ from time import monotonic, time
 from typing import Literal
 from uuid import uuid4
 
+from finance.utility.app_config import get_feature_int
 from finance.utility.strategy_query import StrategyQuery
 
 
-SESSION_IDLE_SECONDS = 30 * 60
-MAX_CONVERSATIONS = 256
-MAX_STOCK_LISTS = 6
-MAX_BACKTEST_RUNS = 6
+# Every retention / limit knob below is read from llm_config.yaml (features.mobile_chat) with
+# the previous hardcoded value kept as the fallback, so behavior is unchanged unless overridden.
+SESSION_IDLE_SECONDS = get_feature_int("mobile_chat", "session_idle_seconds", 30 * 60)
+MAX_CONVERSATIONS = get_feature_int("mobile_chat", "max_conversations", 256)
+MAX_STOCK_LISTS = get_feature_int("mobile_chat", "max_stock_lists", 6, maximum=100)
+MAX_BACKTEST_RUNS = get_feature_int("mobile_chat", "max_backtest_runs", 6, maximum=100)
 # Rounds handed to the model. Deliberately separate from the retained-history window
 # below: widening what a second device can read back must not change what the planner
-# sees, so the LLM prompt still uses only the last few turns.
+# sees, so the LLM prompt still uses only the last few turns. This one is not configurable:
+# it must never move with the restore window.
 LLM_HISTORY_TURNS = 6
 # Rounds retained on the server so the same account can restore its conversation, in
 # true order, from another device. Overridable by ``features.mobile_chat.max_history_turns``.
-MAX_HISTORY_TURNS = 20
+MAX_HISTORY_TURNS = get_feature_int("mobile_chat", "max_history_turns", 20, maximum=100)
 # Most chart/table render references attached to a single retained round, so a second
 # device can re-request them instead of carrying expiring payloads across machines.
-MAX_TIMELINE_ITEMS = 8
+MAX_TIMELINE_ITEMS = get_feature_int("mobile_chat", "max_timeline_items", 8, maximum=100)
 # Hard ceiling on the ordered event list, independent of how many rounds are retained.
-MAX_TIMELINE_EVENTS = 80
+MAX_TIMELINE_EVENTS = get_feature_int("mobile_chat", "max_timeline_events", 80, maximum=2000)
 CONTEXT_SCHEMA_VERSION = 2
 LOG = logging.getLogger(__name__)
 
@@ -168,6 +172,7 @@ class Conversation:
     last_activity: float = field(default_factory=monotonic)
     max_stock_lists: int = MAX_STOCK_LISTS
     history_turns: int = MAX_HISTORY_TURNS
+    max_backtest_runs: int = MAX_BACKTEST_RUNS
 
     def record_turn(self, user_text: str, assistant_summary: str, *, max_turns: int = LLM_HISTORY_TURNS,
                     at: float | None = None, items: list[dict] | None = None):
@@ -262,7 +267,7 @@ class Conversation:
         self.backtest_runs[run.id] = run
         retained = sorted(
             self.backtest_runs.values(), key=lambda item: item.observed_at, reverse=True,
-        )[:MAX_BACKTEST_RUNS]
+        )[:self.max_backtest_runs]
         self.backtest_runs = {item.id: item for item in retained}
         return run
 
@@ -552,7 +557,7 @@ class ConversationStore:
 
     def get(self, owner, conversation_id, *, max_stock_lists=None,
             session_idle_seconds=SESSION_IDLE_SECONDS, max_conversations=MAX_CONVERSATIONS,
-            max_history_turns=MAX_HISTORY_TURNS):
+            max_history_turns=MAX_HISTORY_TURNS, max_backtest_runs=MAX_BACKTEST_RUNS):
         now = monotonic()
         key = (owner, conversation_id)
         stock_list_limit = self.max_stock_lists if max_stock_lists is None else max_stock_lists
@@ -566,6 +571,7 @@ class ConversationStore:
             state = self.conversations.pop(key, None) or Conversation()
         state.max_stock_lists = stock_list_limit
         state.history_turns = max_history_turns
+        state.max_backtest_runs = max_backtest_runs
         for result_id, result in tuple(state.results.items()):
             if result.observed_at <= now - session_idle_seconds:
                 del state.results[result_id]

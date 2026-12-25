@@ -11,17 +11,50 @@ def load_app_config(path=APP_CONFIG_PATH):
     return YAML(typ="safe").load(path.read_text(encoding="utf-8"))
 
 
-def get_positive_config_int(section, key, default):
+def _int_from_mapping(label, settings, key, default, *, minimum, maximum):
+    """Shared validation for one integer option in an already-loaded mapping.
+
+    A missing key falls back to ``default``; a value that is present but not an integer in
+    range raises, so a typo fails at startup rather than silently disabling a limit. ``bool``
+    is rejected because ``True``/``False`` are ints in Python but never an intended limit.
+    """
+    value = settings.get(key, default)
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+        span = f"in [{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{label} must be an integer {span} in llm_config.yaml")
+    return value
+
+
+def get_config_int(section, key, default, *, minimum=1, maximum=None):
+    """Read a top-level ``<section>.<key>`` integer from llm_config.yaml with a safe default."""
     config = load_app_config()
     if not isinstance(config, dict):
         raise ValueError("llm_config.yaml must contain a mapping")
     settings = config.get(section, {})
     if not isinstance(settings, dict):
         raise ValueError(f"{section} must be a mapping in llm_config.yaml")
-    value = settings.get(key, default)
-    if type(value) is not int or value < 1:
-        raise ValueError(f"{section}.{key} must be a positive integer in llm_config.yaml")
-    return value
+    return _int_from_mapping(f"{section}.{key}", settings, key, default,
+                             minimum=minimum, maximum=maximum)
+
+
+def get_feature_int(feature, key, default, *, minimum=1, maximum=None):
+    """Read ``features.<feature>.<key>`` from llm_config.yaml with a safe default."""
+    config = load_app_config()
+    if not isinstance(config, dict):
+        raise ValueError("llm_config.yaml must contain a mapping")
+    features = config.get("features") or {}
+    if not isinstance(features, dict):
+        raise ValueError("features must be a mapping in llm_config.yaml")
+    settings = features.get(feature, {})
+    if not isinstance(settings, dict):
+        raise ValueError(f"features.{feature} must be a mapping in llm_config.yaml")
+    return _int_from_mapping(f"features.{feature}.{key}", settings, key, default,
+                             minimum=minimum, maximum=maximum)
+
+
+def get_positive_config_int(section, key, default):
+    return get_config_int(section, key, default, minimum=1)
+
 
 
 TASK_LIMIT_DEFAULTS = {

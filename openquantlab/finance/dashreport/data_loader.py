@@ -7,6 +7,7 @@ import copy
 from sys import getsizeof
 from threading import Lock
 from finance import FINANCE_ROOT
+from finance.utility.app_config import get_positive_config_int
 from finance.utility.toolkit import ToolKit
 
 
@@ -20,8 +21,9 @@ class ReportDataLoader:
 
     DATA_PATH = FINANCE_ROOT / "data"
     CACHE_PATH = FINANCE_ROOT / "cache"
-    MAX_CACHED_DATASETS = 24
-    MAX_DATASET_CACHE_BYTES = 64 * 1024**2
+    # Dash in-memory dataset cache bounds; defaults equal the previous literals (24, 64 MiB).
+    MAX_CACHED_DATASETS = get_positive_config_int("dash", "cache_max_datasets", 24)
+    MAX_DATASET_CACHE_BYTES = get_positive_config_int("dash", "cache_max_bytes", 64 * 1024**2)
 
     _dataset_cache = OrderedDict()
     _dataset_cache_lock = Lock()

@@ -29,7 +29,7 @@ from finance.dashreport.chat_context import (
     Clarification, ConversationStore, InstrumentSet, MAX_HISTORY_TURNS, MAX_TIMELINE_ITEMS,
 )
 from finance.mcp_service.scheduled_runs import ScheduledTask
-from finance.utility.app_config import get_task_limits
+from finance.utility.app_config import get_feature_int, get_task_limits
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
 from finance.utility.llm_client import (
     LLMConfigurationError,
@@ -52,12 +52,28 @@ from finance.dashreport.planner import (
     TablePageRequest, WRITE, _view_schedule_task, agent_iteration_limit,
     build_system_prompt, conversation_limit, instrument_group_label, planner_observation,
     history_turn_limit, run_tool_round, select_llm_tools, session_idle_limit, setting_paths,
-    stock_list_limit, validate_context_list_query,
+    stock_list_limit, backtest_run_limit, validate_context_list_query,
 )
 from finance.dashreport import guardrails
 
 
 SCHEDULED_LOG_TERMINAL = {"complete", "unavailable"}
+
+# Chat lifecycle TTLs and ceilings that the gateway applies directly (not per planning round).
+# Each reads features.mobile_chat with the former hardcoded value as the fallback, so nothing
+# changes unless overridden in llm_config.yaml.
+CONFIRMATION_TTL_SECONDS = get_feature_int("mobile_chat", "confirmation_ttl_seconds", 300)
+MAX_PENDING_CONFIRMATIONS = get_feature_int("mobile_chat", "max_pending_confirmations", 256)
+LOG_WATCH_TTL_SECONDS = get_feature_int("mobile_chat", "log_watch_ttl_seconds", 3600)
+LOG_WATCH_BUFFER_EVENTS = get_feature_int("mobile_chat", "log_watch_buffer_events", 512)
+LOG_WATCH_BUFFER_CHARACTERS = get_feature_int("mobile_chat", "log_watch_buffer_characters", 512 * 1024)
+MAX_CLARIFICATION_ADDITIONS = get_feature_int("mobile_chat", "max_clarification_additions", 4)
+TURN_SUMMARY_SNIPPET = get_feature_int("mobile_chat", "turn_summary_snippet", 300, maximum=1500)
+STREAM_QUEUE_SIZE = get_feature_int("mobile_chat", "stream_queue_size", 32)
+MCP_CONNECT_TIMEOUT_SECONDS = get_feature_int("mobile_chat", "mcp_connect_timeout_seconds", 5)
+MCP_WRITE_TIMEOUT_SECONDS = get_feature_int("mobile_chat", "mcp_write_timeout_seconds", 10)
+MCP_POOL_TIMEOUT_SECONDS = get_feature_int("mobile_chat", "mcp_pool_timeout_seconds", 5)
+MCP_INITIALIZE_TIMEOUT_SECONDS = get_feature_int("mobile_chat", "mcp_initialize_timeout_seconds", 10)
 
 
 class ScheduledLogWatch:
@@ -71,7 +87,7 @@ class ScheduledLogWatch:
         self.subscribers = 0
         self.expire = expire
         self.task = asyncio.create_task(watch(self.emit))
-        self.expiry = asyncio.get_running_loop().call_later(3600, expire)
+        self.expiry = asyncio.get_running_loop().call_later(LOG_WATCH_TTL_SECONDS, expire)
 
     async def emit(self, event, data):
         if event not in {"state", "cron_log", *SCHEDULED_LOG_TERMINAL}:
@@ -80,7 +96,7 @@ class ScheduledLogWatch:
         size = len(data.get("text", ""))
         self.events.append((self.cursor, event, data, size))
         self.characters += size
-        while len(self.events) > 512 or self.characters > 512 * 1024:
+        while len(self.events) > LOG_WATCH_BUFFER_EVENTS or self.characters > LOG_WATCH_BUFFER_CHARACTERS:
             self.characters -= self.events.popleft()[3]
         self.changed.set()
         self.changed = asyncio.Event()
@@ -104,7 +120,7 @@ class ScheduledLogWatch:
         finally:
             self.subscribers -= 1
             if not self.subscribers:
-                self.expiry = asyncio.get_running_loop().call_later(3600, self.expire)
+                self.expiry = asyncio.get_running_loop().call_later(LOG_WATCH_TTL_SECONDS, self.expire)
 
 
 _TOOL_ERROR_PREFIX = re.compile(r"^(?:Error executing tool [A-Za-z0-9_]+:\s*)+")
@@ -149,12 +165,13 @@ async def connect_mcp(role, account=None):
             headers["X-OpenQuant-Account"] = str(account)[:64]
         async with httpx2.AsyncClient(
             headers=headers,
-            timeout=httpx2.Timeout(None, connect=5, write=10, pool=5),
+            timeout=httpx2.Timeout(None, connect=MCP_CONNECT_TIMEOUT_SECONDS, write=MCP_WRITE_TIMEOUT_SECONDS,
+                                   pool=MCP_POOL_TIMEOUT_SECONDS),
             trust_env=False,
         ) as http_client:
             async with streamable_http_client(endpoint, http_client=http_client) as (incoming, outgoing):
                 async with ClientSession(incoming, outgoing) as session:
-                    async with asyncio.timeout(10):
+                    async with asyncio.timeout(MCP_INITIALIZE_TIMEOUT_SECONDS):
                         await session.initialize()
                     try:
                         yield session
@@ -247,7 +264,7 @@ async def call_tool(session, name, arguments=None, *, emit=None, watch=False):
 
 def stream_events(produce, terminal, session_claims):
     async def stream():
-        queue = asyncio.Queue(maxsize=32)
+        queue = asyncio.Queue(maxsize=STREAM_QUEUE_SIZE)
 
         async def emit(event, data):
             await queue.put((event, data))
@@ -572,6 +589,7 @@ def register_mobile_chat(server, session_claims):
                 session_idle_seconds = session_idle_limit(llm_settings)
                 max_conversations = conversation_limit(llm_settings)
                 max_history_turns = history_turn_limit(llm_settings)
+                max_backtest_runs = backtest_run_limit(llm_settings)
             except ValueError as exc:
                 LOG.error("%s", exc)
                 raise HTTPException(503, "The Strategy Assistant conversation retention settings are misconfigured.") from None
@@ -628,7 +646,7 @@ def register_mobile_chat(server, session_claims):
                 conversation = conversations.get(
                     owner, None, max_stock_lists=max_stock_lists,
                     session_idle_seconds=session_idle_seconds, max_conversations=max_conversations,
-                    max_history_turns=max_history_turns,
+                    max_history_turns=max_history_turns, max_backtest_runs=max_backtest_runs,
                 )
                 pending_clarification = conversation.clarification
                 pending_action = pending_for(owner)
@@ -650,7 +668,7 @@ def register_mobile_chat(server, session_claims):
                     fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
                                 "Specify the information, page, or action you want.")
                     question = reply.strip()[:600] or fallback
-                    if pending_clarification and len(pending_clarification.additions) < 4:
+                    if pending_clarification and len(pending_clarification.additions) < MAX_CLARIFICATION_ADDITIONS:
                         conversation.clarification = Clarification(
                             pending_clarification.request, question,
                             additions=(*pending_clarification.additions, text),
@@ -1054,7 +1072,7 @@ def register_mobile_chat(server, session_claims):
                         if write_call.name == "run_cron_task" and raw_args.pop("dry_run", False) is True:
                             data, _ = await preview_cron(call, raw_args)
                             conversation.clarification = None
-                            conversation.record_turn(text, f"[Previewed cron task {raw_args.get('name')}] {turn.text[:300]}")
+                            conversation.record_turn(text, f"[Previewed cron task {raw_args.get('name')}] {turn.text[:TURN_SUMMARY_SNIPPET]}")
                             return {"reply": turn.text[:600], "results": [*collected_outputs, {"tool": "cron_preview", "data": data}]}
 
                         try:
@@ -1107,14 +1125,14 @@ def register_mobile_chat(server, session_claims):
                         for key in list(pending):
                             if pending[key].expires <= now:
                                 pending.pop(key)
-                        if len(pending) >= 256 and owner not in pending:
+                        if len(pending) >= MAX_PENDING_CONFIRMATIONS and owner not in pending:
                             raise HTTPException(429, "Too many actions are awaiting confirmation. Try again in a moment.")
                         item = remember_pending(owner, Pending(
-                            uuid4().hex, canonical_action, normalized_args, now + 300, card_data, message.theme,
+                            uuid4().hex, canonical_action, normalized_args, now + CONFIRMATION_TTL_SECONDS, card_data, message.theme,
                         ), conversation)
                         conversation.clarification = None
                         conversation.record_turn(
-                            text, f"[Prepared confirmation card for {write_call.name}] {turn.text[:300]}",
+                            text, f"[Prepared confirmation card for {write_call.name}] {turn.text[:TURN_SUMMARY_SNIPPET]}",
                         )
                         return {
                             "reply": turn.text[:600],
@@ -1191,7 +1209,7 @@ def register_mobile_chat(server, session_claims):
                     if only_watches:
                         conversation.clarification = None
                         conversation.record_turn(
-                            text, f"[Started live watch: {', '.join(executed_tool_names)}] {turn.text[:300]}",
+                            text, f"[Started live watch: {', '.join(executed_tool_names)}] {turn.text[:TURN_SUMMARY_SNIPPET]}",
                             items=timeline_items,
                         )
                         return {
@@ -1335,7 +1353,7 @@ def register_mobile_chat(server, session_claims):
                 market, (symbol,), (symbol,), industry_source=preview.get("industry_source"),
             ))
         updated = remember_pending(owner, Pending(
-            uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme,
+            uuid4().hex, item.name, arguments, monotonic() + CONFIRMATION_TTL_SECONDS, preview, item.theme,
         ), conversation)
         conversations.flush_current()
         return {"confirmation": updated.confirmation()}
@@ -1368,7 +1386,7 @@ def register_mobile_chat(server, session_claims):
             market, tuple(symbols), tuple(symbols), industry_source=preview.get("industry_source"),
         ))
         updated = remember_pending(owner, Pending(
-            uuid4().hex, item.name, arguments, monotonic() + 300, preview, item.theme,
+            uuid4().hex, item.name, arguments, monotonic() + CONFIRMATION_TTL_SECONDS, preview, item.theme,
         ), conversation)
         conversations.flush_current()
         return {"confirmation": updated.confirmation()}
@@ -1398,7 +1416,7 @@ def register_mobile_chat(server, session_claims):
             raise HTTPException(409, "This task preview has changed. Review the latest preview.")
         conversation = conversations.get(owner, None)
         updated = remember_pending(owner, Pending(
-            uuid4().hex, item.name, arguments, monotonic() + 300, data, item.theme,
+            uuid4().hex, item.name, arguments, monotonic() + CONFIRMATION_TTL_SECONDS, data, item.theme,
         ), conversation)
         conversations.flush_current()
         return {"confirmation": updated.confirmation()}

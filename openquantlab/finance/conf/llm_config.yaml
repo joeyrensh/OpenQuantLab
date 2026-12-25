@@ -4,6 +4,9 @@ dash:
   # Use true to display the complete model activity while a request is running.
   show_full_process: false
 
+  cache_max_datasets: 24
+  cache_max_bytes: 67108864
+  ai_callback_timeout_seconds: 242
 tasks:
   # Shared by the Dash app and the Strategy Assistant chat. Both read this same
   # section, so an account's quota and the server-wide ceiling stay consistent
@@ -38,8 +41,8 @@ providers:
         json_schema_models: [qwen3.7-max]
         json_object_models: [qwen3.7-max]
     tools:
-      - type: web_search
-      - type: web_extractor
+    - type: web_search
+    - type: web_extractor
     extra_body:
       enable_thinking: true
 
@@ -57,8 +60,8 @@ providers:
         json_schema_models: [qwen4-max]
         json_object_models: [qwen4-max]
     tools:
-      - type: web_search
-      - type: web_extractor
+    - type: web_search
+    - type: web_extractor
     request_params:
       reasoning:
         effort: low
@@ -80,8 +83,8 @@ providers:
         json_schema_models: [deepseek-v4.1-flash]
         json_object_models: [deepseek-v4.1-flash]
     tools:
-      - type: web_search
-      - type: web_extractor
+    - type: web_search
+    - type: web_extractor
     request_params:
       reasoning:
         effort: low
@@ -100,8 +103,8 @@ providers:
         json_schema_models: [qwen3.8-flash]
         json_object_models: [qwen3.8-flash]
     tools:
-      - type: web_search
-      - type: web_extractor
+    - type: web_search
+    - type: web_extractor
     request_params:
       reasoning:
         effort: low
@@ -122,12 +125,14 @@ providers:
         json_schema_models: [gpt-6.2-sol]
         json_object_models: [gpt-6.2-sol]
     tools:
-      - type: web_search
+    - type: web_search
 
 retention:
   login_session_seconds: 86400
   submission_record_seconds: 86400
 
+  chart_artifact_seconds: 900
+  chart_artifact_max: 24
 features:
   mobile_chat:
     max_iterations: 8
@@ -144,13 +149,28 @@ features:
     # auto uses native function calling and falls back to json_envelope when a provider disables tool_calling.
     tool_call_mode: auto
 
+    max_backtest_runs: 6
+    max_timeline_items: 8
+    max_timeline_events: 80
+    confirmation_ttl_seconds: 300
+    max_pending_confirmations: 256
+    log_watch_ttl_seconds: 3600
+    log_watch_buffer_events: 512
+    log_watch_buffer_characters: 524288
+    max_clarification_additions: 4
+    turn_summary_snippet: 300
+    stream_queue_size: 32
+    mcp_connect_timeout_seconds: 5
+    mcp_write_timeout_seconds: 10
+    mcp_pool_timeout_seconds: 5
+    mcp_initialize_timeout_seconds: 10
   stock_analysis:
     prompt_file: prompts/stock_analysis.md
     timeout_seconds: 180
     max_output_tokens: 20000
     request_params:
       reasoning:
-        effort: low    
+        effort: low
 
   custom_query_plan:
     prompt_file: prompts/custom_query_plan.md
@@ -191,3 +211,8 @@ features:
     request_params:
       reasoning:
         effort: low
+chat_limits:
+  argument_limit_bytes: 65536
+  analysis_preview_limit: 50000
+  analysis_thinking_limit: 12000
+  error_message_limit: 350

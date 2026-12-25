@@ -11,7 +11,7 @@ import threading
 import time
 from uuid import uuid4
 
-from finance.utility.app_config import get_task_limits
+from finance.utility.app_config import get_positive_config_int, get_task_limits
 
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -48,8 +48,13 @@ def cron_log_tail(path):
     return {"offset": end, "text": "\n".join(output[-24:])}
 
 
-ANALYSIS_PREVIEW_LIMIT = 50_000
-ANALYSIS_THINKING_LIMIT = 12_000
+ANALYSIS_PREVIEW_LIMIT = get_positive_config_int("chat_limits", "analysis_preview_limit", 50_000)
+ANALYSIS_THINKING_LIMIT = get_positive_config_int("chat_limits", "analysis_thinking_limit", 12_000)
+# Receipt retention MUST track the Dash-side window (retention.submission_record_seconds) so the
+# two services never diverge on how long a submission/receipt is remembered. It was a bare 86400.
+SUBMISSION_RETENTION_SECONDS = get_positive_config_int("retention", "submission_record_seconds", 86400)
+# How often a running job flushes its streamed preview/thinking onto the task card.
+STREAM_FLUSH_INTERVAL_SECONDS = 0.35
 
 # A job runs on a worker thread, so whoever reads the task card later only ever sees
 # this one string. Errors written for that reader are passed through; everything else
@@ -61,7 +66,7 @@ DISPLAYABLE_ERROR_TYPES = frozenset({
     "BadRequestError", "NotFoundError", "UnprocessableEntityError",
     "APIResponseValidationError",
 })
-ERROR_MESSAGE_LIMIT = 350
+ERROR_MESSAGE_LIMIT = get_positive_config_int("chat_limits", "error_message_limit", 350)
 # Key material must never travel into a task card: a long opaque token, or an
 # OpenAI-style secret, is replaced even when the surrounding text is displayable.
 _OPAQUE = re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}|\b[A-Za-z0-9+/]{40,}={0,2}")
@@ -171,7 +176,7 @@ class Jobs:
 
         def publish_stream(channel, *, full=False):
             now = time.monotonic()
-            if full or now - last_stream_at.get(channel, 0) >= 0.35:
+            if full or now - last_stream_at.get(channel, 0) >= STREAM_FLUSH_INTERVAL_SECONDS:
                 publish()
                 last_stream_at[channel] = now
 
@@ -229,7 +234,7 @@ class Jobs:
                             )
 
         try:
-            cutoff = time.time() - 86400
+            cutoff = time.time() - SUBMISSION_RETENTION_SECONDS
             for saved in self.directory.iterdir():
                 if saved.is_file() and saved.suffix in {".log", ".json", ".tmp"}:
                     try:

@@ -13,8 +13,9 @@ from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from finance import FINANCE_ROOT
+from finance.utility.app_config import get_feature_int
 from finance.dashreport.chat_context import (
-    InstrumentSet, MAX_CONVERSATIONS, MAX_HISTORY_TURNS, MAX_STOCK_LISTS, SESSION_IDLE_SECONDS,
+    InstrumentSet, MAX_BACKTEST_RUNS, MAX_CONVERSATIONS, MAX_HISTORY_TURNS, MAX_STOCK_LISTS, SESSION_IDLE_SECONDS,
 )
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryInput, ComposedQueryOutput, InstrumentKind, InstrumentSearchInput,
@@ -72,8 +73,10 @@ PAGINATED_OUTPUTS = {
 OUTPUT_CONTRACTS = {**PAGINATED_OUTPUTS, "get_trade_date": TradeDateOutput, "list_industries": IndustryCatalogOutput}
 INDUSTRY_DISPLAY_PAGE = 25
 INSTRUMENT_LIMIT = 100
-DEFAULT_AGENT_ITERATIONS = 4
 MAX_AGENT_ITERATIONS = 8
+# Fallback when features.mobile_chat.max_iterations is unset; defaults to the shipped value so
+# a config-less environment behaves like production. Still validated against the ceiling above.
+DEFAULT_AGENT_ITERATIONS = get_feature_int("mobile_chat", "max_iterations", 4, maximum=MAX_AGENT_ITERATIONS)
 PUBLIC_SUMMARY_LIMIT = 600
 
 SESSION_TOOL_DEFINITIONS = (
@@ -395,6 +398,13 @@ def stock_list_limit(settings):
     limit = settings.get("max_stock_lists", MAX_STOCK_LISTS)
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("features.mobile_chat.max_stock_lists must be an integer from 1 to 100")
+    return limit
+
+
+def backtest_run_limit(settings):
+    limit = settings.get("max_backtest_runs", MAX_BACKTEST_RUNS)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("features.mobile_chat.max_backtest_runs must be an integer from 1 to 100")
     return limit
 
 

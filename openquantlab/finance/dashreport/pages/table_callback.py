@@ -29,10 +29,13 @@ from finance.dashreport.utils import Header, make_dash_format_table
 from finance.dashreport.pages.analysis_panel import ANALYSIS_PLACEHOLDER, analysis_id
 from finance.dashreport.pages.common_prompt_presets import common_prompt_for_value
 from finance.dashreport.gateway import MCPServiceError, call_tool, connect_mcp
+from finance.utility.app_config import get_positive_config_int
 from finance.utility.llm_client import show_full_dash_process
 
 AI_SNAPSHOT_INTERVAL = 0.25
-AI_TIMEOUT_SECONDS = 242
+# Dash table AI callback timeout, in seconds; kept just under the reverse-proxy ceiling.
+# Configurable so an operator behind a slower proxy can raise it without editing code.
+AI_TIMEOUT_SECONDS = get_positive_config_int("dash", "ai_callback_timeout_seconds", 242)
 
 
 def _analysis_running(task):

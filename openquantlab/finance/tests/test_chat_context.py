@@ -15,11 +15,12 @@ from fastapi.testclient import TestClient
 
 from finance.dashreport import chat, gateway, guardrails, planner
 from finance.dashreport.chat_context import (
-    ConversationStore, CONTEXT_SCHEMA_VERSION, LLM_HISTORY_TURNS, MAX_HISTORY_TURNS,
+    Conversation, ConversationStore, CONTEXT_SCHEMA_VERSION, LLM_HISTORY_TURNS, MAX_HISTORY_TURNS,
+    MAX_TIMELINE_ITEMS, MAX_TIMELINE_EVENTS,
 )
 from finance.mcp_service.operations import chart_views
 from finance.utility import app_config
-from finance.utility.app_config import get_positive_config_int
+from finance.utility.app_config import get_positive_config_int, get_feature_int, get_config_int
 from finance.utility import llm_client
 from finance.utility.llm_client import ToolCall, ToolTurnResult, get_llm_feature_settings, request_tool_turn
 from finance.utility.strategy_query import InvalidRatioFilter, query_field_catalog, validate_query_fields
@@ -556,12 +557,12 @@ class ConversationContextTest(TestCase):
         state = self.conversations.get("list-owner", CONVERSATION)
         lists = [
             chat.InstrumentSet("us", (f"List {index}",), (f"SYM{index}",))
-            for index in range(7)
+            for index in range(chat.MAX_STOCK_LISTS + 2)
         ]
         for item in lists:
             state.remember_instrument_set(item)
         groups = state.instrument_groups()
-        self.assertEqual(len(groups), 6)
+        self.assertEqual(len(groups), chat.MAX_STOCK_LISTS)
         self.assertNotIn(lists[0].id, {group.id for group in groups})
 
         # Context belongs to the account: another tab identifier must not open a
@@ -677,4 +678,77 @@ class ConversationContextTest(TestCase):
         self.assertEqual([entry["user"] for entry in legacy.timeline], ["一", "二"])
         self.assertEqual([entry["seq"] for entry in legacy.timeline], [1, 2])
         self.assertTrue(all(not entry["items"] for entry in legacy.timeline))
+
+class ChatLimitConfigTest(TestCase):
+    """Every chat/dash TTL / max-limit is a single-source llm_config option (defaults preserved)."""
+
+    def test_config_readers_fallback_validate_and_reject_bool(self):
+        for bad in (0, -1, True, 2.5, "5"):
+            with self.subTest(value=bad), patch.object(
+                app_config, "load_app_config",
+                return_value={"features": {"mobile_chat": {"confirmation_ttl_seconds": bad}}},
+            ), self.assertRaises(ValueError):
+                get_feature_int("mobile_chat", "confirmation_ttl_seconds", 300)
+        # Absent section/key falls back to the caller-provided default (unchanged behavior).
+        with patch.object(app_config, "load_app_config", return_value={}), self.subTest("fallback"):
+            self.assertEqual(get_feature_int("mobile_chat", "confirmation_ttl_seconds", 300), 300)
+            self.assertEqual(get_config_int("chat_limits", "argument_limit_bytes", 65536), 65536)
+        # An upper bound is enforced too.
+        with patch.object(app_config, "load_app_config",
+                          return_value={"features": {"mobile_chat": {"max_stock_lists": 101}}}), \
+                self.assertRaises(ValueError):
+            get_feature_int("mobile_chat", "max_stock_lists", 6, maximum=100)
+
+    def test_shipped_defaults_keep_prior_hardcoded_values(self):
+        # Lock the values that used to live inline in code so a config edit is always deliberate.
+        self.assertEqual(chat.SESSION_IDLE_SECONDS, 7200)
+        self.assertEqual(chat.MAX_CONVERSATIONS, 256)
+        self.assertEqual(chat.MAX_STOCK_LISTS, 8)
+        self.assertEqual(chat.MAX_BACKTEST_RUNS, 6)
+        self.assertEqual(MAX_TIMELINE_ITEMS, 8)
+        self.assertEqual(MAX_TIMELINE_EVENTS, 80)
+        self.assertEqual(gateway.CONFIRMATION_TTL_SECONDS, 300)
+        self.assertEqual(gateway.MAX_PENDING_CONFIRMATIONS, 256)
+        self.assertEqual(gateway.LOG_WATCH_TTL_SECONDS, 3600)
+        self.assertEqual(gateway.LOG_WATCH_BUFFER_EVENTS, 512)
+        self.assertEqual(gateway.LOG_WATCH_BUFFER_CHARACTERS, 512 * 1024)
+        self.assertEqual(gateway.MAX_CLARIFICATION_ADDITIONS, 4)
+        self.assertEqual(gateway.TURN_SUMMARY_SNIPPET, 300)
+        self.assertEqual(gateway.STREAM_QUEUE_SIZE, 32)
+        self.assertEqual(
+            (gateway.MCP_CONNECT_TIMEOUT_SECONDS, gateway.MCP_WRITE_TIMEOUT_SECONDS,
+             gateway.MCP_POOL_TIMEOUT_SECONDS, gateway.MCP_INITIALIZE_TIMEOUT_SECONDS),
+            (5, 10, 5, 10),
+        )
+
+    def test_constants_track_the_config_not_a_second_literal(self):
+        # The constant is derived from the same config key, so there is no duplicate definition.
+        self.assertEqual(gateway.CONFIRMATION_TTL_SECONDS,
+                         get_feature_int("mobile_chat", "confirmation_ttl_seconds", 300))
+        self.assertEqual(chat.MAX_BACKTEST_RUNS,
+                         get_feature_int("mobile_chat", "max_backtest_runs", 6, maximum=100))
+
+    def test_backtest_run_limit_is_validated(self):
+        self.assertEqual(chat.backtest_run_limit({"max_backtest_runs": 10}), 10)
+        self.assertEqual(chat.backtest_run_limit({}), chat.MAX_BACKTEST_RUNS)
+        for invalid in (0, -1, 101, True, 2.5):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                chat.backtest_run_limit({"max_backtest_runs": invalid})
+
+    def test_backtest_runs_trim_to_configured_window(self):
+        conversation = Conversation()
+        conversation.max_backtest_runs = 3
+        for index in range(5):
+            conversation.remember_backtest_run({
+                "run_id": f"{index:032x}", "market": "cn", "symbols": ["SH600000"], "status": "completed",
+            })
+        self.assertEqual(len(conversation.backtest_runs), 3)
+        # The three most recent runs survive; the two oldest are evicted.
+        self.assertEqual(set(conversation.backtest_runs), {f"{index:032x}" for index in (2, 3, 4)})
+
+    def test_store_threads_max_backtest_runs(self):
+        store = ConversationStore()
+        state = store.get("acct", "conv", max_backtest_runs=4)
+        self.assertEqual(state.max_backtest_runs, 4)
+
 

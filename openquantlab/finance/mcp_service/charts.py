@@ -125,20 +125,25 @@ def make_figure(view, kind, run_id, symbol, industries, theme, days):
 class ChartArtifacts:
     """Short-lived chart views reached over the same private MCP tunnel."""
 
-    def __init__(self, directory: Path, client_url: str):
+    def __init__(self, directory: Path, client_url: str, *, ttl_seconds: int = 900, max_files: int = 24):
         self.directory = directory
         self.client_url = client_url.rstrip("/")
+        # Bounds come from retention config (see server.py) but default to the previous
+        # hardcoded values so this module stays importable inside the render subprocess,
+        # where the repository is not on sys.path.
+        self.ttl_seconds = ttl_seconds
+        self.max_files = max_files
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def put(self, payload: dict) -> tuple[str, dict]:
-        cutoff = time.time() - 900
+        cutoff = time.time() - self.ttl_seconds
         for path in self.directory.glob("*.json"):
             try:
                 if path.stat().st_mtime < cutoff:
                     path.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
-        while len(existing := sorted(self.directory.glob("*.json"), key=lambda path: path.name)) >= 24:
+        while len(existing := sorted(self.directory.glob("*.json"), key=lambda path: path.name)) >= self.max_files:
             oldest = min(existing, key=lambda path: path.stat().st_mtime)
             oldest.unlink(missing_ok=True)
         chart_id = uuid4().hex
@@ -152,7 +157,7 @@ class ChartArtifacts:
             return None
         path = self.directory / f"{chart_id}.json"
         try:
-            if path.stat().st_mtime < time.time() - 900:
+            if path.stat().st_mtime < time.time() - self.ttl_seconds:
                 return None
             return path.read_text(encoding="utf-8")
         except FileNotFoundError:

@@ -37,6 +37,7 @@ from finance.mcp_service.schemas.strategy_reads import (
     TradeDateOutput,
 )
 from finance.utility.fileinfo import FileInfo
+from finance.utility.app_config import get_positive_config_int
 from finance.utility.strategy_query import (
     ANALYSIS_SCOPE_PAGE_SIZE, StrategyQuery, StrategyTable, StrategyView, analysis_scope_symbols,
     execute_strategy_query, query_field_catalog, validate_analysis_scope_query,
@@ -65,7 +66,12 @@ CHART_TEMPLATE = Path(__file__).with_name("chart.html").read_text(encoding="utf-
 LOCK = Lock()
 OWNER_DIR = STATE / "backtest-owners"
 OWNER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-ARTIFACTS = ChartArtifacts(STATE / "charts", CLIENT_URL)
+# Chart artifacts are short-lived views; both the pruning window and the advertised
+# expires_in_seconds come from one retention setting so Dash and MCP can never drift apart.
+CHART_ARTIFACT_SECONDS = get_positive_config_int("retention", "chart_artifact_seconds", 900)
+CHART_ARTIFACT_MAX = get_positive_config_int("retention", "chart_artifact_max", 24)
+ARTIFACTS = ChartArtifacts(STATE / "charts", CLIENT_URL,
+                           ttl_seconds=CHART_ARTIFACT_SECONDS, max_files=CHART_ARTIFACT_MAX)
 JOBS = Jobs(STATE / "jobs")
 CHAT_SUBMISSIONS = ChatSubmissions(STATE / "chat-submissions.sqlite3")
 READ = ToolAnnotations(readOnlyHint=True)
@@ -178,7 +184,7 @@ ChatAction = Literal[
     "create_dash_user", "reset_dash_user_password",
 ]
 _JSON_ARGUMENTS = TypeAdapter(dict[str, Any])
-_CHAT_ARGUMENT_LIMIT = 65536
+_CHAT_ARGUMENT_LIMIT = get_positive_config_int("chat_limits", "argument_limit_bytes", 65536)
 
 
 def submit_chat_confirmation(submission_id: ChatSubmissionId, action: ChatAction,
@@ -595,7 +601,7 @@ async def _render_chart_result(
     with LOCK:
         fallback, data = ARTIFACTS.put(figure)
     result = {"view": view, "kind": kind, "as_of": as_of, "run_id": run_id,
-              "view_url": fallback, "expires_in_seconds": 900,
+              "view_url": fallback, "expires_in_seconds": CHART_ARTIFACT_SECONDS,
               "traces": [{"name": trace.get("name"), "type": trace.get("type")} for trace in data["data"]]}
     if include_figure:
         result["figure"] = data
