@@ -20,6 +20,7 @@ html, body {
   container-type: inline-size;
   --plot-font-size: clamp(10.5px, 2.5cqw, 13px);
   --metric-border: #d8dce3;
+  --metric-text: #273043;
   --metric-positive: #b42330;
   --metric-negative: #087554;
   --rangeslider-mask-opacity: 0.25;
@@ -38,6 +39,7 @@ html, body {
   color: #e8edf4;
   background: #151a22;
   --metric-border: #465267;
+  --metric-text: #e8edf4;
   --metric-positive: #ff8991;
   --metric-negative: #55c999;
   --rangeslider-mask-opacity: 0.25;
@@ -259,6 +261,31 @@ html[data-mobile-chat] body,
   white-space: nowrap;
 }
 
+/* Wide screens: one row with the label at the left and the value pinned to the
+   right, matching the dash app's annual-return chips (narrow <=550px is unchanged). */
+@container (min-width: 551px) {
+  [data-mobile-chat] .metric {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: .4rem;
+  }
+  [data-mobile-chat] .metric span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    /* Label stays neutral + light (value keeps the tone color), like the dash app. */
+    color: var(--metric-text);
+    font-weight: 300;
+  }
+  [data-mobile-chat] .metric strong {
+    flex: 0 0 auto;
+    justify-self: auto;
+    white-space: nowrap;
+  }
+}
+
 /* ==========================================================================
    4. Chart-Specific Overrides (单图表定制样式覆盖)
    ========================================================================== */
@@ -355,6 +382,10 @@ html[data-mobile-chat] body,
 
   [data-mobile-chat] .metric abbr {
     font-size: .7rem;
+    /* Narrow label matches the wide-screen label: neutral text color + light weight
+       (the value/strong keeps the tone color), consistent with the dash app. */
+    color: var(--metric-text);
+    font-weight: 300;
   }
 
   [data-mobile-chat] .industry-selector {
