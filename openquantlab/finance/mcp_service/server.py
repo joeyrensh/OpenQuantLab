@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
 import functools
+import importlib
 import hashlib
 import hmac
 import json
@@ -76,6 +77,37 @@ JOBS = Jobs(STATE / "jobs")
 CHAT_SUBMISSIONS = ChatSubmissions(STATE / "chat-submissions.sqlite3")
 READ = ToolAnnotations(readOnlyHint=True)
 WRITE = ToolAnnotations(readOnlyHint=False)
+
+
+def _warm_serial_imports() -> None:
+    """Import the heavy, lazily-loaded modules once, serially, in the main thread.
+
+    The read/backtest tool handlers import ``finance.dashreport.*`` (which imports
+    pandas) lazily *inside* async functions, so the first import runs on the anyio
+    worker threadpool. When two workers race the very first ``import pandas``,
+    pandas' own self-import (``pandas/__init__.py`` -> ``from pandas import testing``)
+    can leave ``sys.modules['pandas']`` half-initialized, and every later call then
+    raises ``AttributeError: partially initialized module 'pandas'`` until the
+    process is restarted. Warming these modules single-threaded here, before the
+    app starts serving, removes that cold-start race. Each import is best-effort:
+    a failure is swallowed and the handler simply falls back to its lazy import.
+    """
+    for module in (
+        "pandas",
+        "finance.dashreport.data_loader",
+        "finance.dashreport.accounts",
+        "finance.dashreport.chat_state",
+        "finance.dashreport.backtest_tasks",
+        "finance.dashreport.pages.common_prompt_presets",
+        "finance.utility.toolkit",
+        "finance.utility.industry_directory",
+        "finance.utility.llm_client",
+        "finance.utility.custom_query",
+    ):
+        try:
+            importlib.import_module(module)
+        except Exception:  # pragma: no cover - warm-up is best-effort only
+            pass
 
 View = Literal["cn", "us", "cn_dynamic", "us_dynamic", "backtest"]
 Chart = Literal[
@@ -1145,6 +1177,13 @@ async def app(scope, receive, send):
         if message["type"] != "lifespan.startup":
             raise RuntimeError("Expected ASGI startup")
         async with AsyncExitStack() as stack:
+            # Warm the lazily-imported heavy modules (pandas et al.) once, serially, in
+            # the main thread before the app accepts concurrent tool calls. Doing this in
+            # the lifespan startup rather than at module import keeps importing server.py
+            # (e.g. from tests) side-effect free, while still eliminating the cold-start
+            # `partially initialized module 'pandas'` race that otherwise surfaces as MCP
+            # tool errors and, through the gateway, HTTP 422s on /chat/jobs/<id>.
+            _warm_serial_imports()
             for subapp in APPS.values():
                 await stack.enter_async_context(subapp.router.lifespan_context(subapp))
             await send({"type": "lifespan.startup.complete"})
