@@ -1820,23 +1820,70 @@
     }
     if (signal.aborted) return;
     const {confirmation, entries, turns} = body;
-    // A fresh device replays the account's ordered rounds; a returning tab keeps its richer
-    // local transcript (full tables, live chart links) and only fills the gaps below.
-    if (!resumed && !transcript.length && Array.isArray(entries) && entries.length) {
-      for (const entry of entries) {
-        if (entry?.kind === "qa" && typeof entry.user === "string" && typeof entry.assistant === "string") {
-          transcript.push(restoredRound(entry));
+    const normalizeRoundText = text =>
+      String(text ?? "").replace(/\s+/g, " ").trim().slice(0, 1500).toLowerCase();
+    // The server timeline is this account's authoritative round set, already ordered by
+    // wall-clock (entries.sort on at, seq). A returning tab reconciles its local transcript
+    // against it so every browser of one account converges to the same rounds in the same
+    // order: a matched local round keeps its richer content (full tables, live charts) but is
+    // placed by the server stamp, and rounds made on another device are pulled in as restored.
+    const mergeAccountRounds = serverQa => {
+      const local = transcript.filter(item => typeof item?.text === "string");
+      if (!serverQa.length) {
+        if (local.length) return local;
+        return (Array.isArray(turns) ? turns : []).filter(turn =>
+          turn && typeof turn.user === "string" && typeof turn.assistant === "string")
+          .map(turn => ({text: turn.user, heading: "Earlier reply (summary)", reply: turn.assistant,
+            results: [], restored: true}));
+      }
+      const used = new Array(local.length).fill(false);
+      const merged = [];
+      for (const entry of serverQa) {
+        const key = normalizeRoundText(entry.user);
+        let matched = null;
+        for (let index = 0; index < local.length; index += 1) {
+          if (!used[index] && normalizeRoundText(local[index].text) === key) {
+            used[index] = true;
+            matched = local[index];
+            break;
+          }
+        }
+        if (matched) {
+          // Adopt the account stamp so the round's position is server-decided, identical on
+          // every device; a local round without stored references can still borrow the server's.
+          if (Number.isFinite(entry.at)) matched.at = entry.at;
+          if (!matched.items?.length && Array.isArray(entry.items) && entry.items.length) {
+            matched.items = entry.items;
+          }
+          merged.push(matched);
+        } else {
+          merged.push(restoredRound(entry));
         }
       }
+      // Local rounds the kept timeline dropped (over the cap) or has not flushed yet still
+      // belong on screen; append them in their existing order.
+      for (let index = 0; index < local.length; index += 1) if (!used[index]) merged.push(local[index]);
+      return merged;
+    };
+    // `entries` is the account truth for which rounds exist; use it on both a returning tab and
+    // a fresh device. Only fall back to local/summary rendering when the server gives no timeline.
+    if (Array.isArray(entries)) {
+      transcript.length = 0;
+      transcript.push(...mergeAccountRounds(entries.filter(entry => entry?.kind === "qa")));
+      messages.replaceChildren();
+      showTranscript();
     } else if (!transcript.length && Array.isArray(turns) && turns.length) {
+      // Oldest servers return only turns/jobs: replay the kept summaries.
       for (const turn of turns) {
         if (typeof turn?.user === "string" && typeof turn?.assistant === "string") {
           transcript.push({text: turn.user, heading: "Earlier reply (summary)", reply: turn.assistant,
             results: [], restored: true});
         }
       }
+      if (transcript.length) showTranscript();
+    } else if (!resumed && transcript.length && !messages.children.length) {
+      showTranscript();
     }
-    if (transcript.length && (!resumed || !messages.children.length)) showTranscript();
     if (!signal.aborted) saveConversation();
 
     const roundsRendered = Array.isArray(entries);
