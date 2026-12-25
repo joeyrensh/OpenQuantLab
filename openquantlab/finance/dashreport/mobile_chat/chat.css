@@ -223,7 +223,7 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   color-scheme: light dark;
 }
 .cron-fields input[type="checkbox"] { width: 1em; height: 1em; margin: 0; padding: 0; }
-.cron-choices { display: flex; flex-wrap: wrap; gap: 0 .7rem; }
+.cron-choices { display: flex; flex-wrap: wrap; gap: 0 .5rem; }
 .cron-choices label, .cron-toggle { display: inline-flex; gap: .4rem; align-items: center; min-height: 44px; }
 .cron-feedback:empty { display: none; }
 .chart-card { padding: .65rem 0; }

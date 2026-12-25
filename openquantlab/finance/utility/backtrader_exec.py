@@ -12,7 +12,6 @@ from finance.backtraderref.globalstrategyv5 import GlobalStrategy
 import backtrader as bt
 from finance.utility.tickerinfo import TickerInfo
 from finance.backtraderref.pandasdata_ext import BTPandasDataExt
-from finance.utility.stock_analysis_simplify import StockProposal
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import matplotlib.dates as mdates
@@ -152,8 +151,13 @@ class BacktraderExec:
             "_startup_cash_multiplier": startup_cash_multiplier,
         }
 
-    def run_strategy(self, *, on_progress=None):
-        """运行 backtrader 策略并返回 pnl, cash, total_value 。同时覆盖缓存文件。"""
+    def run_strategy(self, *, on_progress=None, return_feeds=False):
+        """运行 backtrader 策略并返回 pnl, cash, total_value 。同时覆盖缓存文件。
+
+        return_feeds=True 时额外返回喂给引擎的逐 symbol 历史帧（List[pd.DataFrame]），
+        供调用方（聊天回测）据此重建图表 K 线，省去第二次整段读盘。默认 False 时
+        主策略行为与返回结构完全不变。
+        """
         # 1. 变量命名修复：避免使用 list 关键字，改用 data_feeds
         data_feeds = []
         cerebro = bt.Cerebro(stdstats=False, maxcpus=0)
@@ -246,9 +250,13 @@ class BacktraderExec:
                 )
                 cerebro.adddata(data, name=h["symbol"][0])
 
-            # 【关键内存优化 1】：加载完数据后立即释放外层 DataFrame 列表
-            data_feeds.clear()
-            del data_feeds
+            # 【关键内存优化 1】：加载完数据后立即释放外层 DataFrame 列表；
+            # 仅当调用方要求复用时保留引用（帧本就被 cerebro 持有，保留外层列表不额外占内存），
+            # 让聊天回测能据同一份已复权数据重建 h，而不必第二次读盘。
+            feeds_out = data_feeds if return_feeds else None
+            if not return_feeds:
+                data_feeds.clear()
+                del data_feeds
             gc.collect()
 
             if sessions:
@@ -274,6 +282,8 @@ class BacktraderExec:
             except Exception:
                 pass
 
+            if return_feeds:
+                return pnl, cash, total_value, feeds_out
             return pnl, cash, total_value
 
         finally:

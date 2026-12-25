@@ -19,7 +19,6 @@ from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.utils import Header, make_dash_format_table
 from finance.utility.toolkit import ToolKit
 from finance.utility.backtrader_exec import BacktraderExec
-from finance.utility.tickerinfo import TickerInfo
 from finance import FINANCE_ROOT
 from finance.utility.fileinfo import FileInfo
 from finance.dashreport.pages.analysis_panel import BACKTEST_ANALYSIS_SCOPE, build_analysis_panel
@@ -122,7 +121,7 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None)
     stock_list = sort_symbols_by_sector_pe(stock_list, market, date_str)
     if on_progress:
         on_progress(f"Backtest universe · {len(set(stock_list))} symbols · cutoff {date_str}")
-    pnl, c, tv = run_bt(
+    pnl, c, tv, hist_data = run_bt(
         stock_list, date_str, market, on_progress=on_progress, log_dir=log_dir,
     )
     snapshot = read_backtest_snapshot(stock_list, date_str, market)
@@ -134,13 +133,8 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None)
             f"and {len(pos_detail_df)} position records"
         )
 
-    def report_chart_history(completed, total):
-        on_progress(f"Chart data · {completed}/{total} history files read")
-
-    hist_data = load_hist(
-        stock_list, date_str, market,
-        on_file_read=report_chart_history if on_progress else None,
-    )
+    # hist_data 直接复用引擎已构建并复权过的逐 symbol 历史帧，不再第二次整段读盘，
+    # 既省内存又保证图表与回测使用同一份数据。
     # 加载分红/拆股 actions 数据
     actions_data = load_actions_history(stock_list, date_str, market)
 
@@ -188,7 +182,7 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None)
 def run_bt(stocks, dt, m, *, on_progress=None, log_dir=None):
     return BacktraderExec(
         f"{m}_backtest", dt, test=True, stocklist=stocks, log_dir=log_dir,
-    ).run_strategy(on_progress=on_progress)
+    ).run_strategy(on_progress=on_progress, return_feeds=True)
 
 
 def load_logs(stocks, dt, m, *, log_dir=None, snapshot=None):
@@ -257,12 +251,6 @@ def load_logs(stocks, dt, m, *, log_dir=None, snapshot=None):
     else:
         df_pos = pd.DataFrame(columns=["symbol", "date", "strategy"])
     return logs, df_pos
-
-
-def load_hist(stocks, dt, m, *, on_file_read=None):
-    return TickerInfo(dt, f"{m}_backtest").get_backtrader_data_feed_testonly(
-        stocks, on_file_read=on_file_read
-    ) or []
 
 
 def load_actions_history(stocks, dt, m):

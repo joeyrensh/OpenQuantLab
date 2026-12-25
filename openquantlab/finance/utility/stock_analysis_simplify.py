@@ -1485,10 +1485,10 @@ class StockProposal:
         )
 
         spark.stop()
-        if self.market in ("cn_dynamic", "us_dynamic"):
-            from finance.utility.market_report import DynamicMarketReport
-
-            DynamicMarketReport(self.market, self.trade_date).send()
+        # The dynamic market report used to run here, inside the strategy/email
+        # subprocess, which kept that process alive for the long LLM pass and
+        # delayed memory release. It is now an independent scheduling item run by
+        # cnstock_main.py / usstock_main.py after the dynamic strategy finishes.
 
     def send_etf_btstrategy_by_email(self, cash, final_value):
         """

@@ -139,6 +139,66 @@ class FileInfo:
         file_list.sort()
         return file_list
 
+    def _earliest_row_date(self, path):
+        """Return the 8-digit date of the first data row, or "" if unknown.
+
+        Daily files hold a single date; the leading "fat" archive files are
+        written in ascending date order, so their first row is their earliest
+        (minimum) content date. This lets us decide relevance by content instead
+        of by the file name, which is required because a fat file's name-date is
+        its newest row, far later than its oldest row.
+        """
+        try:
+            with open(path, newline="", encoding="utf-8") as handle:
+                reader = csv.reader(handle)
+                header = next(reader, None)
+                if not header:
+                    return ""
+                try:
+                    index = header.index("date")
+                except ValueError:
+                    return ""
+                first = next(reader, None)
+                if not first or index >= len(first):
+                    return ""
+                return re.sub(r"\D", "", str(first[index]))[:8]
+        except (OSError, UnicodeDecodeError, csv.Error):
+            return ""
+
+    @property
+    def get_relevant_history_files(self):
+        """History files whose *content* reaches dates <= trade_date.
+
+        Same as ``get_file_list`` (files whose name-date <= trade_date) plus the
+        fat archive files whose name-date is after the cutoff but whose earliest
+        content row is on/before it. Without this, a backtest ending inside a fat
+        file's range would see no files at all, because the only file holding
+        those dates is dropped by its (newer) name. For the latest trade_date no
+        such file exists, so this equals ``get_file_list`` and is a no-op.
+        """
+        file_list = []
+        if not os.path.exists(self._file_path_dir):
+            return file_list
+
+        clean_trade_date = re.sub(r"\D", "", str(self.trade_date))
+        pattern = re.compile(r"^stock_(\d{8})\.csv$")
+
+        for file in os.listdir(self._file_path_dir):
+            match = pattern.match(file)
+            if not match:
+                continue
+            path = self._file_path_dir / file
+            if match.group(1) <= clean_trade_date:
+                file_list.append(path)
+                continue
+            # Name-date is after the cutoff; keep only if content reaches back.
+            earliest = self._earliest_row_date(path)
+            if earliest and earliest <= clean_trade_date:
+                file_list.append(path)
+
+        file_list.sort()
+        return file_list
+
     @classmethod
     def latest_stock_snapshot(cls, market):
         """Return the latest daily market data file and its date."""

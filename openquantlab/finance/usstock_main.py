@@ -97,6 +97,25 @@ def _exec_spark_and_email(market, trade_date, cash, final_value):
         proposal.send_btstrategy_by_email(cash, final_value)
 
 
+# 动态市场研判报告对应的市场（重内存 LLM 分析，单独成进程以便策略进程尽早释放）
+DYNAMIC_REPORT_MARKET = "us_dynamic"
+
+
+def _exec_market_report(market, trade_date):
+    """在独立子进程中执行动态市场研判报告发送的顶层函数。"""
+    from finance.utility.market_report import DynamicMarketReport
+
+    DynamicMarketReport(market, trade_date).send()
+
+
+def retry_market_report(market, trade_date, max_retries=3):
+    """把重内存的研判报告放进独立子进程运行，结束即彻底回收内存，并带重试。"""
+    def do_task():
+        run_in_subprocess(_exec_market_report, market, trade_date, timeout=3600)
+
+    retry_call(do_task, max_retries=max_retries, delay=3)
+
+
 # 主程序入口
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="美股策略回测及分析运行脚本")
@@ -121,8 +140,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--strategies",
         nargs="+",
-        choices=("all", "us", "us_dynamic"),
-        help="指定要运行的策略，可传一个或多个：us、us_dynamic，或 all",
+        choices=("all", "us", "us_dynamic", "report"),
+        help="指定要运行的步骤，可传一个或多个：us、us_dynamic、report（市场研判报告），或 all（=调度默认路径）",
     )
     args = parser.parse_args()
 
@@ -200,15 +219,27 @@ if __name__ == "__main__":
         "us": "美股主策略",
         "us_dynamic": "美股动态列表策略",
     }
-    selected_strategies = args.strategies or list(strategy_names)
-    if "all" in selected_strategies:
-        if len(selected_strategies) != 1:
-            parser.error("--strategies all 不能与其他策略名称同时使用")
-        selected_strategies = list(strategy_names)
+    REPORT_STEP = "report"
+    # 调度默认路径：主策略 -> 动态策略 -> 市场报告（report 与策略同级，可任意组合）
+    step_order = list(strategy_names) + [REPORT_STEP]
+    selected_steps = args.strategies or step_order
+    if "all" in selected_steps:
+        if len(selected_steps) != 1:
+            parser.error("--strategies all 不能与其他步骤同时使用")
+        selected_steps = step_order
 
-    for market in selected_strategies:
+    # 按调度顺序分离回测策略与市场报告步骤
+    bt_strategies = [s for s in step_order if s in selected_steps and s != REPORT_STEP]
+    run_report = REPORT_STEP in selected_steps
+
+    for market in bt_strategies:
         print(f"-----------{strategy_names[market]}执行-----------")
         retry_backtest_and_send(market, trade_date, force_run=args.force_run)
+
+    # 市场报告作为与策略同级的步骤：在所选策略执行完成后，以独立子进程执行（此时策略/Spark 进程已退出并释放内存）
+    if run_report:
+        print(f"-----------{DYNAMIC_REPORT_MARKET} 市场研判报告-----------")
+        retry_market_report(DYNAMIC_REPORT_MARKET, trade_date)
 
     """ 结束进度条 """
     pbar.finish()

@@ -15,6 +15,13 @@ from typing import List, Optional
 
 """ 组合每日股票数据为一个dataframe """
 
+# History files are streamed with this chunk size so a single "fat" file (the
+# oldest 1-2 files carry long ranges whose name-date does not bound their
+# content, so they cannot be skipped by filename) never lands in memory whole.
+# The per-chunk symbol filter pushes the target-symbol predicate down to the
+# reader, bounding peak memory to one chunk plus the matched rows.
+_HISTORY_READ_CHUNK = 100_000
+
 
 class TickerInfo:
     def __init__(self, trade_date, market) -> None:
@@ -22,12 +29,14 @@ class TickerInfo:
         self.market = market
         """ 获取交易日期 """
         self.trade_date = trade_date
+        # 归一化截止日，供读取层按“真实内容日期”设上界（不能用文件名裁剪胖文件）
+        self.clean_trade_date = "".join(ch for ch in str(trade_date) if ch.isdigit())[:8]
         """ 获取文件列表 """
         file = FileInfo(trade_date, market)
         """ 获取交易日当天日数据文件 """
         self.file_day = file.get_file_path_latest
-        """ 获取截止交易日当天历史日数据文件列表 """
-        self.files = file.get_file_list
+        """ 获取截止交易日当天历史日数据文件列表（含回看到截止日的胖归档文件） """
+        self.files = file.get_relevant_history_files
         """ 获取行业板块文件路径 """
         self.file_industry = file.get_file_path_industry
         """ 获取截止交易日当天历史国债数据文件列表 """
@@ -359,8 +368,14 @@ class TickerInfo:
                 self.date_threshold, "%Y%m%d"
             ).strftime("%Y-%m-%d")
 
-            # 使用相同格式的字符串进行筛选
-            df_recent = df_all[df_all["date"] >= date_threshold_str]
+            # 使用相同格式的字符串进行筛选（并按真实截止日上界，防止胖归档把“最新日”顶到未来）
+            recent_mask = df_all["date"] >= date_threshold_str
+            cutoff = getattr(self, "clean_trade_date", "")
+            if len(cutoff) == 8:
+                recent_mask &= df_all["date"] <= pd.Timestamp(
+                    f"{cutoff[:4]}-{cutoff[4:6]}-{cutoff[6:8]}"
+                )
+            df_recent = df_all[recent_mask]
             # 去重并返回
             df_o = pd.read_csv(self.file_industry, usecols=[i for i in range(1, 3)])
             valid_symbols = df_o["symbol"].unique()
@@ -497,6 +512,12 @@ class TickerInfo:
             all_dates.update(date_keys)
 
         ordered_dates = sorted(all_dates)
+        cutoff = getattr(self, "clean_trade_date", "")
+        if cutoff:
+            # Bound by ACTUAL content date, not filename: a fat archive file may
+            # hold dates after the cutoff, so drop them here to prevent leaking
+            # future bars into a window that ends inside the archive.
+            ordered_dates = [d for d in ordered_dates if d <= cutoff]
         if start_date is not None:
             start_key = self._history_date_key(
                 pd.Series([str(start_date)], dtype="string")
@@ -615,6 +636,24 @@ class TickerInfo:
                 start_date=start_date,
             )
 
+        columns = [
+            "symbol",
+            "open",
+            "close",
+            "high",
+            "low",
+            "volume",
+            "date",
+        ]
+        dtypes = {
+            "symbol": str,
+            "open": np.float32,
+            "close": np.float32,
+            "high": np.float32,
+            "low": np.float32,
+            "volume": np.float64,
+            "date": str,
+        }
         dic = {}
         files = self.files
         next_report_at = 0.0
@@ -622,34 +661,40 @@ class TickerInfo:
             on_file_read(0, len(files))
 
         for j, file_path in enumerate(files):
-            df = pd.read_csv(
+            # A fat archive file can carry rows dated after the cutoff (its name is
+            # its newest row). Bound it by ACTUAL date <= trade_date so no future
+            # bar leaks into a historical window. Normal daily files (name <= cutoff)
+            # need no filter, so this adds no cost on the common path.
+            base_name = os.path.basename(str(file_path))
+            name_date = "".join(ch for ch in base_name if ch.isdigit())[-8:]
+            cutoff = getattr(self, "clean_trade_date", "")
+            cap_rows = bool(cutoff) and name_date > cutoff
+
+            # Stream each file instead of loading it whole: the target-symbol
+            # predicate is applied per chunk, so a fat all-history file only
+            # keeps its matched rows. Concatenating the chunks back in read
+            # order preserves the original per-file row order, so the
+            # "keep=first" dedup below selects exactly the same rows as a
+            # whole-file read did.
+            matched = []
+            for chunk in pd.read_csv(
                 file_path,
-                usecols=[
-                    "symbol",
-                    "open",
-                    "close",
-                    "high",
-                    "low",
-                    "volume",
-                    "date",
-                ],
-                dtype={
-                    "symbol": str,
-                    "open": np.float32,
-                    "close": np.float32,
-                    "high": np.float32,
-                    "low": np.float32,
-                    "volume": np.float64,
-                    "date": str,
-                },
-            )
+                usecols=columns,
+                dtype=dtypes,
+                chunksize=_HISTORY_READ_CHUNK,
+            ):
+                # 根据 target_symbols 过滤数据
+                if ticker_set is not None:
+                    chunk["symbol"] = chunk["symbol"].str.strip()
+                    chunk = chunk[chunk["symbol"].isin(ticker_set)]
+                if cap_rows:
+                    dkeys = chunk["date"].astype(str).str.replace(r"\D", "", regex=True).str.slice(0, 8)
+                    chunk = chunk[dkeys <= cutoff]
+                if not chunk.empty:
+                    matched.append(chunk)
 
-            # 根据 target_symbols 过滤数据
-            if ticker_set is not None:
-                df["symbol"] = df["symbol"].str.strip()
-                df = df[df["symbol"].isin(ticker_set)]
-
-            if not df.empty:
+            if matched:
+                df = pd.concat(matched, ignore_index=True)
                 df.drop_duplicates(
                     subset=["symbol", "date"], keep="first", inplace=True
                 )
@@ -663,17 +708,7 @@ class TickerInfo:
                     next_report_at = now + 0.5
 
         if not dic:
-            return pd.DataFrame(
-                columns=[
-                    "symbol",
-                    "open",
-                    "close",
-                    "high",
-                    "low",
-                    "volume",
-                    "date",
-                ]
-            )
+            return pd.DataFrame(columns=columns)
 
         df = pd.concat(list(dic.values()), ignore_index=True)
         df.sort_values(by=["symbol", "date"], ascending=[True, True], inplace=True)

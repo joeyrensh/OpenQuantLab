@@ -67,8 +67,8 @@ CRON = {
     "us_actions": ("fetch_symbol_actions.py", "us"),
 }
 STRATEGIES = {
-    "cn_stock": ("cn", "cnetf", "cn_dynamic", "all"),
-    "us_stock": ("us", "us_dynamic", "all"),
+    "cn_stock": ("cn", "cnetf", "cn_dynamic", "report", "all"),
+    "us_stock": ("us", "us_dynamic", "report", "all"),
 }
 SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,15}")
 CRON_FIELDS = {
@@ -87,7 +87,7 @@ INT_LIMITS = {
 }
 LOOKBACKS = ("1w", "2w", "3w", "1m", "2m")
 CRON_FIELD_HELP = {
-    "strategies": ("Strategies", "Choose one or more strategies. All must be selected by itself."),
+    "strategies": ("Steps", "Pipeline steps to run (strategies and/or the market report). All follows the scheduled path: main → ETF → dynamic → market report. Pick any subset, e.g. only the market report."),
     "trade_date_offset": ("Trading-day offset", "Use 0 for the latest trading session, 1 for the previous session."),
     "skip_crawl": ("Skip market data fetch", "Use the market data already on the server."),
     "force_run": ("Force strategy run", "Run the strategy even if results already exist for the session."),
