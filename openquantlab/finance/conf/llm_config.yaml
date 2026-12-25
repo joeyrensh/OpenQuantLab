@@ -16,7 +16,7 @@ tasks:
   per_account_concurrency: 2
   global_concurrency: 4
   global_backtest_concurrency: 2
-  cron_concurrency: 1
+  cron_concurrency: 2
   # Concurrent Strategy Assistant planning requests across the whole process.
   planner_slots: 2
 
@@ -24,7 +24,7 @@ mcp:
   # Deprecated aliases for servers configured before the tasks section existed.
   # tasks.global_concurrency and tasks.cron_concurrency take precedence.
   analysis_concurrency: 2
-  cron_concurrency: 1
+  cron_concurrency: 2
 
 providers:
   token_plan_qwen37:
