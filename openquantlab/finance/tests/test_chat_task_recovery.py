@@ -133,6 +133,7 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(gateway, "call_tool", self.tool))
         self.receipts = {}
         self.writes = []
+        self.charts = []
         self.drop_reply = False
         self.receipts_offline = False
         self.status = {BACKTEST: "running", ANALYSIS: "done"}
@@ -176,6 +177,12 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         if name in ("get_backtest", "get_job"):
             job_id = arguments.get("run_id") or arguments["job_id"]
             return {"status": self.status[job_id], "result": {}}
+        if name == "get_chart":
+            # A re-rendered chart always mints a fresh short-lived view, which is the whole
+            # reason a second device re-requests it instead of replaying a stored link.
+            self.charts.append(arguments)
+            return {"view": arguments.get("view"), "kind": arguments.get("kind"),
+                    "view_url": "http://127.0.0.1:8901/charts/" + "c" * 32, "expires_in_seconds": 900}
         raise AssertionError(name)
 
     def browser(self, *, sid="session-one", user_id="account-one", role="admin"):
@@ -286,7 +293,8 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         self.assertEqual(stranger.get(chat.PREFIX + f"/jobs/{BACKTEST}").status_code, 404)
         self.assertEqual(stranger.get(job_list).json()["jobs"], [])
         # The restore endpoint now answers with the account's kept rounds as well.
-        self.assertEqual(stranger.get(conversation_url, params=first).json(), {"turns": []})
+        # A different account still sees nothing: no rounds and no ordered history entries.
+        self.assertEqual(stranger.get(conversation_url, params=first).json(), {"turns": [], "entries": []})
 
 
     def test_llm_credentials_never_take_the_chat_offline(self):
@@ -347,7 +355,8 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(
             self.browser(user_id="account-two").get(
-                chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json(), {"turns": []},
+                chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json(),
+            {"turns": [], "entries": []},
         )
 
     def test_a_restored_card_can_be_confirmed_from_another_device(self):
@@ -372,7 +381,8 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         )
         # The other account's card was already past its deadline, so it stays hidden.
         self.assertEqual(self.browser(user_id="account-two").get(
-            chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json(), {"turns": []})
+            chat.PREFIX + "/conversation", params={"conversation_id": FIRST_TAB}).json(),
+            {"turns": [], "entries": []})
         cancelled = self.browser().post(chat.PREFIX + "/cancel", headers={"origin": ORIGIN},
                                         json={"id": live.id, "conversation_id": FIRST_TAB})
         self.assertEqual(cancelled.status_code, 200, cancelled.text)
@@ -385,6 +395,66 @@ class ChatTaskRecoveryTests(unittest.TestCase):
         body = self.browser(sid="phone").get(chat.PREFIX + "/conversation",
                                              params={"conversation_id": FIRST_TAB}).json()
         self.assertEqual(body["turns"], [{"user": "查一下油服成分股", "assistant": "已保存 12 只"}])
+
+    def test_entries_interleave_rounds_and_tasks_in_real_order(self):
+        # A preview card prepared earlier, then a task confirmed after it, must come back
+        # on a second device in the order they happened, not with every card pushed to the
+        # bottom. The shared wall clock is the only thing that has to line up.
+        self.state_card(turns=[{"user": "先看持仓", "assistant": "已展示持仓"}])
+        now = time()
+        chat.ChatState().save_conversation("account-one", None, {
+            "confirmation": self.state_card().as_state(),
+            "timeline": [
+                {"seq": 1, "at": now - 30, "kind": "qa", "user": "先看持仓",
+                 "assistant": "已展示持仓", "items": []},
+            ],
+        }, ttl=7200)
+        # The confirmed task was created after that round, so its card follows it.
+        chat.ChatState().start("account-one", "s" * 32, "submit_backtest", "light", "")
+        chat.ChatState().finish("account-one", "s" * 32, {"submission_id": "s" * 32, "status": "accepted",
+                             "job": {"job_id": BACKTEST, "kind": "backtest"}}, job_id=BACKTEST, job_kind="backtest")
+        body = self.browser(sid="phone").get(chat.PREFIX + "/conversation",
+                                             params={"conversation_id": FIRST_TAB}).json()
+        kinds = [entry["kind"] for entry in body["entries"]]
+        self.assertEqual(kinds, ["qa", "task"])
+        self.assertEqual(body["entries"][1]["job_id"], BACKTEST)
+        self.assertEqual(body["entries"][1]["task_kind"], "backtest")
+        self.assertIn("created_at", body["entries"][1])
+        self.assertEqual([entry["at"] for entry in body["entries"]],
+                         sorted(entry["at"] for entry in body["entries"]))
+
+    def test_second_device_re_requests_a_chart_instead_of_replaying_an_expired_link(self):
+        now = time()
+        chat.ChatState().save_conversation("account-one", None, {"timeline": [{
+            "seq": 1, "at": now - 60, "kind": "qa", "user": "画个回测图", "assistant": "已绘制",
+            "items": [{"tool": "get_chart", "type": "chart", "view": "backtest",
+                       "kind": "annual_return", "run_id": BACKTEST}],
+        }]}, ttl=7200)
+        # A tracked backtest run lets the reference be re-rendered for the same account...
+        chat.ChatState().start("account-one", "s" * 32, "submit_backtest", "light", "")
+        chat.ChatState().finish("account-one", "s" * 32, {"submission_id": "s" * 32, "status": "accepted",
+                             "job": {"job_id": BACKTEST, "kind": "backtest"}}, job_id=BACKTEST, job_kind="backtest")
+        phone = self.browser(sid="phone")
+        rendered = phone.post(chat.PREFIX + "/charts", headers={"origin": ORIGIN},
+                              json={"view": "backtest", "kind": "annual_return", "run_id": BACKTEST})
+        self.assertEqual(rendered.status_code, 200, rendered.text)
+        self.assertEqual(self.charts, [{"view": "backtest", "kind": "annual_return",
+                                        "run_id": BACKTEST, "theme": "light"}])
+        # ...but a run this account does not own is refused before MCP is ever asked.
+        foreign = self.browser(sid="other", user_id="account-two")
+        self.assertEqual(foreign.post(chat.PREFIX + "/charts", headers={"origin": ORIGIN},
+                                      json={"view": "backtest", "run_id": BACKTEST}).status_code, 404)
+
+    def test_chart_re_render_rejects_unknown_arguments(self):
+        # The re-render boundary only accepts stable get_chart arguments, never a caller-
+        # chosen tool name or an arbitrary payload.
+        browser = self.browser()
+        self.assertEqual(browser.post(chat.PREFIX + "/charts", headers={"origin": ORIGIN},
+                                      json={"view": "not-a-view"}).status_code, 422)
+        self.assertEqual(browser.post(chat.PREFIX + "/charts", headers={"origin": ORIGIN},
+                                      json={"view": "cn", "tool": "submit_backtest"}).status_code, 422)
+        self.assertEqual(self.charts, [])
+
 
     def test_a_card_never_keeps_credentials(self):
         card = chat.Pending(

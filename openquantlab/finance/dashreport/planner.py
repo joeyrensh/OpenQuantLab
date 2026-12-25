@@ -14,7 +14,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, Val
 
 from finance import FINANCE_ROOT
 from finance.dashreport.chat_context import (
-    InstrumentSet, MAX_CONVERSATIONS, MAX_STOCK_LISTS, SESSION_IDLE_SECONDS,
+    InstrumentSet, MAX_CONVERSATIONS, MAX_HISTORY_TURNS, MAX_STOCK_LISTS, SESSION_IDLE_SECONDS,
 )
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryInput, ComposedQueryOutput, InstrumentKind, InstrumentSearchInput,
@@ -267,6 +267,27 @@ TablePageRequest = Annotated[
 ]
 
 
+class ChartRenderRequest(BaseModel):
+    """Re-request one previously shown chart by its stable arguments.
+
+    A chart is delivered as a short-lived MCP artifact link, so restoring it on another
+    device means asking for the same chart again, not replaying the old link. The literal
+    view/kind sets mirror the MCP ``get_chart`` contract, which is the real validation
+    boundary; a backtest ``run_id`` is additionally checked against the caller's account.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    view: Literal["cn", "us", "cn_dynamic", "us_dynamic", "backtest"]
+    kind: Literal[
+        "annual_return", "heatmap", "industry_strength", "strategy", "trade",
+        "pnl_trend", "industry_position", "industry_profit", "kline",
+    ] = "annual_return"
+    run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    symbol: str | None = Field(default=None, max_length=16)
+    days: int | None = Field(default=None, ge=1, le=3650)
+    theme: Literal["light", "dark"] = "light"
+
+
 @dataclass(frozen=True)
 class Pending:
     id: str
@@ -388,6 +409,14 @@ def conversation_limit(settings):
     limit = settings.get("max_conversations", MAX_CONVERSATIONS)
     if type(limit) is not int or limit < 1:
         raise ValueError("features.mobile_chat.max_conversations must be a positive integer")
+    return limit
+
+
+def history_turn_limit(settings):
+    """Rounds kept for cross-device restore; independent of the planner's prompt window."""
+    limit = settings.get("max_history_turns", MAX_HISTORY_TURNS)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("features.mobile_chat.max_history_turns must be an integer from 1 to 100")
     return limit
 
 

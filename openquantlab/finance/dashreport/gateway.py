@@ -25,7 +25,9 @@ from pydantic import ValidationError
 from finance.dashreport.analysis_markdown import render_analysis_html
 from finance.dashreport.chat_state import ChatState
 from finance.dashreport.table_presentation import strategy_table_presentation
-from finance.dashreport.chat_context import Clarification, ConversationStore, InstrumentSet
+from finance.dashreport.chat_context import (
+    Clarification, ConversationStore, InstrumentSet, MAX_HISTORY_TURNS, MAX_TIMELINE_ITEMS,
+)
 from finance.mcp_service.scheduled_runs import ScheduledTask
 from finance.utility.app_config import get_task_limits
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
@@ -44,12 +46,12 @@ from finance.utility.task_stream import (
 from finance.dashreport.planner import (
     ACCOUNT_CONFIRM_PATH, ACCOUNT_WRITE, ACTIVE, ADMIN_READ, ADMIN_WRITE, ANALYSIS, ASSETS, BACKTEST, AccountConfirmation,
     AnalysisPreviewRequest, BacktestPreviewRequest, CHAT_ASSETS, ChatMessage, ClarificationNeeded,
-    Confirmation, ConversationId, CronPreviewRequest, INDUSTRY_DISPLAY_PAGE, INSTRUMENT_LIMIT,
+    ChartRenderRequest, Confirmation, ConversationId, CronPreviewRequest, INDUSTRY_DISPLAY_PAGE, INSTRUMENT_LIMIT,
     InstrumentEvidence, JOB_ID, LOG, MATHJAX_ASSETS, MCPServiceError,
     OUTPUT_CONTRACTS, PAGINATED_OUTPUTS, PREFIX, Pending, READ, SCHEDULED_LOG_WATCH,
     TablePageRequest, WRITE, _view_schedule_task, agent_iteration_limit,
     build_system_prompt, conversation_limit, instrument_group_label, planner_observation,
-    run_tool_round, select_llm_tools, session_idle_limit, setting_paths,
+    history_turn_limit, run_tool_round, select_llm_tools, session_idle_limit, setting_paths,
     stock_list_limit, validate_context_list_query,
 )
 from finance.dashreport import guardrails
@@ -432,15 +434,50 @@ def register_mobile_chat(server, session_claims):
             preview["confirmation"] = item.confirmation()
         # A second device has its own browser storage, so also hand back the rounds this
         # account left with the server. They are the kept summaries (6 rounds, reply
-        # truncated), which is enough to read the conversation again on another machine
-        # without pretending the full tables and charts travel with them.
+        # truncated), which is enough to read the conversation again on another machine.
         preview["turns"] = [
             {"user": str(turn.get("user", ""))[:1500], "assistant": str(turn.get("assistant", ""))[:600]}
             for turn in (stored.get("turns") or [])[-6:]
             if isinstance(turn, dict) and isinstance(turn.get("user"), str)
             and isinstance(turn.get("assistant"), str)
         ]
+        preview["entries"] = await restore_entries(role, owner, stored)
         return JSONResponse(preview, headers={"Cache-Control": "no-store"})
+
+    async def restore_entries(role, owner, stored):
+        """One wall-clock-ordered display history for the account.
+
+        Round entries (question, reply summary and chart/table re-request references) come
+        from the stored conversation; task and receipt entries come from live state so the
+        other device sees their real submission order and current status. Sorting on the
+        shared wall-clock ``at`` is what makes a second machine reproduce the exact sequence
+        the first one showed, without shipping any expiring chart payload or table body.
+        """
+        history_limit = MAX_HISTORY_TURNS
+        try:
+            history_limit = history_turn_limit(await asyncio.to_thread(get_llm_settings, "mobile_chat"))
+        except Exception as exc:  # misconfigured or offline LLM settings must not hide history
+            LOG.warning("Chat history limit unavailable: %s", type(exc).__name__)
+        entries = []
+        for event in (stored.get("timeline") or [])[-history_limit:]:
+            if not isinstance(event, dict) or event.get("kind") != "qa":
+                continue
+            items = [dict(item) for item in (event.get("items") or []) if isinstance(item, dict)]
+            entries.append({
+                "at": event.get("at", 0.0), "seq": event.get("seq", 0), "kind": "qa",
+                "user": str(event.get("user", ""))[:1500],
+                "assistant": str(event.get("assistant", ""))[:600],
+                "items": items[:MAX_TIMELINE_ITEMS],
+            })
+        restored = await recover_jobs(role, owner)
+        for job in restored["jobs"]:
+            entries.append({**job, "at": job.get("created_at") or 0.0, "seq": 0,
+                            "kind": "task", "task_kind": job.get("kind")})
+        for submission in restored["submissions"]:
+            entries.append({**submission, "at": submission.get("created_at") or 0.0,
+                            "seq": 0, "kind": "submission"})
+        entries.sort(key=lambda entry: (entry["at"], entry["seq"]))
+        return entries
 
     async def session_status(role, owner):
         item = pending_for(owner)
@@ -463,6 +500,24 @@ def register_mobile_chat(server, session_claims):
         except Exception as exc:
             LOG.warning("Mobile chat table page failed: %s", type(exc).__name__)
             raise HTTPException(502, "Could not load this page. Try again.") from None
+
+    @server.post(PREFIX + "/charts")
+    async def render_chart(request: Request, chart: ChartRenderRequest):
+        # Re-render a previously shown chart from its stable arguments, so a second device
+        # rebuilds its own short-lived view instead of replaying an expired artifact link.
+        role, owner = authorize(request, post=True)
+        arguments = chart.model_dump(exclude_none=True)
+        if chart.view == "backtest":
+            if not chart.run_id or tracked_job(role, owner, chart.run_id).kind != "backtest":
+                raise HTTPException(422, "Choose a backtest from this session.")
+        try:
+            async with connect_mcp(role, owner) as session:
+                return await call_tool(session, "get_chart", arguments)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            LOG.warning("Mobile chat chart re-render failed: %s", type(exc).__name__)
+            raise HTTPException(502, "Could not load this chart. Try again.") from None
 
     @server.post(PREFIX + "/messages")
     async def messages(request: Request, message: ChatMessage):
@@ -516,6 +571,7 @@ def register_mobile_chat(server, session_claims):
             try:
                 session_idle_seconds = session_idle_limit(llm_settings)
                 max_conversations = conversation_limit(llm_settings)
+                max_history_turns = history_turn_limit(llm_settings)
             except ValueError as exc:
                 LOG.error("%s", exc)
                 raise HTTPException(503, "The Strategy Assistant conversation retention settings are misconfigured.") from None
@@ -572,6 +628,7 @@ def register_mobile_chat(server, session_claims):
                 conversation = conversations.get(
                     owner, None, max_stock_lists=max_stock_lists,
                     session_idle_seconds=session_idle_seconds, max_conversations=max_conversations,
+                    max_history_turns=max_history_turns,
                 )
                 pending_clarification = conversation.clarification
                 pending_action = pending_for(owner)
@@ -585,6 +642,9 @@ def register_mobile_chat(server, session_claims):
                 collected_scheduled_watches = []
                 streamed_charts = False
                 seen_read_keys = set()
+                # Compact, wall-clock display references for this user turn: charts and
+                # tables the other device must re-request by argument, never by payload.
+                timeline_items = []
 
                 def clarify(reply):
                     fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
@@ -673,6 +733,13 @@ def register_mobile_chat(server, session_claims):
                             collected_outputs.append(failed)
                             return failed["data"]
                         chart_item = {"tool": "get_chart", "data": data}
+                        timeline_items.append({
+                            "tool": "get_chart", "type": "chart",
+                            "title": chart_item["data"].get("title", "") if isinstance(data, dict) else "",
+                            "view": arguments.get("view"), "kind": arguments.get("kind"),
+                            "run_id": arguments.get("run_id"), "symbol": arguments.get("symbol"),
+                            "days": arguments.get("days"),
+                        })
                         if emit:
                             await emit("chart", chart_item)
                             streamed_charts = True
@@ -790,6 +857,13 @@ def register_mobile_chat(server, session_claims):
                         if name == "get_industry_constituents":
                             page_args["limit"] = INDUSTRY_DISPLAY_PAGE
                         output["pagination"] = page_args
+                        # The same arguments the client later posts to /table-page, so the
+                        # round's table can be re-requested verbatim on another device.
+                        timeline_items.append({
+                            "tool": name, "type": "table",
+                            "title": data.get("title", "") if isinstance(data, dict) else "",
+                            "args": page_args,
+                        })
 
                     remember_query = None
                     scope_data = data
@@ -934,7 +1008,8 @@ def register_mobile_chat(server, session_claims):
                             count = sum(len(g.get("rows") or ()) for g in industry_groups)
                             reply = f"已查到 {count} 只成分股。" if chinese else f"Found {count} constituents."
                         tools_tag = f"[Completed tools: {', '.join(executed_tool_names)}] " if executed_tool_names else ""
-                        conversation.record_turn(text, f"{tools_tag}{reply or 'Displayed requested results.'}")
+                        conversation.record_turn(text, f"{tools_tag}{reply or 'Displayed requested results.'}",
+                                                 items=timeline_items)
                         return {
                             "reply": reply,
                             "results": deduped_outputs,
@@ -1117,6 +1192,7 @@ def register_mobile_chat(server, session_claims):
                         conversation.clarification = None
                         conversation.record_turn(
                             text, f"[Started live watch: {', '.join(executed_tool_names)}] {turn.text[:300]}",
+                            items=timeline_items,
                         )
                         return {
                             "reply": turn.text[:600],
@@ -1128,7 +1204,8 @@ def register_mobile_chat(server, session_claims):
 
                 if collected_outputs or collected_watches or collected_scheduled_watches or streamed_charts:
                     conversation.clarification = None
-                    conversation.record_turn(text, f"[Completed tools: {', '.join(executed_tool_names)}]")
+                    conversation.record_turn(text, f"[Completed tools: {', '.join(executed_tool_names)}]",
+                                             items=timeline_items)
                     return {
                         "reply": "",
                         "results": collected_outputs,
@@ -1501,13 +1578,15 @@ def register_mobile_chat(server, session_claims):
                     except Exception as exc:
                         LOG.warning("Could not load chat task status: %s", type(exc).__name__)
                         status = "unavailable"
-                    recovered.append({"job_id": job.id, "kind": job.kind, "status": status})
+                    recovered.append({"job_id": job.id, "kind": job.kind, "status": status,
+                                      "created_at": job.created_at})
         except Exception as exc:
             LOG.warning("Could not restore chat tasks: %s", type(exc).__name__)
             restored_ids = {entry["job_id"] for entry in recovered}
-            recovered.extend({"job_id": job.id, "kind": job.kind, "status": "unavailable"}
+            recovered.extend({"job_id": job.id, "kind": job.kind, "status": "unavailable",
+                              "created_at": job.created_at}
                              for job in jobs if job.id not in restored_ids)
-        submissions = [{"submission_id": entry.id, "status": entry.status}
+        submissions = [{"submission_id": entry.id, "status": entry.status, "created_at": entry.created_at}
                        for entry in state.unresolved(owner) if role == "admin" or entry.action not in ADMIN_WRITE]
         return {"jobs": recovered, "submissions": submissions}
 

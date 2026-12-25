@@ -30,6 +30,7 @@ class Submission:
     analysis_kind: str
     status: str
     response: dict | None
+    created_at: float = 0.0
 
     def public(self):
         if self.response is not None:
@@ -43,6 +44,9 @@ class TrackedJob:
     kind: str
     theme: str
     analysis_kind: str
+    # Wall-clock creation time, exposed so the chat replays task cards in their real
+    # position relative to the surrounding question and answer.
+    created_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -166,7 +170,8 @@ class ChatState:
         if row is None:
             return None
         return Submission(row["id"], row["action"], row["theme"], row["analysis_kind"],
-                          row["status"], json.loads(row["response"]) if row["response"] else None)
+                          row["status"], json.loads(row["response"]) if row["response"] else None,
+                          row["created_at"])
 
     def start(self, owner, id, action, theme, analysis_kind=""):
         now = time()
@@ -214,7 +219,8 @@ class ChatState:
 
     @staticmethod
     def _job(row):
-        return TrackedJob(row["job_id"], row["job_kind"], row["theme"], row["analysis_kind"]) if row else None
+        return TrackedJob(row["job_id"], row["job_kind"], row["theme"], row["analysis_kind"],
+                          row["created_at"]) if row else None
 
     def job(self, owner, job_id):
         with self._connect() as conn:

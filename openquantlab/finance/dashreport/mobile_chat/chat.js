@@ -834,14 +834,77 @@
   function showTranscript() {
     for (const turn of transcript) {
       if (typeof turn?.text !== "string") continue;
+      const from = messages.children.length;
       card(turn.text, true);
       const parent = card(turn.heading || "Result");
       turnHeadings.set(turn, parent.querySelector("h2"));
       if (turn.reply) node("p", turn.reply, parent);
+      if (turn.items?.length) replayDisplayItems(turn, parent);
       for (const result of turn.results || []) showResult(result);
       if (turn.omittedResults) node("p", "Some results were too large to restore.", parent);
       if (turn.selection) showInstrumentSelection(turn.selection);
+      // Stamp every top-level card this round produced (including tables and charts, which
+      // are siblings of the round, not children), so ordering survives a later merge.
+      tagLatest(turn.at, from);
     }
+  }
+
+  function currentTheme() {
+    return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function replayDisplayItems(turn, parent) {
+    // A restored round carries re-request references, not the original payload: reserve a
+    // slot in order for each, then let its own fetch fill that slot. Slots are created
+    // synchronously, so concurrent re-requests can never reorder the round's charts/tables.
+    for (const item of turn.items) {
+      const slot = node("div", undefined, parent);
+      fillDisplayItem(slot, item);
+    }
+  }
+
+  async function fillDisplayItem(slot, item) {
+    const signal = sessionController.signal;
+    try {
+      if (item.tool === "get_chart") {
+        const data = await api(conversationPath("/charts"), {
+          view: item.view, kind: item.kind, run_id: item.run_id, symbol: item.symbol,
+          days: item.days, theme: currentTheme(),
+        }, signal);
+        showResult({tool: "get_chart", data, title: item.title}, slot);
+      } else {
+        const data = await api(conversationPath("/table-page"),
+          {tool: item.tool, ...(item.args || {})}, signal);
+        showResult({tool: item.tool, data, title: item.title, pagination: item.args}, slot);
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      if ([401, 403, 404].includes(error.status)) return;
+      card(`${item.title || "Result"} · no longer available`, false, slot);
+    }
+  }
+
+  function tagLatest(at, from) {
+    // Stamp the cards a primitive or round appended since `from`, so they sort by their
+    // real time instead of by arrival. Already-stamped siblings (earlier rounds) are left.
+    if (!Number.isFinite(at)) return;
+    for (let index = messages.children.length - 1; index >= from; index -= 1) {
+      const child = messages.children[index];
+      if (child.nodeType === 1 && !child.dataset.at) child.dataset.at = at;
+    }
+  }
+
+  function stabilizeOrder() {
+    // One stable sort by wall-clock stamp. Rounds, task cards and receipts carry a stamp;
+    // untouched live nodes (no stamp) keep their relative place, so this never reorders an
+    // in-flight reply.
+    const ordered = [...messages.children].map((child, index) => [child, index]).sort(([a, ai], [b, bi]) => {
+      const left = Number(a.dataset?.at);
+      const right = Number(b.dataset?.at);
+      if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return left - right;
+      return ai - bi;
+    });
+    for (const [child] of ordered) messages.append(child);
   }
 
   function settleTurn(turn, message) {
@@ -1707,78 +1770,132 @@
     return button;
   }
 
-  async function restoreTasks() {
-    const signal = sessionController.signal;
-    try {
-      const state = await api(conversationPath("/jobs"));
-      if (signal.aborted) return;
-      for (const job of [...(state.jobs || [])].reverse()) {
-        if (signal.aborted) return;
-        if (displayedJobs.has(job.job_id)) continue;
-        if (activeJobStatuses.has(job.status)) {
-          watch(job.job_id, job.kind, job);
-          continue;
-        }
-        try {
-          const snapshot = await api(conversationPath(`/jobs/${encodeURIComponent(job.job_id)}`));
-          if (!signal.aborted) watch(job.job_id, job.kind, snapshot);
-        } catch (error) {
-          if (!signal.aborted && ![401, 403, 404].includes(error.status)) watch(job.job_id, job.kind);
-        }
-      }
-      if (signal.aborted) return;
-      const receiptIds = new Set([
-        ...(state.submissions || []).map(({submission_id}) => submission_id).reverse(),
-        ...pendingSubmissionIds(),
-      ]);
-      for (const id of receiptIds) {
-        if (!displayedSubmissions.has(id)) {
-          const parent = card("Confirmed request");
-          watchSubmission(id, parent, outcome => settleTurn(
-            transcript.find(turn => turn.confirmationId === id), outcome,
-          ));
-        }
-      }
-    } catch (error) {
-      if (!signal.aborted) status.textContent = "Previous tasks could not be loaded.";
+  async function restoreTask(job, at, from) {
+    if (displayedJobs.has(job.job_id)) return;
+    // Entries label an ordering kind ("task") and keep the domain kind under task_kind, while
+    // the older /jobs shape carries the domain kind directly. watch() needs the domain kind.
+    const taskKind = job.task_kind || job.kind;
+    const stamp = Number.isFinite(at) ? at : Date.now() / 1000;
+    if (activeJobStatuses.has(job.status)) {
+      watch(job.job_id, taskKind, job);
+      tagLatest(stamp, from);
+      return;
     }
+    try {
+      const snapshot = await api(conversationPath(`/jobs/${encodeURIComponent(job.job_id)}`));
+      if (!sessionController.signal.aborted) watch(job.job_id, taskKind, snapshot);
+    } catch (error) {
+      if (!sessionController.signal.aborted && ![401, 403, 404].includes(error.status)) {
+        watch(job.job_id, taskKind);
+      }
+    }
+    tagLatest(stamp, from);
   }
 
-  async function restoreConfirmation(signal, resumed) {
+  function restoreReceipt(submissionId, turn, at, from) {
+    if (displayedSubmissions.has(submissionId)) return;
+    const parent = card("Confirmed request");
+    if (Number.isFinite(at)) parent.dataset.at = at;
+    watchSubmission(submissionId, parent, outcome => settleTurn(turn, outcome));
+    tagLatest(Number.isFinite(at) ? at : Date.now() / 1000, from);
+  }
+
+  function restoredRound(entry) {
+    // A cross-device round becomes a real transcript turn: its text shows at once and its
+    // chart/table references replay in place, so the ordering matches the producing device.
+    return {text: entry.user, heading: "Earlier reply (summary)", reply: entry.assistant,
+      results: [], items: entry.items || [], restored: true, at: entry.at};
+  }
+
+  async function restoreHistory(resumed) {
+    const signal = sessionController.signal;
+    let body;
     try {
-      const {confirmation, turns} = await api(conversationPath("/conversation"));
-      if (signal.aborted) return;
-      // Another device of this account has no local transcript. The server kept the
-      // recent rounds, so show them instead of an empty screen, and say plainly that
-      // the tables and charts stay on the device that produced them.
-      if (!resumed && !transcript.length && Array.isArray(turns) && turns.length) {
-        for (const turn of turns.slice(-6)) {
-          if (typeof turn?.user !== "string" || typeof turn?.assistant !== "string") continue;
+      body = await api(conversationPath("/conversation"));
+    } catch (error) {
+      if (!signal.aborted && ![401, 404].includes(error.status)) {
+        status.textContent = "The previous conversation could not be loaded.";
+      }
+      return;
+    }
+    if (signal.aborted) return;
+    const {confirmation, entries, turns} = body;
+    // A fresh device replays the account's ordered rounds; a returning tab keeps its richer
+    // local transcript (full tables, live chart links) and only fills the gaps below.
+    if (!resumed && !transcript.length && Array.isArray(entries) && entries.length) {
+      for (const entry of entries) {
+        if (entry?.kind === "qa" && typeof entry.user === "string" && typeof entry.assistant === "string") {
+          transcript.push(restoredRound(entry));
+        }
+      }
+    } else if (!transcript.length && Array.isArray(turns) && turns.length) {
+      for (const turn of turns) {
+        if (typeof turn?.user === "string" && typeof turn?.assistant === "string") {
           transcript.push({text: turn.user, heading: "Earlier reply (summary)", reply: turn.assistant,
             results: [], restored: true});
         }
-        if (transcript.length) {
-          showTranscript();
-          saveConversation();
+      }
+    }
+    if (transcript.length && (!resumed || !messages.children.length)) showTranscript();
+    if (!signal.aborted) saveConversation();
+
+    const roundsRendered = Array.isArray(entries);
+    if (roundsRendered) {
+      const seen = new Set();
+      for (const entry of entries) {
+        if (signal.aborted) return;
+        if (entry.kind !== "task" && entry.kind !== "submission") continue;
+        if (entry.kind === "submission") seen.add(entry.submission_id);
+        const from = messages.children.length;
+        if (entry.kind === "task") await restoreTask(entry, entry.at, from);
+        else restoreReceipt(entry.submission_id,
+          transcript.find(item => item.confirmationId === entry.submission_id), entry.at, from);
+      }
+      // A receipt this browser submitted but that is no longer flagged unresolved on the
+      // server (accepted mid-flight) still needs one more check, as before.
+      for (const id of pendingSubmissionIds()) {
+        if (signal.aborted) return;
+        if (seen.has(id)) continue;
+        restoreReceipt(id, transcript.find(turn => turn.confirmationId === id), undefined,
+          messages.children.length);
+      }
+    } else {
+      // Older servers return only turns/jobs; fall back to the un-ordered task restore.
+      try {
+        const state = await api(conversationPath("/jobs"));
+        if (signal.aborted) return;
+        for (const job of [...(state.jobs || [])].reverse()) {
+          await restoreTask(job, job.created_at, messages.children.length);
         }
-      }
-      const awaiting = [...transcript].reverse().filter(item => item.awaitingConfirmation &&
-        !displayedSubmissions.has(item.confirmationId));
-      const turn = awaiting.find(item => item.confirmationId === confirmation?.id) || awaiting[0];
-      if (confirmation && !pendingSubmissionIds().includes(confirmation.id) &&
-          !displayedSubmissions.has(confirmation.id)) {
-        if (turn) {
-          turn.confirmationId = confirmation.id;
-          saveConversation();
+        const receiptIds = new Set([
+          ...(state.submissions || []).map(({submission_id}) => submission_id).reverse(),
+          ...pendingSubmissionIds(),
+        ]);
+        for (const id of receiptIds) {
+          restoreReceipt(id, transcript.find(turn => turn.confirmationId === id), undefined,
+            messages.children.length);
         }
-        confirm(confirmation, outcome => settleTurn(turn, outcome));
-      } else if (turn && !confirmation) {
-        settleTurn(turn, "This preview is no longer available. Ask again to prepare a new one.");
+      } catch (error) {
+        if (!signal.aborted) status.textContent = "Previous tasks could not be loaded.";
       }
-    } catch (error) {
-      if (!signal.aborted && ![401, 404].includes(error.status)) {
-        status.textContent = "The previous confirmation could not be loaded.";
+    }
+    restorePendingConfirmation(signal, confirmation);
+    if (!signal.aborted) stabilizeOrder();
+  }
+
+  function restorePendingConfirmation(signal, confirmation) {
+    const awaiting = [...transcript].reverse().filter(item => item.awaitingConfirmation &&
+      !displayedSubmissions.has(item.confirmationId));
+    const turn = awaiting.find(item => item.confirmationId === confirmation?.id) || awaiting[0];
+    if (confirmation && !pendingSubmissionIds().includes(confirmation.id) &&
+        !displayedSubmissions.has(confirmation.id)) {
+      if (turn) {
+        turn.confirmationId = confirmation.id;
+        saveConversation();
       }
+      confirm(confirmation, outcome => settleTurn(turn, outcome));
+    } else if (turn && !confirmation) {
+      settleTurn(turn, "This preview is no longer available. Ask again to prepare a new one.");
     }
   }
 
@@ -1812,10 +1929,9 @@
     document.querySelector("#chat").hidden = false;
     status.textContent = "";
     try {
-      await restoreTasks();
-      // The pending card and the kept rounds belong to the account, so ask for them even
-      // when this tab has no local conversation of its own (a second device or browser).
-      if (!current.aborted) await restoreConfirmation(current, resumed);
+      // Rounds, task cards and receipts are restored together, in the account's real order,
+      // so a reload or a second device does not drop every card to the bottom of the page.
+      await restoreHistory(resumed);
     } finally {
       if (!current.aborted) sendButton.disabled = false;
     }
@@ -1975,7 +2091,8 @@
     const conversation = conversationId;
     sendButton.disabled = true;
     question.value = "";
-    const turn = {text, heading: "The request ended before a response was received.", results: []};
+    const turn = {text, heading: "The request ended before a response was received.", results: [],
+      at: Date.now() / 1000};
     transcript.push(turn);
     if (transcript.length > transcriptLimit) transcript.shift();
     saveConversation();

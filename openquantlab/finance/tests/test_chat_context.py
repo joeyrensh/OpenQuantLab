@@ -14,7 +14,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from finance.dashreport import chat, gateway, guardrails, planner
-from finance.dashreport.chat_context import ConversationStore
+from finance.dashreport.chat_context import (
+    ConversationStore, CONTEXT_SCHEMA_VERSION, LLM_HISTORY_TURNS, MAX_HISTORY_TURNS,
+)
 from finance.mcp_service.operations import chart_views
 from finance.utility import app_config
 from finance.utility.app_config import get_positive_config_int
@@ -190,6 +192,17 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
             for invalid in (0, -1, True, 2.5):
                 with self.subTest(key=key, value=invalid), self.assertRaises(ValueError):
                     validator({key: invalid})
+
+    async def test_history_turn_setting_is_validated(self):
+        # Cross-device restore retention is an explicit config knob, kept separate from
+        # the planner's fixed prompt window and validated like every other limit.
+        settings = get_llm_feature_settings("mobile_chat")
+        self.assertEqual(chat.history_turn_limit(settings), 20)
+        self.assertEqual(chat.history_turn_limit({}), MAX_HISTORY_TURNS)
+        self.assertNotEqual(chat.history_turn_limit({}), LLM_HISTORY_TURNS)
+        for invalid in (0, -1, 101, True, 2.5):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                chat.history_turn_limit({"max_history_turns": invalid})
 
     def test_select_llm_tools_sanitizes_internal_and_sensitive_fields(self):
         mcp_tools = [
@@ -604,4 +617,64 @@ class ConversationContextTest(TestCase):
         self.assertEqual([m["role"] for m in next_round], ["system", "user", "assistant", "user"])
         self.assertIn("Completed tools: query_table", next_round[2]["content"])
         self.assertEqual(next_round[-1]["content"], "谢谢")
+
+    def test_history_window_is_independent_from_the_planner_prompt_window(self):
+        # Retaining more rounds for cross-device restore must never widen what the model
+        # is given: turns stay capped at the small planner window, the timeline at config.
+        state = self.conversations.get("history-owner", CONVERSATION, max_history_turns=4)
+        for index in range(10):
+            state.record_turn(f"问 {index}", f"答 {index}", at=1000.0 + index)
+        self.assertEqual(len(state.turns), LLM_HISTORY_TURNS)
+        self.assertEqual(len(state.timeline), 4)
+        self.assertEqual([entry["seq"] for entry in state.timeline], list(range(7, 11)))
+        # The two windows are independent: the model sees six, the restore timeline four.
+        self.assertEqual(state.turns[-1]["user"], "问 9")
+        self.assertEqual(state.timeline[0]["user"], "问 6")
+        self.assertTrue(all(entry["kind"] == "qa" for entry in state.timeline))
+
+    def test_display_references_store_only_re_request_arguments(self):
+        # A stored round keeps stable chart/table arguments and never an expiring
+        # view_url, figure, or row body, so a second device must re-request them.
+        state = self.conversations.get("refs-owner", CONVERSATION)
+        state.record_turn("看看", "好了", items=[
+            {"tool": "get_chart", "type": "chart", "view": "cn", "kind": "annual_return",
+             "run_id": "b" * 32, "view_url": "http://127.0.0.1:9/charts/" + "a" * 32,
+             "figure": {"huge": True}, "title": "回测"},
+            {"tool": "query_strategy_data", "type": "table",
+             "args": {"view": "cn", "query": {"view": "cn", "steps": []}, "limit": 10}},
+            {"note": "no tool or type"},
+        ])
+        items = state.timeline[-1]["items"]
+        self.assertEqual(len(items), 2)
+        chart = items[0]
+        self.assertEqual(chart["view"], "cn")
+        self.assertNotIn("view_url", chart)
+        self.assertNotIn("figure", chart)
+        self.assertEqual(items[1]["args"]["limit"], 10)
+
+    def test_serialize_roundtrip_keeps_timeline_and_bumps_schema(self):
+        state = self.conversations.get("roundtrip-owner", CONVERSATION)
+        state.record_turn("查油服", "已展示", at=1234.5,
+                          items=[{"tool": "query_table", "type": "table", "args": {"view": "cn"}}])
+        payload = ConversationStore._serialize(state)
+        self.assertEqual(payload["schema_version"], CONTEXT_SCHEMA_VERSION)
+        self.assertEqual(len(payload["turns"]), 1)
+        self.assertEqual(payload["timeline"][0]["items"][0]["tool"], "query_table")
+
+        restored = ConversationStore._deserialize(payload)
+        self.assertEqual(restored.timeline, state.timeline)
+        self.assertEqual(restored.event_seq, state.event_seq)
+        self.assertEqual(restored.last_event_at, 1234.5)
+
+    def test_v1_payload_without_timeline_replays_as_ordered_qa(self):
+        # An account row written before the timeline upgrade still restores, in order, as
+        # plain question-and-answer rounds, so no stored conversation is dropped on upgrade.
+        legacy = ConversationStore._deserialize({
+            "schema_version": 1,
+            "turns": [{"user": "一", "assistant": "1"}, {"user": "二", "assistant": "2"}],
+        })
+        self.assertEqual([entry["kind"] for entry in legacy.timeline], ["qa", "qa"])
+        self.assertEqual([entry["user"] for entry in legacy.timeline], ["一", "二"])
+        self.assertEqual([entry["seq"] for entry in legacy.timeline], [1, 2])
+        self.assertTrue(all(not entry["items"] for entry in legacy.timeline))
 

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 import json
 import logging
 import re
-from time import monotonic
+from time import monotonic, time
 from typing import Literal
 from uuid import uuid4
 
@@ -16,8 +16,46 @@ SESSION_IDLE_SECONDS = 30 * 60
 MAX_CONVERSATIONS = 256
 MAX_STOCK_LISTS = 6
 MAX_BACKTEST_RUNS = 6
-CONTEXT_SCHEMA_VERSION = 1
+# Rounds handed to the model. Deliberately separate from the retained-history window
+# below: widening what a second device can read back must not change what the planner
+# sees, so the LLM prompt still uses only the last few turns.
+LLM_HISTORY_TURNS = 6
+# Rounds retained on the server so the same account can restore its conversation, in
+# true order, from another device. Overridable by ``features.mobile_chat.max_history_turns``.
+MAX_HISTORY_TURNS = 20
+# Most chart/table render references attached to a single retained round, so a second
+# device can re-request them instead of carrying expiring payloads across machines.
+MAX_TIMELINE_ITEMS = 8
+# Hard ceiling on the ordered event list, independent of how many rounds are retained.
+MAX_TIMELINE_EVENTS = 80
+CONTEXT_SCHEMA_VERSION = 2
 LOG = logging.getLogger(__name__)
+
+# Keys copied verbatim into a stored chart/table re-request reference. A view_url, figure
+# or any row data never lands here: only the arguments needed to ask MCP again.
+_RENDER_KEYS = ("tool", "type", "title", "view", "kind", "run_id", "symbol", "days", "query", "args")
+
+
+def _render_items(items):
+    """Normalize one round's display references, keeping only re-request-safe fields."""
+    if not items:
+        return []
+    kept = []
+    for item in items[:MAX_TIMELINE_ITEMS]:
+        if not isinstance(item, dict):
+            continue
+        entry = {}
+        for key in _RENDER_KEYS:
+            value = item.get(key)
+            if value is None or isinstance(value, (str, int, float, bool)):
+                if isinstance(value, str):
+                    value = value[:160]
+                entry[key] = value
+            elif isinstance(value, (list, dict)):
+                entry[key] = value
+        if entry.get("tool") or entry.get("type"):
+            kept.append(entry)
+    return kept
 
 
 @dataclass(frozen=True)
@@ -118,19 +156,41 @@ class Conversation:
     industry_catalogs: dict[tuple[str, str], dict] = field(default_factory=dict)
     listed_group_ids: tuple[str, ...] = ()
     turns: list[dict[str, str]] = field(default_factory=list)
+    # Ordered display history, kept separate from ``turns`` so the planner prompt and the
+    # ``turns`` API contract never change. Each entry is a compact, wall-clock-stamped
+    # reference (text plus render recipes) that a second device can replay in real order.
+    timeline: list[dict] = field(default_factory=list)
+    last_event_at: float = 0.0
+    event_seq: int = 0
     # The account's pending preview card, in Pending.as_state() form. Keeping it here is
     # what lets a preview survive a Dash restart and be confirmed from another device.
     confirmation: dict | None = None
     last_activity: float = field(default_factory=monotonic)
     max_stock_lists: int = MAX_STOCK_LISTS
+    history_turns: int = MAX_HISTORY_TURNS
 
-    def record_turn(self, user_text: str, assistant_summary: str, *, max_turns: int = 6):
-        self.turns.append({
-            "user": str(user_text or "")[:1500],
-            "assistant": str(assistant_summary or "Completed.")[:600],
-        })
+    def record_turn(self, user_text: str, assistant_summary: str, *, max_turns: int = LLM_HISTORY_TURNS,
+                    at: float | None = None, items: list[dict] | None = None):
+        user = str(user_text or "")[:1500]
+        assistant = str(assistant_summary or "Completed.")[:600]
+        self.turns.append({"user": user, "assistant": assistant})
+        # The model only reads the last few turns; a wider window is trimmed away. The
+        # ordered timeline keeps its own, larger, configured window for cross-device
+        # restore, so widening the latter can never change what the planner is given.
         if len(self.turns) > max_turns:
             self.turns = self.turns[-max_turns:]
+        stamp = at if at is not None else time()
+        self.event_seq += 1
+        self.timeline.append({"seq": self.event_seq, "at": stamp, "kind": "qa",
+                              "user": user, "assistant": assistant,
+                              "items": _render_items(items)})
+        self.last_event_at = stamp
+        self._trim_timeline()
+
+    def _trim_timeline(self):
+        limit = min(max(1, int(self.history_turns)), MAX_TIMELINE_EVENTS)
+        if len(self.timeline) > limit:
+            del self.timeline[:len(self.timeline) - limit]
 
     def artifacts(self):
         group_map = {artifact_id: idx for idx, artifact_id in enumerate(self.listed_group_ids, 1)}
@@ -405,7 +465,10 @@ class ConversationStore:
                 for key, value in state.industry_catalogs.items()
             ],
             "listed_group_ids": state.listed_group_ids,
-            "turns": state.turns[-6:],
+            "turns": state.turns[-LLM_HISTORY_TURNS:],
+            "timeline": state.timeline,
+            "last_event_at": state.last_event_at,
+            "event_seq": state.event_seq,
             "confirmation": state.confirmation,
         }
 
@@ -415,7 +478,7 @@ class ConversationStore:
             if not isinstance(payload, dict):
                 raise ValueError("Conversation payload must be an object.")
             version = payload.get("schema_version", 0)
-            if version not in (0, CONTEXT_SCHEMA_VERSION):
+            if version not in (0, 1, CONTEXT_SCHEMA_VERSION):
                 raise ValueError(f"Unsupported context schema version: {version!r}")
             clarification = payload.get("clarification")
             serialized_sets = payload.get("instrument_sets") or (
@@ -446,6 +509,22 @@ class ConversationStore:
                 )
                 for key, item in payload.get("backtest_runs", {}).items()
             }
+            turns = [
+                {"user": str(t["user"])[:1500], "assistant": str(t["assistant"])[:600]}
+                for t in payload.get("turns", [])
+                if isinstance(t, dict) and isinstance(t.get("user"), str) and isinstance(t.get("assistant"), str)
+            ][-LLM_HISTORY_TURNS:]
+            # A v1 payload predates the ordered display history, so rebuild a plain
+            # question-and-answer timeline from its retained turns; a v2 payload carries the
+            # real, timestamped events. Either way the planner window above stays the same.
+            timeline = [entry for entry in payload.get("timeline", []) if isinstance(entry, dict)]
+            last_event_at = payload.get("last_event_at") or 0.0
+            event_seq = max([int(entry.get("seq", 0)) for entry in timeline], default=0)
+            if not timeline:
+                event_seq = len(turns)
+                last_event_at = 0.0
+                timeline = [{"seq": index, "at": 0.0, "kind": "qa", **turn, "items": []}
+                            for index, turn in enumerate(turns, 1)]
             return Conversation(
                 clarification=Clarification(**clarification) if clarification else None,
                 results=results,
@@ -459,11 +538,10 @@ class ConversationStore:
                     for item in payload.get("industry_catalogs", [])
                 },
                 listed_group_ids=tuple(payload.get("listed_group_ids", ())),
-                turns=[
-                    {"user": str(t["user"])[:1500], "assistant": str(t["assistant"])[:600]}
-                    for t in payload.get("turns", [])
-                    if isinstance(t, dict) and isinstance(t.get("user"), str) and isinstance(t.get("assistant"), str)
-                ][-6:],
+                turns=turns,
+                timeline=timeline,
+                last_event_at=float(last_event_at),
+                event_seq=event_seq,
                 confirmation=(
                     payload["confirmation"] if isinstance(payload.get("confirmation"), dict) else None
                 ),
@@ -473,7 +551,8 @@ class ConversationStore:
             return Conversation()
 
     def get(self, owner, conversation_id, *, max_stock_lists=None,
-            session_idle_seconds=SESSION_IDLE_SECONDS, max_conversations=MAX_CONVERSATIONS):
+            session_idle_seconds=SESSION_IDLE_SECONDS, max_conversations=MAX_CONVERSATIONS,
+            max_history_turns=MAX_HISTORY_TURNS):
         now = monotonic()
         key = (owner, conversation_id)
         stock_list_limit = self.max_stock_lists if max_stock_lists is None else max_stock_lists
@@ -486,6 +565,7 @@ class ConversationStore:
                     del self.conversations[existing_key]
             state = self.conversations.pop(key, None) or Conversation()
         state.max_stock_lists = stock_list_limit
+        state.history_turns = max_history_turns
         for result_id, result in tuple(state.results.items()):
             if result.observed_at <= now - session_idle_seconds:
                 del state.results[result_id]
