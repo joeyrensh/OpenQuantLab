@@ -151,12 +151,15 @@ class BacktraderExec:
             "_startup_cash_multiplier": startup_cash_multiplier,
         }
 
-    def run_strategy(self, *, on_progress=None, return_feeds=False):
+    def run_strategy(self, *, on_progress=None, return_feeds=False, start_date=None):
         """运行 backtrader 策略并返回 pnl, cash, total_value 。同时覆盖缓存文件。
 
         return_feeds=True 时额外返回喂给引擎的逐 symbol 历史帧（List[pd.DataFrame]），
         供调用方（聊天回测）据此重建图表 K 线，省去第二次整段读盘。默认 False 时
         主策略行为与返回结构完全不变。
+        start_date 可选（'YYYY-MM-DD' 或 'YYYYMMDD'）：回测窗口的起始日，数据与引擎
+        都从该日开始（省略则沿用历史默认起点）。作为调度/回测的通用区间参数，不在
+        此硬编码任何业务语义。
         """
         # 1. 变量命名修复：避免使用 list 关键字，改用 data_feeds
         data_feeds = []
@@ -192,13 +195,13 @@ class BacktraderExec:
             ticker_info = TickerInfo(self.trade_date, self.market)
             if not self.test:
                 if self.market in ("cn", "us"):
-                    data_feeds = ticker_info.get_backtrader_data_feed()
+                    data_feeds = ticker_info.get_backtrader_data_feed(start_date=start_date)
                 elif self.market == "cnetf":
-                    data_feeds = ticker_info.get_etf_backtrader_data_feed()
+                    data_feeds = ticker_info.get_etf_backtrader_data_feed(start_date=start_date)
                 elif self.market == "us_special":
-                    data_feeds = ticker_info.get_special_us_backtrader_data_feed()
+                    data_feeds = ticker_info.get_special_us_backtrader_data_feed(start_date=start_date)
                 elif self.market in ("cn_dynamic", "us_dynamic"):
-                    data_feeds = ticker_info.get_dynamic_backtrader_data_feed()
+                    data_feeds = ticker_info.get_dynamic_backtrader_data_feed(start_date=start_date)
             else:
                 if self.market in ("cn_backtest", "us_backtest"):
                     def report_history(completed, total):
@@ -207,6 +210,7 @@ class BacktraderExec:
                     data_feeds = ticker_info.get_backtrader_data_feed_testonly(
                         stocklist=self.stocklist,
                         on_file_read=report_history if on_progress else None,
+                        start_date=start_date,
                     )
                     if on_progress:
                         on_progress(
@@ -234,17 +238,24 @@ class BacktraderExec:
             cerebro.broker.setcash(total_cash_needed)
 
             # Use the same start date for the feeds and the progress denominator.
-            start_date = datetime(2025, 1, 1)
+            feed_fromdate = datetime(2025, 1, 1)
+            if start_date:
+                try:
+                    feed_fromdate = datetime.strptime(
+                        str(start_date).replace("-", ""), "%Y%m%d"
+                    )
+                except ValueError:
+                    raise ValueError(f"Invalid start_date: {start_date!r}") from None
             sessions = set() if on_progress and self.test else None
             for h in data_feeds:
                 if sessions is not None:
                     # Only the last bar of each test feed is synthetic.
                     actual = h["datetime"].iloc[:-1]
-                    sessions.update(actual[actual >= start_date].dt.date)
+                    sessions.update(actual[actual >= feed_fromdate].dt.date)
                 data = BTPandasDataExt(
                     dataname=h,
                     name=h["symbol"][0],
-                    fromdate=start_date,
+                    fromdate=feed_fromdate,
                     datetime=-1,
                     timeframe=bt.TimeFrame.Days,
                 )

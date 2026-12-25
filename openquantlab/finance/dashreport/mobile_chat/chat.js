@@ -1147,7 +1147,7 @@
         const format = value => typeof value === "number" ? money.format(value) : "—";
         const pct = typeof data.return_pct === "number" ? `${data.return_pct.toFixed(2)}%` : "—";
         table(summary, ["Backtest metric", "Result"], [
-          ["Symbols", data.symbols.join(", ")], ["Backtest date", data.date],
+          ["Symbols", data.symbols.join(", ")], ["Backtest date", data.start_date ? `${data.start_date} → ${data.date}` : data.date],
           ["Return", pct], ["Ending portfolio value", format(data.total_value)], ["Ending cash", format(data.cash)]
         ]);
         if (isFinal) details(summary, "Backtest details", data);
@@ -1580,7 +1580,7 @@
         ["Market", preview.market === "us" ? "US" : "A-shares"],
         ["Symbols", preview.symbols.join(", ")],
         ...(preview.industry_source ? [["Instruments", preview.symbols.length]] : []),
-        ["Date", preview.trade_date],
+        ["Date", preview.start_date ? `${preview.start_date} → ${preview.trade_date}` : preview.trade_date],
       ]);
       const symbolsRow = [...grid.querySelectorAll("tbody tr")]
         .find(row => row.cells[0]?.textContent === "Symbols");

@@ -470,12 +470,18 @@ def submit_backtest(market: Literal["cn", "us"] | None = None,
                     artifact_id: str | None = None,
                     prefix_count: Annotated[int, Field(ge=1, le=100)] | None = None,
                     trade_date: str | None = None,
+                    start_date: str | None = None,
                     parameter_overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """Start a stock backtest and return a run_id.
 
     Either supply explicit market + symbols=[...], or supply artifact_id from conversation artifacts
     (optional prefix_count takes the first N instruments from that saved list in order).
-    Omit trade_date to use the latest locally available price date for that market.
+    Date range: trade_date is the END date (omit to use the latest locally available
+    price date); start_date is the optional FIRST date of the window (ISO YYYY-MM-DD).
+    To backtest "from 2026-01-01" pass start_date='2026-01-01' and leave trade_date as
+    the latest date; to end earlier pass trade_date. Omit start_date for all history.
+    start_date must not be after trade_date. Do NOT put start_date in parameter_overrides
+    or update_settings — it is a submit_backtest argument, not a config field.
     Supply full symbols, company or ETF names as written by the user, or bare
     six-digit CN codes. Names and bare codes are matched against the latest
     market data. If several instruments match, ask the user to choose a full symbol.
@@ -497,6 +503,13 @@ def submit_backtest(market: Literal["cn", "us"] | None = None,
             raise ValueError(f"No local price history is available for the {market.upper()} market.")
         trade_date = available_date.isoformat()
     date_string = date.fromisoformat(trade_date).strftime("%Y%m%d")
+    if start_date is not None:
+        try:
+            start_string = date.fromisoformat(start_date).strftime("%Y%m%d")
+        except ValueError:
+            raise ValueError("start_date must be a valid ISO date (YYYY-MM-DD)") from None
+        if start_string > date_string:
+            raise ValueError("start_date must not be after trade_date")
     normalized = FileInfo.resolve_backtest_symbols(market, symbols)
     with LOCK:
         if not JOBS.slots["cron"].acquire(blocking=False):
@@ -508,12 +521,15 @@ def submit_backtest(market: Literal["cn", "us"] | None = None,
         # Dash page uses, so the ceiling cannot be widened by choosing an entry point.
         run_id = start_backtest_task(
             normalized, date_string, market, configuration=configuration, account=identity.owner,
+            start_date=start_date,
         )
         if run_id is None:
             return {"status": "busy"}
         (OWNER_DIR / run_id).write_text(identity.owner, encoding="utf-8")
     result = {"status": "running", "run_id": run_id, "market": market, "symbols": normalized,
               "trade_date": trade_date}
+    if start_date is not None:
+        result["start_date"] = start_date
     if configuration:
         result.update(
             parameter_overrides=configuration["parameter_overrides"],
@@ -544,6 +560,8 @@ def get_backtest(run_id: str, section: Literal["summary", "trades", "positions",
                    "market": result["market"], "date": result["date"],
                    "cash": ops.scalar(result["c"]), "total_value": ops.scalar(result["tv"]),
                    "return_pct": ops.scalar(result["returns"]), "charts": ["annual_return", "kline"]}
+        if result.get("start_date"):
+            summary["start_date"] = result["start_date"]
         if "parameter_overrides" in result:
             summary.update(
                 parameter_overrides=result["parameter_overrides"],

@@ -116,13 +116,28 @@ def sort_symbols_by_sector_pe(symbol_list, market, date_str):
 
 
 # ---------- 耗时任务函数 ----------
-def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None):
+def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None, start_date=None):
     """Build the backtest result in the short-lived worker."""
+    # A natural-language end date may land on a weekend/holiday (e.g. 2026-10-01)
+    # where no bar exists, which would make every symbol ineligible. Snap it to the
+    # latest real trading session on or before it. This covers chat + web backtests;
+    # the scheduled main strategy uses run_strategy directly and is unaffected.
+    try:
+        requested = datetime.strptime(str(date_str).replace("-", ""), "%Y%m%d").date()
+        floored = ToolKit.floor_trade_date(market, requested)
+        if floored != requested:
+            date_str = floored.strftime("%Y%m%d")
+            if on_progress:
+                on_progress(f"End date snapped to last trading session {date_str}")
+    except Exception:
+        pass
     stock_list = sort_symbols_by_sector_pe(stock_list, market, date_str)
     if on_progress:
-        on_progress(f"Backtest universe · {len(set(stock_list))} symbols · cutoff {date_str}")
+        window = f" · from {start_date}" if start_date else ""
+        on_progress(f"Backtest universe · {len(set(stock_list))} symbols · cutoff {date_str}{window}")
     pnl, c, tv, hist_data = run_bt(
         stock_list, date_str, market, on_progress=on_progress, log_dir=log_dir,
+        start_date=start_date,
     )
     snapshot = read_backtest_snapshot(stock_list, date_str, market)
     tr, pos_detail_df = load_logs(stock_list, date_str, market, log_dir=log_dir, snapshot=snapshot)
@@ -175,14 +190,15 @@ def run_bt_task(stock_list, date_str, market, *, on_progress=None, log_dir=None)
         "returns": returns,
         "market": market,
         "date": date_str,
+        "start_date": start_date,
     }
 
 
 # ---------- 原有业务函数（保持不变）----------
-def run_bt(stocks, dt, m, *, on_progress=None, log_dir=None):
+def run_bt(stocks, dt, m, *, on_progress=None, log_dir=None, start_date=None):
     return BacktraderExec(
         f"{m}_backtest", dt, test=True, stocklist=stocks, log_dir=log_dir,
-    ).run_strategy(on_progress=on_progress, return_feeds=True)
+    ).run_strategy(on_progress=on_progress, return_feeds=True, start_date=start_date)
 
 
 def load_logs(stocks, dt, m, *, log_dir=None, snapshot=None):

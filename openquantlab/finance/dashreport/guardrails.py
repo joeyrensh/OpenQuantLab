@@ -16,6 +16,7 @@ from finance.dashreport.planner import (
     query_field_catalog, resolve_analysis_list, setting_changes, validate_context_list_query,
 )
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo
+from finance.utility.toolkit import ToolKit
 from finance.utility.strategy_query import (
     ANALYSIS_SCOPE_PAGE_SIZE, StrategyQuery, analysis_scope_symbols, validate_analysis_scope_query,
     validate_query_fields,
@@ -406,7 +407,22 @@ async def prepare_write_preview(
             trade_date = date.fromisoformat(trade_date).isoformat()
         except (TypeError, ValueError):
             raise HTTPException(422, "Use YYYY-MM-DD for the backtest date.") from None
+        # Snap a weekend/holiday end date to the latest real trading session so the
+        # confirmation card and the run agree on a date that actually has a bar.
+        floored = ToolKit.floor_trade_date(market, date.fromisoformat(trade_date))
+        if floored != date.fromisoformat(trade_date):
+            trade_date = floored.isoformat()
+        start_date = arguments.get("start_date")
+        if start_date:
+            try:
+                start_date = date.fromisoformat(start_date).isoformat()
+            except (TypeError, ValueError):
+                raise HTTPException(422, "Use YYYY-MM-DD for the backtest start date.") from None
+            if start_date > trade_date:
+                raise HTTPException(422, "start_date must not be after the backtest end date.")
         resolved = {"market": market, "symbols": symbols, "trade_date": trade_date}
+        if start_date:
+            resolved["start_date"] = start_date
         overrides = arguments.get("parameter_overrides")
         if overrides is not None:
             if not isinstance(overrides, dict):

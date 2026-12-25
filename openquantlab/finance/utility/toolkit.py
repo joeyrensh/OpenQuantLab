@@ -106,6 +106,18 @@ class ToolKit:
             raise ValueError(f"The {market.upper()} holiday calendar has insufficient history for this offset.")
         return sessions
 
+    @staticmethod
+    def floor_trade_date(market: str, day: date) -> date:
+        """Latest trading session on or before ``day`` (snaps weekends/holidays).
+
+        Falls back to ``day`` unchanged if the holiday calendar can't cover it, so
+        callers never fail just because a calendar lookup is unavailable.
+        """
+        try:
+            return ToolKit.get_recent_trade_dates(market, day, 1)[0]
+        except Exception:
+            return day
+
     """ 获取美股最新交易日期 """
 
     @staticmethod

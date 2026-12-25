@@ -142,7 +142,7 @@ features:
     max_conversations: 256
     # Most recent instrument lists retained per tab (1–100).
     max_stock_lists: 8
-    max_history_turns: 20
+    max_history_turns: 10
     timeout_seconds: 35
     max_output_tokens: 20000
     sdk_max_retries: 0

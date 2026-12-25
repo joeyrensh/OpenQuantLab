@@ -343,19 +343,41 @@ class TickerInfo:
                 "date": str,
             }
 
+            date_threshold_str = datetime.datetime.strptime(
+                self.date_threshold, "%Y%m%d"
+            ).strftime("%Y-%m-%d")
+            cutoff = getattr(self, "clean_trade_date", "")
+            cutoff_str = (
+                f"{cutoff[:4]}-{cutoff[4:6]}-{cutoff[6:8]}" if len(cutoff) == 8 else ""
+            )
+            needed_cols = list(column_dtypes.keys())
+
+            # 仅读取所需列并按“真实日期窗口”分块过滤：胖归档文件只保留
+            # [date_threshold, trade_date] 区间内的行，避免整表（含 name 文本列）
+            # 落入内存。分块读取顺序与整表一致，故 keep="first" 去重结果不变。
             dfs = []
             for file in self.files:
-                df = pd.read_csv(file)
+                header = pd.read_csv(file, nrows=0).columns.tolist()
+                usecols = [c for c in needed_cols if c in header]
+                read_dtype = {c: column_dtypes[c] for c in usecols}
+                for chunk in pd.read_csv(
+                    file, usecols=usecols, dtype=read_dtype,
+                    chunksize=_HISTORY_READ_CHUNK,
+                ):
+                    if "total_value" not in chunk.columns:
+                        chunk["total_value"] = 0.0
+                    day = chunk["date"].astype(str)
+                    keep = day >= date_threshold_str
+                    if cutoff_str:
+                        keep &= day <= cutoff_str
+                    chunk = chunk[keep]
+                    if not chunk.empty:
+                        dfs.append(chunk)
 
-                # 检查并添加 total_value 列（如果不存在）
-                if "total_value" not in df.columns:
-                    df["total_value"] = 0.0
-
-                # 选择我们需要的列并转换数据类型
-                df = df[list(column_dtypes.keys())].astype(column_dtypes)
-                dfs.append(df)
-
-            df_all = pd.concat(dfs, ignore_index=True)
+            if dfs:
+                df_all = pd.concat(dfs, ignore_index=True)
+            else:
+                df_all = pd.DataFrame(columns=needed_cols)
             df_all.drop_duplicates(
                 subset=["symbol", "date"], keep="first", inplace=True
             )
@@ -363,25 +385,17 @@ class TickerInfo:
                 df_all["date"], errors="coerce", format="%Y-%m-%d"
             )
 
-            # 将 datetime 对象转换回字符串格式 (YYYYMMDD)
-            date_threshold_str = datetime.datetime.strptime(
-                self.date_threshold, "%Y%m%d"
-            ).strftime("%Y-%m-%d")
-
             # 使用相同格式的字符串进行筛选（并按真实截止日上界，防止胖归档把“最新日”顶到未来）
             recent_mask = df_all["date"] >= date_threshold_str
-            cutoff = getattr(self, "clean_trade_date", "")
-            if len(cutoff) == 8:
-                recent_mask &= df_all["date"] <= pd.Timestamp(
-                    f"{cutoff[:4]}-{cutoff[4:6]}-{cutoff[6:8]}"
-                )
+            if cutoff_str:
+                recent_mask &= df_all["date"] <= pd.Timestamp(cutoff_str)
             df_recent = df_all[recent_mask]
             # 去重并返回
             df_o = pd.read_csv(self.file_industry, usecols=[i for i in range(1, 3)])
             valid_symbols = df_o["symbol"].unique()
             df_recent = df_recent[df_recent["symbol"].isin(valid_symbols)]
 
-            dfs, df_all, df = None, None, None
+            dfs, df_all = None, None
             gc.collect()
 
         tickers = []
@@ -719,10 +733,10 @@ class TickerInfo:
     将历史数据按照backtrader datafeed格式重构
     """
 
-    def get_backtrader_data_feed(self):
+    def get_backtrader_data_feed(self, start_date=None):
         tickers = self.get_stock_list()
         # 切换不复权数据源
-        his_data = self.get_history_data_fqt(target_symbols=tickers)
+        his_data = self.get_history_data_fqt(target_symbols=tickers, start_date=start_date)
         return self.format_backtrader_feed(
             df_raw=his_data,
             target_tickers=tickers,
@@ -839,10 +853,10 @@ class TickerInfo:
 
         return list_results
 
-    def get_backtrader_data_feed_testonly(self, stocklist, *, on_file_read=None):
+    def get_backtrader_data_feed_testonly(self, stocklist, *, on_file_read=None, start_date=None):
         tickers = stocklist
         # 切换不复权数据源
-        his_data = self.get_history_data_fqt(target_symbols=tickers, on_file_read=on_file_read)
+        his_data = self.get_history_data_fqt(target_symbols=tickers, on_file_read=on_file_read, start_date=start_date)
         return self.format_backtrader_feed(
             df_raw=his_data,
             target_tickers=tickers,
@@ -908,10 +922,10 @@ class TickerInfo:
 
         return list(set(etf_top))
 
-    def get_etf_backtrader_data_feed(self):
+    def get_etf_backtrader_data_feed(self, start_date=None):
         tickers = self.get_etf_list()
         # 切换不复权数据源
-        his_data = self.get_history_data_fqt(target_symbols=tickers)
+        his_data = self.get_history_data_fqt(target_symbols=tickers, start_date=start_date)
         return self.format_backtrader_feed(
             df_raw=his_data,
             target_tickers=tickers,
@@ -1005,13 +1019,13 @@ class TickerInfo:
         gc.collect()
         return stock_list
 
-    def get_special_us_backtrader_data_feed(self):
+    def get_special_us_backtrader_data_feed(self, start_date=None):
         tickers = self.get_stock_list()
         tickers_clean = [
             t for t in tickers if isinstance(t, str) and t != "nan" and t != ""
         ]
         # 切换不复权数据源
-        his_data = self.get_history_data_fqt(target_symbols=tickers_clean)
+        his_data = self.get_history_data_fqt(target_symbols=tickers_clean, start_date=start_date)
         return self.format_backtrader_feed(
             df_raw=his_data,
             target_tickers=tickers_clean,
@@ -1044,13 +1058,13 @@ class TickerInfo:
         gc.collect()
         return stock_list
 
-    def get_dynamic_backtrader_data_feed(self):
+    def get_dynamic_backtrader_data_feed(self, start_date=None):
         tickers = self.get_dynamic_stock_list()
         tickers_clean = [
             t for t in tickers if isinstance(t, str) and t != "nan" and t != ""
         ]
         # 切换不复权数据源
-        his_data = self.get_history_data_fqt(target_symbols=tickers_clean)
+        his_data = self.get_history_data_fqt(target_symbols=tickers_clean, start_date=start_date)
         return self.format_backtrader_feed(
             df_raw=his_data,
             target_tickers=tickers_clean,

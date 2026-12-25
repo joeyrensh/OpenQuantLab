@@ -160,7 +160,8 @@ def _request_tab_id(task):
 
 
 def start_backtest_task(
-    stocks, date, market, *, configuration=None, previous_task_id=None, tab_id=None, account=None
+    stocks, date, market, *, configuration=None, previous_task_id=None, tab_id=None, account=None,
+    start_date=None,
 ):
     """Reserve a run for the owning account, then for the global worker pool.
 
@@ -168,8 +169,11 @@ def start_backtest_task(
     account's AI analysis jobs and cannot be widened by opening another browser,
     device or tab. ``tab_id`` only keeps a single tab from losing track of its own
     run, and ``global_backtest_concurrency`` protects the server itself.
+    ``start_date`` (optional ISO date) bounds the backtest window's first bar;
+    ``date`` remains the end date. Omit ``start_date`` for the full available range.
     """
-    request = {"arguments": [stocks, date, market], "configuration": configuration, "tab_id": tab_id}
+    request = {"arguments": [stocks, date, market], "configuration": configuration,
+               "tab_id": tab_id, "start_date": start_date}
     payload = json.dumps(request, allow_nan=False)
     limits = get_task_limits()
     _prepare_storage()
@@ -357,6 +361,7 @@ def _run_worker(task_id):
         # Earlier requests store just the original positional arguments.
         configuration = request.get("configuration") if isinstance(request, dict) else None
         arguments = request["arguments"] if isinstance(request, dict) else request
+        start_date = request.get("start_date") if isinstance(request, dict) else None
         log_dir = backtest_log_dir(task_id)
         log_dir.mkdir(mode=0o700, exist_ok=True)
         scope = nullcontext()
@@ -368,7 +373,8 @@ def _run_worker(task_id):
         with scope:
             from finance.dashreport.pages.backtest_page import run_bt_task
 
-            outcome = run_bt_task(*arguments, on_progress=report_progress, log_dir=log_dir)
+            outcome = run_bt_task(*arguments, on_progress=report_progress, log_dir=log_dir,
+                                  start_date=start_date)
         if configuration:
             outcome.update(
                 parameter_overrides=configuration["parameter_overrides"],
