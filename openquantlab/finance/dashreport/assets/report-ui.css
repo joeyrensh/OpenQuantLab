@@ -23,7 +23,7 @@
      so the same rule tracks the 550px --dash-table-text-size flip and keeps ~N rows on
      wide and narrow. TUNE these two factors against a rendered row if visual density shifts. */
   --dash-table-visible-rows: 10;
-  --dash-table-row-h: calc(var(--dash-table-text-size) * 2.6);
+  --dash-table-row-h: calc(var(--dash-table-text-size) * 3);
   --dash-table-header-h: calc(var(--dash-table-text-size) + 35px);
 }
 
