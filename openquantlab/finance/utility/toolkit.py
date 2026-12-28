@@ -965,7 +965,8 @@ class ToolKit:
         # ===== 稳定性（保持不变） =====
         df["win_rate_score"] = rank_score(df[c["win_rate"]], mid=0.5)
         df["avg_trans_score"] = rank_score(df[c["avg_trans"]], higher_is_better=False)
-        df["sortino_score"] = rank_score(df[c["sortino"]], mid=0.5)
+        # Sortino 现采用教科书下行偏差口径，0 = 与目标持平的中性点，故分侧阈值用 mid=0。
+        df["sortino_score"] = rank_score(df[c["sortino"]], mid=0)
         df["maxdd_score"] = rank_score(df[c["max_dd"]])
         df["stability_score"] = (
             sw["stability"]["win_rate"] * df["win_rate_score"]

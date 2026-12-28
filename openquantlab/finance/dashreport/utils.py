@@ -977,7 +977,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             )
         )
 
-    mobile_pinned_column = TABLE_PINNED_COLUMNS.get(table_name)
+    mobile_pinned_column = TABLE_PINNED_COLUMNS.get(table_name)  
 
     table_id = {
         "type": "auto-table",

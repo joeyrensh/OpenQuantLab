@@ -1051,24 +1051,28 @@ class GlobalStrategy(bt.Strategy):
         mean_ret = np.mean(excess_ret)
         std_ret = np.std(excess_ret, ddof=1)
 
+        # 日收益离散度下限：低于此值说明收益近乎恒定，np.std 只剩浮点舍入噪声(~1e-19)，
+        # 直接当分母会让比率爆炸到 ±1e16（货基/短债 ETF 常见，见生产 ETF511990）。该下限
+        # 介于浮点噪声与任何真实日波动(现金 ETF≈3e-5, 股票≈1e-2)之间，正常标的逐位不变。
+        min_vol = 1e-6
+
         # ---------- 夏普比率 ----------
-        if std_ret > 0:
+        if std_ret > min_vol:
             sharpe = np.sqrt(self.p.annual_period) * mean_ret / std_ret
             self.sharpe_ratios[symbol] = sharpe
         else:
             self.sharpe_ratios[symbol] = 0
 
-        # ---------- 索提诺比率 ----------
-        downside_returns = excess_ret[excess_ret < 0]
-        if len(downside_returns) > 5:
-            downside_std = np.std(downside_returns, ddof=1)
-            if downside_std > 0:
-                sortino = np.sqrt(self.p.annual_period) * mean_ret / downside_std
-                self.sortino_ratios[symbol] = sortino
-            else:
-                self.sortino_ratios[symbol] = 0
+        # ---------- 索提诺比率（教科书下行偏差） ----------
+        # 分母改为全样本相对 0 的下行均方根 sqrt(mean(min(excess,0)^2))：衡量"平均每次向下
+        # 偏离多少"，而非旧实现的"负收益子集之间的离散度"。后者在收益近乎恒定时会塌成浮点
+        # 噪声导致爆炸；前者在同样场景下等于典型跌幅，比值有界。
+        downside_dev = np.sqrt(np.mean(np.minimum(excess_ret, 0.0) ** 2))
+        if downside_dev > min_vol:
+            sortino = np.sqrt(self.p.annual_period) * mean_ret / downside_dev
+            self.sortino_ratios[symbol] = sortino
         else:
-            # 没有足够下行波动，用夏普比率代替
+            # 窗口内无有效下行：沿用原有"用夏普比率兜底"，避免 inf / 无意义巨值
             self.sortino_ratios[symbol] = self.sharpe_ratios[symbol]
 
         # ---------- 最大回撤 ----------
