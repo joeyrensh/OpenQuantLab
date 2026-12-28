@@ -13,6 +13,7 @@ follows the conversation, which is the caller's responsibility.
 """
 
 from finance.utility.app_config import get_feature_str
+from finance.utility.strategy_query import PERCENT_RATIO_FIELDS
 
 # Resolved once at import, matching how the other ``get_feature_int`` limits in the
 # gateway are read. A change to the yaml takes effect on a Dash restart.
@@ -40,39 +41,13 @@ _STAGE = {
     },
 }
 
-# Short, human-friendly verb for each MCP tool. The actual call arguments are ALWAYS
-# appended in parentheses by describe_tools, so no detail (params, symbols, dates…) is
-# ever dropped -- only the wrapper text is localized by status_language. Unmapped tools
-# fall back to the raw tool name (still with its arguments shown).
-_TOOL = {
-    "en": {
-        "query_table": "Reading table data",
-        "get_holdings": "Loading holdings",
-        "get_chart": "Preparing chart",
-        "get_performance": "Computing performance",
-        "search_instruments": "Searching instruments",
-        "get_stock_price": "Fetching quotes",
-        "submit_backtest": "Running backtest",
-        "run_strategy_backtest": "Running backtest",
-        "get_scheduled_strategy_status": "Checking scheduled run",
-        "get_cron_logs": "Reading scheduled logs",
-        "list_cron_tasks": "Listing scheduled tasks",
-        "run_cron_task": "Triggering scheduled task",
-    },
-    "zh": {
-        "query_table": "读取表格数据",
-        "get_holdings": "读取持仓",
-        "get_chart": "准备图表",
-        "get_performance": "计算绩效",
-        "search_instruments": "检索标的",
-        "get_stock_price": "获取报价",
-        "submit_backtest": "运行回测",
-        "run_strategy_backtest": "运行回测",
-        "get_scheduled_strategy_status": "查看定时任务",
-        "get_cron_logs": "查看定时日志",
-        "list_cron_tasks": "列出定时任务",
-        "run_cron_task": "触发定时任务",
-    },
+# Tool-call summaries are rendered from the model's REAL arguments -- no friendly-name
+# table (nothing hidden, minimal hardcoding). The only lookup is the comparison-operator
+# symbols, which are language-neutral; percent/ratio fields reuse PERCENT_RATIO_FIELDS so
+# a threshold prints the way the model wrote it (e.g. "MAX DD≤-8%").
+_OPERATORS = {
+    "eq": "=", "ne": "≠", "gt": ">", "gte": "≥", "lt": "<", "lte": "≤",
+    "contains": "~", "not_contains": "!~", "in": "∈",
 }
 
 
@@ -150,46 +125,91 @@ def stage(key, lang=None, **fmt):
     return _STAGE[resolve(lang)][key].format(**fmt)
 
 
-def tool_label(name, lang=None):
-    """Short friendly verb for a tool, falling back to the raw tool name."""
-    return _TOOL[resolve(lang)].get(name, name)
+def _fmt_value(field, value):
+    """Render one argument value faithfully but compactly."""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, dict):
+        if "amount" in value:  # RatioValue: {amount, unit}
+            amount, unit = value.get("amount"), value.get("unit")
+            return f"{amount:g}%" if unit == "percent" else f"{amount:g}"
+        if "field" in value and "step" in value:  # ResultReference to an earlier row value
+            return f"@{value['field']}"
+        return "{…}"
+    if isinstance(value, (int, float)) and field in PERCENT_RATIO_FIELDS:
+        return f"{value * 100:g}%"
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+        shown = "|".join(str(x) for x in items[:3])
+        return shown + (f"|+{len(items) - 3}" if len(items) > 3 else "")
+    text = str(value)
+    return text if len(text) <= 40 else text[:37] + "…"
 
 
-def _format_arguments(arguments):
-    """Render call arguments as ``k=v`` pairs without dropping detail.
+def _render_query(query):
+    """Flatten a QueryPipeline dict into a concise, truthful step list."""
+    steps = query.get("steps") or []
+    view = query.get("view")
+    bits = []
+    for step in steps:
+        op = step.get("op")
+        if op == "table":
+            table = step.get("table")
+            scope = step.get("view") or view
+            bits.append(f"{scope}/{table}" if scope else table)
+        elif op == "filter":
+            field = step.get("field", "")
+            symbol = _OPERATORS.get(step.get("operator"), step.get("operator", "?"))
+            bits.append(f"{field}{symbol}{_fmt_value(field, step.get('value'))}")
+        elif op == "recent_trade_days":
+            bits.append(f"{step.get('field')}~{step.get('days')}d")
+        elif op == "date_month":
+            year, month = step.get("year"), step.get("month")
+            stamp = f"{year}-" if year else ""
+            bits.append(f"{step.get('field')}={stamp}{month:02d}" if isinstance(month, int)
+                        else f"{step.get('field')}=month{month}")
+        elif op == "sort":
+            bits.append(f"sort {step.get('field')}:{step.get('direction')}")
+        elif op == "top":
+            bits.append(f"top {step.get('n')}")
+        elif op == "count":
+            bits.append("count")
+        elif op == "group_count":
+            bits.append(f"group {step.get('field')}")
+        elif op == "industry_members":
+            industry = step.get("industry")
+            industry = industry.get("field") if isinstance(industry, dict) else industry
+            bits.append(f"industry:{industry}")
+    return ", ".join(bits)
 
-    Scalars are shown in full (long strings clipped); sequences render as ``[a, b, c, +3]``
-    so a symbol batch stays legible. Nested mappings are skipped to avoid dumping blobs.
-    """
-    parts = []
-    for key, value in (arguments or {}).items():
-        if value is None or value == "" or value is False:
+
+def _summarize_call(call):
+    """Render a single tool call as ``name(real args)`` from the model's own arguments."""
+    name = getattr(call, "name", "") or ""
+    args = getattr(call, "arguments", None) or {}
+    bits = []
+    query = args.get("query")
+    if isinstance(query, dict):
+        rendered = _render_query(query)
+        if rendered:
+            bits.append(rendered)
+    for key, value in args.items():
+        if key == "query" or value is None or value == "" or value is False:
             continue
-        if isinstance(value, bool):
-            parts.append(f"{key}={value}")
-        elif isinstance(value, (int, float, str)):
-            text = str(value)
-            if len(text) > 40:
-                text = text[:37] + "…"
-            parts.append(f"{key}={text}")
-        elif isinstance(value, (list, tuple, set)):
-            items = list(value)
-            shown = ", ".join(str(x) for x in items[:3])
-            more = f", +{len(items) - 3}" if len(items) > 3 else ""
-            parts.append(f"{key}=[{shown}{more}]")
-    return ", ".join(parts)
+        if key == "artifact_id" and isinstance(value, str):
+            bits.append(f"refine#{value[:8]}")
+            continue
+        bits.append(f"{key}={_fmt_value(key, value)}")
+    joined = ", ".join(bits)
+    if len(joined) > 160:
+        joined = joined[:157] + "…"
+    return f"{name}({joined})" if joined else name
 
 
 def describe_tools(tool_calls, lang=None):
-    """Build the per-round tool summary line, keeping every call's arguments visible."""
+    """Build the per-round tool summary line from the model's real tool-call arguments."""
     lang = resolve(lang)
-    parts = []
-    for call in list(tool_calls)[:3]:
-        name = getattr(call, "name", "") or ""
-        args = getattr(call, "arguments", None) or {}
-        label = tool_label(name, lang)
-        details = _format_arguments(args)
-        parts.append(f"{label} ({details})" if details else label)
+    parts = [_summarize_call(call) for call in list(tool_calls)[:3]]
     joined = "、".join(parts) if lang == "zh" else ", ".join(parts)
     return stage("tools_line", lang, names=joined)
 
