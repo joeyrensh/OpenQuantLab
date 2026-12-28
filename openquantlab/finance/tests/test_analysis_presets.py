@@ -54,6 +54,11 @@ class PromptPresetTest(TestCase):
         # Ancillary holdings metrics are reference only, not required or decisive.
         self.assertIn("参考", prompt)
         self.assertIn("非决定项", prompt)
+        # Effort must stay bounded so a holdings-wide query is fast: local pre-screen first,
+        # only a small shortlist web-verified, no per-stock or repeated lookups.
+        self.assertIn("不要对每只持仓逐一联网检索", prompt)
+        self.assertIn("不超过 20 只", prompt)
+        self.assertIn("不要反复检索", prompt)
 
     def test_selected_stock_preset_defines_investment_value(self):
         prompt = self.by_value["selected_stock_value"]["prompt"]
@@ -66,6 +71,7 @@ class PromptPresetTest(TestCase):
         self.assertIn("疑似价值陷阱", prompt)
         self.assertIn("不局限本地", prompt)
         self.assertIn("非决定项", prompt)
+        self.assertIn("不要反复检索", prompt)
 
     def test_dash_box_shows_short_summary_but_sends_full_prompt(self):
         # The editable box is filled with the short summary, yet the model receives the full
