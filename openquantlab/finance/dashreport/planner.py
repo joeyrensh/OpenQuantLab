@@ -10,7 +10,7 @@ from time import monotonic, time
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError, model_validator
 
 from finance import FINANCE_ROOT
 from finance.utility.app_config import get_feature_int
@@ -269,6 +269,9 @@ TablePageRequest = Annotated[
     HoldingsPageRequest | InstrumentPageRequest | ComposedPageRequest | IndustryConstituentsPageRequest,
     Field(discriminator="tool"),
 ]
+# Runtime validator for the discriminated union, so the batched restore endpoint can check
+# each re-request item exactly like the single /table-page route does.
+TABLE_PAGE_ADAPTER = TypeAdapter(TablePageRequest)
 
 
 class ChartRenderRequest(BaseModel):
@@ -290,6 +293,19 @@ class ChartRenderRequest(BaseModel):
     symbol: str | None = Field(default=None, max_length=16)
     days: int | None = Field(default=None, ge=1, le=3650)
     theme: Literal["light", "dark"] = "light"
+
+
+class RestoreDataRequest(BaseModel):
+    """Batched re-requests for one restored round's tables/charts.
+
+    Each item is ``{"type": "chart", ...ChartRenderRequest fields}`` or
+    ``{"type": "table", "tool": ..., "args": {...}}``. The gateway rebuilds them inside a
+    single MCP session so a page refresh costs one request + one connection per visible
+    round instead of one per item. Capped to keep a single request bounded.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[dict] = Field(default_factory=list, max_length=24)
 
 
 @dataclass(frozen=True)

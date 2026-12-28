@@ -45,8 +45,7 @@ class BacktestKlineTest(TestCase):
             with (
                 patch("finance.utility.fileinfo.FINANCE_ROOT", root),
                 patch.object(backtest_page, "FINANCE_ROOT", root),
-                patch.object(backtest_page, "run_bt", return_value=(None, 0, 0)),
-                patch.object(backtest_page, "load_hist", return_value=[history]),
+                patch.object(backtest_page, "run_bt", return_value=(None, 0, 0, [history])),
                 patch.object(backtest_page.ToolKit, "get_config", side_effect=lambda _key, *, default: default),
                 patch.object(backtest_page, "callback", side_effect=register),
             ):

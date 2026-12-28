@@ -198,7 +198,8 @@ class PlanGroundingTest(IsolatedAsyncioTestCase):
         # Cross-device restore retention is an explicit config knob, kept separate from
         # the planner's fixed prompt window and validated like every other limit.
         settings = get_llm_feature_settings("mobile_chat")
-        self.assertEqual(chat.history_turn_limit(settings), 20)
+        # features.mobile_chat.max_history_turns in llm_config.yaml (production retention setting).
+        self.assertEqual(chat.history_turn_limit(settings), 10)
         self.assertEqual(chat.history_turn_limit({}), MAX_HISTORY_TURNS)
         self.assertNotEqual(chat.history_turn_limit({}), LLM_HISTORY_TURNS)
         for invalid in (0, -1, 101, True, 2.5):

@@ -49,7 +49,7 @@ from finance.dashreport.planner import (
     ChartRenderRequest, Confirmation, ConversationId, CronPreviewRequest, INDUSTRY_DISPLAY_PAGE, INSTRUMENT_LIMIT,
     InstrumentEvidence, JOB_ID, LOG, MATHJAX_ASSETS, MCPServiceError,
     OUTPUT_CONTRACTS, PAGINATED_OUTPUTS, PREFIX, Pending, READ, SCHEDULED_LOG_WATCH,
-    TablePageRequest, WRITE, _view_schedule_task, agent_iteration_limit,
+    TablePageRequest, WRITE, RestoreDataRequest, TABLE_PAGE_ADAPTER, _view_schedule_task, agent_iteration_limit,
     build_system_prompt, conversation_limit, instrument_group_label, planner_observation,
     history_turn_limit, run_tool_round, select_llm_tools, session_idle_limit, setting_paths,
     stock_list_limit, backtest_run_limit, validate_context_list_query,
@@ -542,6 +542,40 @@ def register_mobile_chat(server, session_claims):
         except Exception as exc:
             LOG.warning("Mobile chat chart re-render failed: %s", type(exc).__name__)
             raise HTTPException(502, "Could not load this chart. Try again.") from None
+
+    @server.post(PREFIX + "/conversation/data")
+    async def restore_data(request: Request, body: RestoreDataRequest):
+        # Rebuild one restored round's tables/charts inside a SINGLE MCP session, so a page
+        # refresh costs one request + one connection per visible round instead of one per
+        # item. Each item is validated exactly like the standalone /table-page and /charts
+        # routes; a stale or invalid reference fails only that item, never the whole round.
+        role, owner = authorize(request, post=True)
+        results = []
+        async with connect_mcp(role, owner) as session:
+            for index, item in enumerate(body.items):
+                kind = item.get("type")
+                try:
+                    if kind == "chart":
+                        chart = ChartRenderRequest(**{key: item[key] for key in
+                            ("view", "kind", "run_id", "symbol", "days", "theme") if key in item})
+                        if chart.view == "backtest" and (
+                            not chart.run_id or tracked_job(role, owner, chart.run_id).kind != "backtest"):
+                            raise HTTPException(422, "Choose a backtest from this session.")
+                        data = await call_tool(session, "get_chart", chart.model_dump(exclude_none=True))
+                        results.append({"index": index, "ok": True, "tool": "get_chart", "data": data})
+                    elif kind == "table":
+                        page = TABLE_PAGE_ADAPTER.validate_python(
+                            {**(item.get("args") or {}), "tool": item.get("tool")})
+                        data = await call_tool(session, page.tool, page.model_dump(exclude={"tool"}))
+                        results.append({"index": index, "ok": True, "tool": page.tool, "data": data})
+                    else:
+                        results.append({"index": index, "ok": False, "error": "unknown item type"})
+                except HTTPException as exc:
+                    results.append({"index": index, "ok": False, "error": str(exc.detail)})
+                except Exception as exc:
+                    LOG.warning("Chat restore item failed: %s", type(exc).__name__)
+                    results.append({"index": index, "ok": False, "error": type(exc).__name__})
+        return JSONResponse({"results": results}, headers={"Cache-Control": "no-store"})
 
     @server.post(PREFIX + "/messages")
     async def messages(request: Request, message: ChatMessage):

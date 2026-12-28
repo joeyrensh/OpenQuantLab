@@ -398,6 +398,7 @@
     displayedSubmissions.clear();
     for (const stream of scheduledStreams.values()) stream.close();
     scheduledStreams.clear();
+    resetRestoreScheduler();
     history.length = 0;
     transcript.length = 0;
     lastClarification = null;
@@ -895,14 +896,90 @@
     return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
 
-  function replayDisplayItems(turn, parent) {
-    // A restored round carries re-request references, not the original payload: reserve a
-    // slot in order for each, then let its own fetch fill that slot. Slots are created
-    // synchronously, so concurrent re-requests can never reorder the round's charts/tables.
-    for (const item of turn.items) {
-      const slot = node("div", undefined, parent);
-      fillDisplayItem(slot, item);
+  // Restore performance: rebuilt rounds re-request their tables/charts. Doing that eagerly
+  // for every round on load is what makes a refresh stutter (a burst of requests, one MCP
+  // session each, plus every chart iframe booting at once). Instead we reserve slots
+  // synchronously (so order never changes) and fetch a round's items in ONE batched request
+  // only when that round scrolls near the viewport, with a global in-flight cap. Any failure
+  // falls back to the previous per-item path, so behaviour degrades to the old, known-good one.
+  const restoreObservers = new Set();
+  const restoreQueue = [];
+  let restoreInFlight = 0;
+  const RESTORE_CONCURRENCY = 3;
+
+  function restoreAcquire(task) {
+    if (restoreInFlight < RESTORE_CONCURRENCY) { restoreInFlight += 1; task(); }
+    else { restoreQueue.push(task); }
+  }
+
+  function restoreRelease() {
+    restoreInFlight -= 1;
+    const next = restoreQueue.shift();
+    if (next) { restoreInFlight += 1; next(); }
+  }
+
+  function resetRestoreScheduler() {
+    for (const observer of restoreObservers) observer.disconnect();
+    restoreObservers.clear();
+    restoreQueue.length = 0;
+    restoreInFlight = 0;
+  }
+
+  function restoreItemPayload(item) {
+    if (item.tool === "get_chart") {
+      return {type: "chart", view: item.view, kind: item.kind, run_id: item.run_id,
+        symbol: item.symbol, days: item.days, theme: currentTheme()};
     }
+    return {type: "table", tool: item.tool, args: item.args || {}};
+  }
+
+  function applyRestoredItem(slot, item, result) {
+    if (!slot) return;
+    if (result && result.ok) {
+      const payload = {tool: item.tool, data: result.data, title: item.title};
+      if (item.tool !== "get_chart") payload.pagination = item.args || {};
+      showResult(payload, slot);
+    } else {
+      card(`${item.title || "Result"} · no longer available`, false, slot);
+    }
+  }
+
+  async function loadRoundItems(turn, slots, items) {
+    const signal = sessionController.signal;
+    try {
+      const data = await api(conversationPath("/conversation/data"),
+        {items: items.map(restoreItemPayload)}, signal);
+      const results = data && Array.isArray(data.results) ? data.results : null;
+      if (!results) throw new Error("incomplete restore payload");
+      results.forEach((result, index) => applyRestoredItem(slots[index], items[index], result));
+    } catch (error) {
+      if (signal.aborted) return;
+      if ([401, 403, 404].includes(error.status)) return;
+      // Fallback to the previous per-item behavior (each request still throttled).
+      items.forEach((item, index) => restoreAcquire(() => {
+        fillDisplayItem(slots[index], item).finally(restoreRelease);
+      }));
+    } finally {
+      restoreRelease();
+    }
+  }
+
+  function replayDisplayItems(turn, parent) {
+    // Reserve a slot per item synchronously so ordering is stable, then load the round's
+    // data lazily (viewport) and in a single batched request (throttled globally).
+    const items = turn.items || [];
+    if (!items.length) return;
+    const slots = items.map(() => node("div", undefined, parent));
+    const run = () => loadRoundItems(turn, slots, items);
+    if (typeof IntersectionObserver !== "function") { restoreAcquire(run); return; }
+    const observer = new IntersectionObserver((entries, self) => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      self.disconnect();
+      restoreObservers.delete(observer);
+      restoreAcquire(run);
+    }, {rootMargin: "240px 0px"});
+    restoreObservers.add(observer);
+    observer.observe(parent);
   }
 
   async function fillDisplayItem(slot, item) {
@@ -1855,9 +1932,11 @@
     try {
       body = await api(conversationPath("/conversation"));
     } catch (error) {
-      if (!signal.aborted && ![401, 404].includes(error.status)) {
-        status.textContent = "The previous conversation could not be loaded.";
-      }
+      if (signal.aborted || [401, 404].includes(error.status)) return;
+      // Server timeline unavailable: still surface this device's local transcript once, so a
+      // returning user keeps seeing their history instead of an empty pane.
+      if (resumed) showTranscript();
+      status.textContent = "The previous conversation could not be loaded.";
       return;
     }
     if (signal.aborted) return;
@@ -2009,7 +2088,8 @@
     sendButton.disabled = true;
     const resumed = await resumeConversation(current);
     if (current.aborted) return;
-    if (resumed) showTranscript();
+    // No eager pre-render here: restoreHistory renders the merged transcript exactly once, and
+    // rendering twice was rebuilding the whole transcript and firing duplicate refetches.
     document.querySelector("#role").textContent = session.role === "admin" ? "Super Admin" : "Member";
     document.querySelector(".intro").textContent = session.role === "admin"
       ? "Explore strategies and charts, run backtests or AI analysis, and manage settings and scheduled tasks."
