@@ -31,7 +31,7 @@ def common_prompt_buttons(scope):
             n_clicks=0,
             type="button",
             className="ai-summary-prompt-chip",
-            title="Fill the prompt input with this template",
+            title=preset.get("summary") or "Fill the prompt input with this template",
         )
         for preset in load_common_prompt_presets()
     ]
@@ -43,3 +43,31 @@ def common_prompt_for_value(value):
         if preset["value"] == value:
             return preset["prompt"]
     return None
+
+
+def common_prompt_summary(value):
+    """Short text used to fill the editable box, so the panel stays readable.
+
+    Falls back to the full prompt when a preset has no summary, so behaviour never regresses.
+    """
+    for preset in load_common_prompt_presets():
+        if preset["value"] == value:
+            return preset.get("summary") or preset["prompt"]
+    return None
+
+
+def common_prompt_expand(text):
+    """Expand an untouched preset summary back to its full prompt; leave edited text unchanged.
+
+    The Dash box is filled with a preset's short summary, but the model must still receive the
+    full definition. If the box still equals a preset summary (the user did not edit it) we send
+    that preset's full prompt; any edit makes it a genuine custom question sent verbatim.
+    """
+    if not text:
+        return text
+    wanted = text.strip()
+    for preset in load_common_prompt_presets():
+        summary = (preset.get("summary") or "").strip()
+        if summary and wanted == summary:
+            return preset["prompt"]
+    return text

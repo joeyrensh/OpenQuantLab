@@ -27,7 +27,7 @@ from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
 from finance.dashreport.pages.analysis_panel import ANALYSIS_PLACEHOLDER, analysis_id
-from finance.dashreport.pages.common_prompt_presets import common_prompt_for_value
+from finance.dashreport.pages.common_prompt_presets import common_prompt_expand, common_prompt_summary
 from finance.dashreport.gateway import MCPServiceError, call_tool, connect_mcp
 from finance.utility.app_config import get_positive_config_int
 from finance.utility.llm_client import show_full_dash_process
@@ -79,7 +79,7 @@ def _build_mcp_analysis_call(cell_info: dict, edited_text: str) -> tuple[str, di
         backtest_context = None
 
     if is_custom_query:
-        args = {"prompt": edited_text, "view": view, "symbol": symbol}
+        args = {"prompt": common_prompt_expand(edited_text), "view": view, "symbol": symbol}
         tool_name = "submit_custom_research"
     else:
         args = {"symbol": symbol, "view": view}
@@ -362,7 +362,7 @@ class TableCallback:
                 return "" if task and current_text and current_text.strip() == task["prompt"] else no_update
             if not any(clicks or []):
                 return no_update
-            return common_prompt_for_value(triggered["index"]) or no_update
+            return common_prompt_summary(triggered["index"]) or no_update
 
         @callback(
             Output(

@@ -9,7 +9,8 @@ value / growth from value traps. If someone loosens the wording, these assertion
 
 from unittest import TestCase
 
-from finance.dashreport.pages.common_prompt_presets import load_common_prompt_presets
+from finance.dashreport.pages.common_prompt_presets import (common_prompt_expand, common_prompt_summary,
+                                                            load_common_prompt_presets)
 
 
 class PromptPresetTest(TestCase):
@@ -65,4 +66,18 @@ class PromptPresetTest(TestCase):
         self.assertIn("疑似价值陷阱", prompt)
         self.assertIn("不局限本地", prompt)
         self.assertIn("非决定项", prompt)
+
+    def test_dash_box_shows_short_summary_but_sends_full_prompt(self):
+        # The editable box is filled with the short summary, yet the model receives the full
+        # prompt: an untouched summary expands to prompt, and it is always shorter than prompt.
+        for preset in self.presets:
+            summary = common_prompt_summary(preset["value"])
+            self.assertEqual(summary, preset["summary"])
+            self.assertLess(len(summary), len(preset["prompt"]))
+            self.assertEqual(common_prompt_expand(summary), preset["prompt"])
+        # A user-edited question is sent verbatim, never expanded.
+        custom = "帮我看这只票最近怎么样"
+        self.assertEqual(common_prompt_expand(custom), custom)
+        self.assertEqual(common_prompt_expand(""), "")
+
 
