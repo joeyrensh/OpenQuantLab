@@ -19,6 +19,18 @@
   --value-bottom-line-width: 80%;
   --value-cell-inline-padding: 2px;
   --value-left-stripe-width: 3px;
+  /* Table body capped to ~N visible rows (see .max-h-10). Row/header heights are em-based
+     so the same rule tracks the 550px --dash-table-text-size flip and keeps ~N rows on
+     wide and narrow. TUNE these two factors against a rendered row if visual density shifts. */
+  --dash-table-visible-rows: 10;
+  --dash-table-row-h: calc(var(--dash-table-text-size) * 2.6);
+  --dash-table-header-h: calc(var(--dash-table-text-size) + 35px);
+}
+
+@media (max-width: 550px) {
+  :root {
+    --dash-table-row-h: calc(var(--dash-table-text-size) * 3.2);
+  }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -598,6 +610,17 @@
 
 #page-content .default-table > div:nth-child(2) {
   border-radius: 7px;
+}
+
+/* Cap the 5 primary tables to ~10 visible data rows. The scroll container is the 2nd
+   child div (overflow:auto is set on it in Python); max-height now comes from this rule
+   only. Because the calc uses --dash-table-text-size it scales across the 550px flip, so
+   wide and narrow both land on ~10 rows and tables with <10 rows stay auto-height. */
+#page-content .default-table.max-h-10 > div:nth-child(2) {
+  max-height: calc(
+    var(--dash-table-header-h)
+      + var(--dash-table-visible-rows) * var(--dash-table-row-h)
+  );
 }
 
 #page-content .dash-table-container,

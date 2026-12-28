@@ -1,8 +1,8 @@
 {
     "weights": {
-        "industry": 0.25,
+        "industry": 0.2,
         "pnl": 0.3,
-        "stability": 0.15,
+        "stability": 0.2,
         "erp": 0.1,
         "strategy": 0.2
     },

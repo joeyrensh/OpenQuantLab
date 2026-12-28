@@ -379,12 +379,15 @@ class PageLayout:
         display_name = self.table_display_map.get(table_id, table_id)
         table_class = "cn_table" if "cn" in self.prefix else ""
 
-        # 特殊 max_height
-        max_height = "300px" if table_id in ["cn_etf", "detail_short"] else "400px"
+        # The 5 cappable tables let CSS (.max-h-10) own the height so it adapts to the
+        # 550px wide/narrow font-size flip; the rest keep the legacy fixed cap.
+        row_capped = table_id in ("category", "detail", "cn_etf", "detail_short", "trade")
 
-        style = {
-            "maxHeight": max_height,
-        }
+        style = {}
+        if not row_capped:
+            style["maxHeight"] = (
+                "300px" if table_id in ["cn_etf", "detail_short"] else "400px"
+            )
         if is_last:
             style["marginBottom"] = "20px"
 

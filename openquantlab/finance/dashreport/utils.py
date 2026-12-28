@@ -928,7 +928,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
                 col,
                 n_bins=10,
                 positive_is_red=True,
-                mid=1,
+                mid=0,
                 source_values=original_df.get(col),
                 **bottom_line_options,
             )
@@ -977,7 +977,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             )
         )
 
-    mobile_pinned_column = TABLE_PINNED_COLUMNS.get(table_name)  
+    mobile_pinned_column = TABLE_PINNED_COLUMNS.get(table_name)
 
     table_id = {
         "type": "auto-table",
@@ -995,6 +995,11 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
     # 1. 关键：为每一行数据注入 'id' 键，值为 IDX 的值（前端 UI 不会多显一列）
     for row in data:
         row["id"] = str(row.get("IDX", "SYMBOL_o"))
+
+    # These 5 table types cap their visible body to ~10 rows, driven from CSS so the same
+    # rule adapts to the wide/narrow (550px) font-size flip. Inline px is left unset and
+    # governed by .max-h-10 in report-ui.css instead.
+    row_capped = table_name in ("category", "detail", "cn_etf", "detail_short", "trade")
 
     return html.Div(
         children=[
@@ -1065,9 +1070,13 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
                             "maxWidth": "100%",
                             "overflow": "auto",
                             "maxHeight": (
-                                "300px"
-                                if table_name in ("detail_short", "cn_etf")
-                                else "400px"
+                                None
+                                if row_capped
+                                else (
+                                    "300px"
+                                    if table_name in ("detail_short", "cn_etf")
+                                    else "400px"
+                                )
                             ),
                         },
                         style_data_conditional=style_data_conditional,
@@ -1076,13 +1085,19 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
                 style={
                     "overflow": "auto",
                     "maxHeight": (
-                        "300px" if table_name in ("detail_short", "cn_etf") else "400px"
+                        None
+                        if row_capped
+                        else (
+                            "300px"
+                            if table_name in ("detail_short", "cn_etf")
+                            else "400px"
+                        )
                     ),
                     "width": "100%",
                 },
             ),
         ],
-        className="default-table",
+        className=("default-table max-h-10" if row_capped else "default-table"),
         **{"data-mobile-pinned-column": mobile_pinned_column},
         style={
             "position": "relative",
