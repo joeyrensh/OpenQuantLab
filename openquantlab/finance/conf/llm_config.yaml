@@ -136,6 +136,10 @@ retention:
 features:
   mobile_chat:
     max_iterations: 8
+    # Language for the Strategy Assistant progress/status prompts: en | zh.
+    # This only changes the status chrome (stage lines, Activity labels, completion);
+    # the model's own reply still follows the language of your question.
+    status_language: en
     # Idle time before a conversation and its stock lists expire, in seconds.
     session_idle_seconds: 7200
     # Maximum number of conversations retained by the server.

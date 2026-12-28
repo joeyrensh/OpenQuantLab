@@ -25,6 +25,7 @@ from finance.mcp_service.schemas.strategy_reads import (
 from finance.mcp_service.scheduled_runs import ScheduledTask
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo, InstrumentNotFound
 from finance.utility.llm_client import ToolCall, ToolTurnResult, get_llm_settings, request_tool_turn
+from finance.dashreport import chat_status
 from finance.utility.strategy_query import (
     PERCENT_RATIO_FIELDS, StrategyQuery, StrategyView, TableStep, query_field_catalog, validate_query_fields,
 )
@@ -599,27 +600,23 @@ def build_system_prompt(runtime_context):
     return f"{instructions}\n\n## Runtime Context\n{json.dumps(compact_context, ensure_ascii=False)}"
 
 
-def _describe_tool_calls(tool_calls: tuple[ToolCall, ...], chinese: bool) -> str:
-    parts = []
-    for call in tool_calls[:3]:
-        details = []
-        for key in ("view", "table", "symbol", "market", "query", "keyword", "preset", "artifact_id", "task"):
-            val = call.arguments.get(key)
-            if val:
-                details.append(f"{key}={val}")
-        parts.append(f"{call.name}({', '.join(details)})" if details else call.name)
-    joined = "、".join(parts) if chinese else ", ".join(parts)
-    return f"本轮调用：{joined}。" if chinese else f"Calling tools: {joined}."
+def _describe_tool_calls(tool_calls: tuple[ToolCall, ...], lang=None) -> str:
+    # Progress chrome follows the configured status language, not the language of the
+    # user's message, so the Activity panel stays in one consistent language. Copy and
+    # friendly tool names live in chat_status (single source of truth).
+    return chat_status.describe_tools(tool_calls, lang)
 
 
-async def run_tool_round(emit, round_number, chinese, messages, tools, *, settings=None) -> ToolTurnResult:
+async def run_tool_round(emit, round_number, chinese, messages, tools, *, settings=None,
+                        status_lang=None) -> ToolTurnResult:
     llm_settings = settings if settings is not None else get_llm_settings("mobile_chat")
     turn = await asyncio.to_thread(request_tool_turn, llm_settings, messages, tools)
     if emit:
+        lang = chat_status.resolve(status_lang)
         if turn.tool_calls:
-            summary = _describe_tool_calls(turn.tool_calls, chinese)
+            summary = _describe_tool_calls(turn.tool_calls, lang)
         elif turn.text:
-            summary = "已整理回复。" if chinese else "Prepared response."
+            summary = chat_status.stage("finalize", lang)
         else:
             summary = ""
         if summary:

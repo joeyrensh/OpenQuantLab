@@ -1,6 +1,47 @@
 (() => {
   "use strict";
   const prefix = "/dash-financial-report/chat";
+  // Progress/status copy. The gateway injects a JSON island (see index.html) whose ui
+  // table + lang match features.mobile_chat.status_language. If it is absent (older page
+  // or the JS loaded standalone) we fall back to English so behaviour is unchanged.
+  const STATUS_EN = {
+    activity: "Activity", working: "Working…",
+    round_summary: "Round {n} · Planning summary",
+    waiting_full_plan: "Waiting for the full plan", waiting_suffix: " · Waiting…",
+    waiting_output: "Waiting for script output…",
+    connecting_task: "Connecting…", task_progress: "Task progress",
+    live_execution_log: "Live execution log",
+    tool_start: "Calling MCP · {label}", tool_done: "MCP completed · {label}",
+    tool_fail: "MCP failed · {label}", query_complete: "Query complete.",
+    activity_done: "Done.", connected: "Connected to task.",
+    following_log: "Following scheduled execution log.",
+    waiting_answer: "Waiting for your answer.",
+    waiting_review: "Waiting for parameter review.",
+    waiting_confirm: "Waiting for your confirmation.",
+    select_instrument: "Select an instrument to continue.",
+    review_params: "Review task parameters.", ready_review: "Ready for review.",
+    enter_account: "Enter account details.", response: "Response",
+    response_complete: "Response complete.", no_results: "No results to display.",
+    request_closed: "Request closed. No action submitted.",
+    request_ended: "Request ended before completion.",
+  };
+  const STATUS = (() => {
+    const el = document.getElementById("chat-status");
+    let payload = null;
+    try { payload = el ? JSON.parse(el.textContent) : null; } catch (_) { payload = null; }
+    if (!payload || typeof payload !== "object" || !payload.ui) return {lang: "en", ui: STATUS_EN};
+    return {lang: payload.lang || "en", ui: Object.assign({}, STATUS_EN, payload.ui)};
+  })();
+  const L = STATUS.ui;
+  const fill = (template, values) =>
+    String(template).replace(/\{(\w+)\}/g, (m, k) => (k in values ? values[k] : m));
+  const toolFriendly = STATUS.lang === "zh" ? {
+    query_table: "读取数据", get_holdings: "读取持仓", get_chart: "生成图表",
+    get_performance: "计算绩效", search_instruments: "检索标的", get_stock_price: "获取报价",
+    submit_backtest: "运行回测", run_strategy_backtest: "运行回测",
+    get_scheduled_strategy_status: "查看定时任务", get_cron_logs: "查看定时日志",
+    list_cron_tasks: "列出定时任务", run_cron_task: "触发定时任务",
+  } : {};
   const login = document.querySelector("#login");
   const composer = document.querySelector("#composer");
   const messages = document.querySelector("#messages");
@@ -337,10 +378,11 @@
   }
 
   function toolMessage({name, phase, message, current, total, chart}) {
-    const label = chart ? `${name} (${chart})` : name;
-    if (phase === "start") return `Calling MCP · ${label}`;
-    if (phase === "done") return `MCP completed · ${label}`;
-    if (phase === "failed") return `MCP failed · ${label}`;
+    const friendly = toolFriendly[name] || name;
+    const label = chart ? `${friendly} (${chart})` : friendly;
+    if (phase === "start") return fill(L.tool_start, {label});
+    if (phase === "done") return fill(L.tool_done, {label});
+    if (phase === "failed") return fill(L.tool_fail, {label});
     if (message) return message;
     if (Number.isFinite(current)) return `${name} · ${current}${total != null ? "/" + total : ""}`;
     return "";
@@ -922,7 +964,7 @@
     execution.hidden = true;
     execution.className = "task-activity";
     node("summary", "Execution log", execution);
-    const log = node("pre", "Waiting for script output…", execution);
+    const log = node("pre", L.waiting_output, execution);
     log.className = "cron-log task-activity-scroll";
     log.tabIndex = 0;
     log.setAttribute("aria-label", "Recent execution log");
@@ -942,8 +984,8 @@
 
   function watchScheduled(task) {
     if (!Object.hasOwn(cronLabels, task) || scheduledStreams.has(task)) return;
-    const parent = card(`${cronLabels[task]} · Live execution log`);
-    const current = node("p", "Connecting…", parent);
+    const parent = card(`${cronLabels[task]} · ${L.live_execution_log}`);
+    const current = node("p", L.connecting_task, parent);
     current.setAttribute("role", "status");
     const source = node("p", undefined, parent);
     source.hidden = true;
@@ -1051,14 +1093,14 @@
     if (displayedJobs.has(jobId)) return;
     displayedJobs.add(jobId);
     let taskKind = kind;
-    const parent = card("Task progress");
+    const parent = card(L.task_progress);
     node("p", jobId, parent).className = "task-id";
-    const current = node("p", "Connecting…", parent);
+    const current = node("p", L.connecting_task, parent);
     current.setAttribute("role", "status");
     const activity = node("details", undefined, parent);
     activity.className = "task-activity";
     activity.open = true;
-    node("summary", "Activity", activity);
+    node("summary", L.activity, activity);
     const feed = node("div", undefined, activity);
     feed.className = "task-activity-scroll";
     feed.tabIndex = 0;
@@ -2039,10 +2081,10 @@
     item.className = "task-reasoning";
     const details = node("details", undefined, item);
     details.className = "planning-summary";
-    const toggle = node("summary", `Round ${round} · Planning summary`, details);
+    const toggle = node("summary", fill(L.round_summary, {n: round}), details);
     const state = node("span", undefined, toggle);
     state.className = "planning-state";
-    state.title = "Waiting for the full plan";
+    state.title = L.waiting_full_plan;
     state.setAttribute("aria-hidden", "true");
     const preview = node("span", undefined, toggle);
     preview.className = "planning-summary-preview";
@@ -2068,7 +2110,7 @@
       stopPreview();
       const prefix = tail.textContent;
       full.textContent = text;
-      waiting = setTimeout(() => { state.textContent = " · Waiting…"; }, 350);
+      waiting = setTimeout(() => { state.textContent = L.waiting_suffix; }, 350);
       if (details.open || reducedMotion.matches || document.hidden || !text.startsWith(prefix) ||
           text.length <= prefix.length + 1) {
         tail.textContent = text;
@@ -2144,7 +2186,7 @@
     if (transcript.length > transcriptLimit) transcript.shift();
     saveConversation();
     card(text, true);
-    const progress = card("Working…");
+    const progress = card(L.working);
     const heading = progress.querySelector("h2");
     turnHeadings.set(turn, heading);
     heading.setAttribute("role", "status");
@@ -2152,7 +2194,7 @@
     activity.className = "chat-activity";
     activity.hidden = true;
     activity.open = true;
-    node("summary", "Activity", activity);
+    node("summary", L.activity, activity);
     const steps = node("ul", undefined, activity);
     const mcp = mcpActivity(activity);
     const planningSummaries = new Map();
@@ -2211,7 +2253,7 @@
         // The connection notice arrives as a stage, before the first tool event.
         if (type === "tool" || (type === "stage" && description.includes("MCP"))) {
           mcp.update(description, data.phase);
-          heading.textContent = "Working…";
+          heading.textContent = L.working;
           return;
         }
         node("li", description, steps);
@@ -2246,13 +2288,13 @@
         }
       }
       if (response.selection) {
-        heading.textContent = "Select an instrument to continue.";
+        heading.textContent = L.select_instrument;
         showInstrumentSelection(response.selection);
         turn.selection = response.selection;
-        finishActivity(heading.textContent);
+        finishActivity(L.select_instrument);
       } else if (response.clarification) {
         heading.textContent = response.reply;
-        finishActivity("Waiting for your answer.");
+        finishActivity(L.waiting_answer);
       } else if (response.confirmation) {
         turn.awaitingConfirmation = true;
         turn.confirmationId = response.confirmation.id;
@@ -2261,16 +2303,16 @@
           finishActivity(outcome);
         });
         if (Object.hasOwn(accountActions, response.confirmation.tool)) {
-          heading.textContent = "Enter account details.";
+          heading.textContent = L.enter_account;
         } else {
-          heading.textContent = response.confirmation.needs_review ? "Review task parameters." : "Ready for review.";
+          heading.textContent = response.confirmation.needs_review ? L.review_params : L.ready_review;
         }
-        finishActivity(response.confirmation.needs_review ? "Waiting for parameter review." : "Waiting for your confirmation.");
+        finishActivity(response.confirmation.needs_review ? L.waiting_review : L.waiting_confirm);
       } else if (response.streamed_charts || response.results?.length || response.watches?.length || scheduledWatches.length) {
         heading.textContent = response.streamed_charts
-          ? response.reply || "Query complete."
-          : scheduledWatches.length ? "Following scheduled execution log."
-          : response.results?.length ? "Query complete." : "Connected to task.";
+          ? response.reply || L.query_complete
+          : scheduledWatches.length ? L.following_log
+          : response.results?.length ? L.query_complete : L.connected;
         if (response.reply && !response.streamed_charts) {
           node("p", response.reply, progress);
           turn.reply = response.reply;
@@ -2281,22 +2323,24 @@
         }
         for (const jobId of response.watches || []) watch(jobId);
         for (const {task} of scheduledWatches) watchScheduled(task);
-        finishActivity(heading.textContent);
+        // Keep the last Activity line distinct from the heading so "Query complete."
+        // is not shown twice (once as the title, once as the trailing bullet).
+        finishActivity(L.activity_done);
       } else {
         if (response.reply) {
-          heading.textContent = "Response";
+          heading.textContent = L.response;
           node("p", response.reply, progress);
           turn.reply = response.reply;
-          finishActivity("Response complete.");
+          finishActivity(L.response_complete);
         } else {
-          heading.textContent = "No results to display.";
-          finishActivity("Request closed. No action submitted.");
+          heading.textContent = L.no_results;
+          finishActivity(L.request_closed);
         }
       }
     } catch (error) {
       if (conversation !== conversationId) return;
       heading.textContent = error.message;
-      finishActivity("Request ended before completion.");
+      finishActivity(L.request_ended);
     } finally {
       activeSummary?.finish();
       if (conversation === conversationId) {

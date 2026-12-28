@@ -55,6 +55,7 @@ from finance.dashreport.planner import (
     stock_list_limit, backtest_run_limit, validate_context_list_query,
 )
 from finance.dashreport import guardrails
+from finance.dashreport import chat_status
 
 
 SCHEDULED_LOG_TERMINAL = {"complete", "unavailable"}
@@ -386,6 +387,12 @@ def register_mobile_chat(server, session_claims):
             url = f"{PREFIX}/static/{filename}"
             version = sha256(asset.read_bytes()).hexdigest()[:16]
             document = document.replace(f'"{url}"', f'"{url}?v={version}"')
+        # Inject the configured status language + progress copy so chat.js renders the
+        # whole progress chrome in one language (default en) without an extra request.
+        document = document.replace(
+            '"__CHAT_STATUS__"',
+            json.dumps(chat_status.frontend_payload(), ensure_ascii=False),
+        )
         return HTMLResponse(document, headers={
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
@@ -594,7 +601,7 @@ def register_mobile_chat(server, session_claims):
                 LOG.error("%s", exc)
                 raise HTTPException(503, "The Strategy Assistant conversation retention settings are misconfigured.") from None
             if emit:
-                await emit("stage", {"message": "Connecting to MCP…"})
+                await emit("stage", {"message": chat_status.stage("connecting")})
             async with connect_mcp(role, owner) as session:
                 shared_reads = {}
 
@@ -963,14 +970,17 @@ def register_mobile_chat(server, session_claims):
                 for remaining in range(iterations, 0, -1):
                     round_number = iterations - remaining + 1
                     if emit:
-                        stage = ("Planning the request…" if round_number == 1 else
-                                 f"Reviewing data · round {round_number} of {iterations}…")
+                        # Progress chrome uses the configured status language, and drops the
+                        # misleading "of {iterations}" ceiling (runs often finish sooner).
+                        stage = (chat_status.stage("planning_first") if round_number == 1
+                                 else chat_status.stage("planning_next", n=round_number))
                         await emit("stage", {"message": stage})
                     chat_messages[0]["content"] = build_system_prompt(build_runtime_context())
 
                     async with planner_slots:
                         turn = await run_tool_round(
-                            emit, round_number, chinese, chat_messages, llm_tools, settings=llm_settings,
+                            emit, round_number, chinese, chat_messages, llm_tools,
+                            settings=llm_settings, status_lang=chat_status.STATUS_LANGUAGE,
                         )
 
                     if not turn.tool_calls:

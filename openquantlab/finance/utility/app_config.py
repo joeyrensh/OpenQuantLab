@@ -52,6 +52,30 @@ def get_feature_int(feature, key, default, *, minimum=1, maximum=None):
                              minimum=minimum, maximum=maximum)
 
 
+def get_feature_str(feature, key, default, *, allowed=None):
+    """Read ``features.<feature>.<key>`` string from llm_config.yaml with a safe default.
+
+    A missing or empty value falls back to ``default``. When ``allowed`` is given, a
+    value outside that set also falls back to ``default`` (lower-cased), so a typo in
+    a free-text option like a language code can never wedge the feature at startup --
+    unlike the integer limits, which raise so misconfiguration surfaces loudly.
+    """
+    config = load_app_config()
+    if not isinstance(config, dict):
+        raise ValueError("llm_config.yaml must contain a mapping")
+    features = config.get("features") or {}
+    if not isinstance(features, dict):
+        raise ValueError("features must be a mapping in llm_config.yaml")
+    settings = features.get(feature, {})
+    if not isinstance(settings, dict):
+        raise ValueError(f"features.{feature} must be a mapping in llm_config.yaml")
+    value = settings.get(key)
+    value = value.strip().lower() if isinstance(value, str) and value.strip() else default
+    if allowed is not None and value not in allowed:
+        return default
+    return value
+
+
 def get_positive_config_int(section, key, default):
     return get_config_int(section, key, default, minimum=1)
 
