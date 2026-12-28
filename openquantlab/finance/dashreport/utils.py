@@ -996,10 +996,11 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
     for row in data:
         row["id"] = str(row.get("IDX", "SYMBOL_o"))
 
-    # These 5 table types cap their visible body to ~10 rows, driven from CSS so the same
-    # rule adapts to the wide/narrow (550px) font-size flip. Inline px is left unset and
-    # governed by .max-h-10 in report-ui.css instead.
-    row_capped = table_name in ("category", "detail", "cn_etf", "detail_short", "trade")
+    # Row counts live entirely in CSS (report-ui.css) via the per-table .cap-<name> hook
+    # on the container below, so tuning the 3 groups needs NO .py change. Python only marks
+    # which tables are capped (and leaves inline px unset so CSS owns the height).
+    CAPPED_TABLES = ("category", "detail", "cn_etf", "detail_short", "trade")
+    row_capped = table_name in CAPPED_TABLES
 
     return html.Div(
         children=[
@@ -1097,7 +1098,9 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
                 },
             ),
         ],
-        className=("default-table max-h-10" if row_capped else "default-table"),
+        className=(
+            f"default-table max-h-10 cap-{table_name}" if row_capped else "default-table"
+        ),
         **{"data-mobile-pinned-column": mobile_pinned_column},
         style={
             "position": "relative",

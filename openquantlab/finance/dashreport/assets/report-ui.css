@@ -23,7 +23,7 @@
      so the same rule tracks the 550px --dash-table-text-size flip and keeps ~N rows on
      wide and narrow. TUNE these two factors against a rendered row if visual density shifts. */
   --dash-table-visible-rows: 10;
-  --dash-table-row-h: calc(var(--dash-table-text-size) * 3);
+  --dash-table-row-h: calc(var(--dash-table-text-size) * 2.95);
   --dash-table-header-h: calc(var(--dash-table-text-size) + 35px);
 }
 
@@ -612,10 +612,20 @@
   border-radius: 7px;
 }
 
-/* Cap the 5 primary tables to ~10 visible data rows. The scroll container is the 2nd
-   child div (overflow:auto is set on it in Python); max-height now comes from this rule
-   only. Because the calc uses --dash-table-text-size it scales across the 550px flip, so
-   wide and narrow both land on ~10 rows and tables with <10 rows stay auto-height. */
+/* ===== VISIBLE ROWS per group — TUNE HERE (no .py change needed) =====
+   Python only adds the identity hook .cap-<table_name> (utils.py) and leaves the scroll
+   container's height to the calc below. Row counts live entirely here, and because the calc
+   uses --dash-table-text-size they already scale across the 550px wide/narrow flip. */
+#page-content .default-table.max-h-10.cap-detail_short { --dash-table-visible-rows: 6; }  /* position reduction */
+/* To split a table out on its own later, add a line like: */
+#page-content .default-table.max-h-10 { --dash-table-visible-rows: 10; }                 /* category, detail, cn_etf, trade */
+@media (width > 550px) {
+  #page-content .default-table.max-h-10 { --dash-table-visible-rows: 9; }
+}
+#page-content .default-table.max-h-10.cap-category { --dash-table-visible-rows: 10; }
+
+/* Cap to N visible data rows. Scroll container = 2nd child div (overflow:auto set in
+   Python); max-height is driven by this rule alone; tables with <N rows stay auto. */
 #page-content .default-table.max-h-10 > div:nth-child(2) {
   max-height: calc(
     var(--dash-table-header-h)
