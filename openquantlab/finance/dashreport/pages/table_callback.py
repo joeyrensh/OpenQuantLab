@@ -5,7 +5,7 @@ from contextlib import suppress
 import os
 import re
 import sys
-from time import monotonic, time as time_time
+from time import monotonic
 
 from fastapi import HTTPException
 from dash import (
@@ -27,7 +27,12 @@ from finance import FINANCE_ROOT
 from finance.dashreport.data_loader import ReportDataLoader
 from finance.dashreport.utils import Header, make_dash_format_table
 from finance.dashreport.pages.analysis_panel import ANALYSIS_PLACEHOLDER, analysis_id
-from finance.dashreport.pages.common_prompt_presets import common_prompt_expand, common_prompt_summary
+from finance.dashreport.pages.common_prompt_presets import (
+    common_prompt_for_value,
+    common_prompt_summary_for_value,
+    is_preset_summary,
+    preset_template_for_summary,
+)
 from finance.dashreport.gateway import MCPServiceError, call_tool, connect_mcp
 from finance.utility.app_config import get_positive_config_int
 from finance.utility.llm_client import show_full_dash_process
@@ -36,14 +41,6 @@ AI_SNAPSHOT_INTERVAL = 0.25
 # Dash table AI callback timeout, in seconds; kept just under the reverse-proxy ceiling.
 # Configurable so an operator behind a slower proxy can raise it without editing code.
 AI_TIMEOUT_SECONDS = get_positive_config_int("dash", "ai_callback_timeout_seconds", 242)
-
-# Disconnect/reconnect support. A browser that reloads (or a callback that times out) mid
-# analysis does NOT lose the answer: the MCP job keeps running because its whole state lives
-# in a file on the MCP host, so the reconnect path opens the same job again through the
-# read-only ``watch_job`` tool and keeps streaming it to completion. Reconnecting is triggered
-# once per page load by ``analysis-epoch`` (a fresh in-memory token), never by a timer, and
-# ``watch_job`` claims no slot, so it never spends extra account or global concurrency quota.
-RESUME_REFRESH_HINT = "⚠️ 分析仍在后台进行，请刷新页面以继续查看结果。"
 
 
 def _analysis_running(task):
@@ -61,6 +58,14 @@ def _analysis_for_selection(task, selection):
     original = task["selection"]
     fields = ("page", "table", "symbol", "query_context")
     return task if all(original.get(field) == selection.get(field) for field in fields) else None
+
+
+def is_task_preset_summary(task, current_text):
+    """True when ``current_text`` is the unedited summary of the preset that produced ``task``."""
+    if not task:
+        return False
+    template = preset_template_for_summary(current_text)
+    return template is not None and template == task.get("prompt")
 
 
 def _build_mcp_analysis_call(cell_info: dict, edited_text: str) -> tuple[str, dict]:
@@ -87,7 +92,7 @@ def _build_mcp_analysis_call(cell_info: dict, edited_text: str) -> tuple[str, di
         backtest_context = None
 
     if is_custom_query:
-        args = {"prompt": common_prompt_expand(edited_text), "view": view, "symbol": symbol}
+        args = {"prompt": edited_text, "view": view, "symbol": symbol}
         tool_name = "submit_custom_research"
     else:
         args = {"symbol": symbol, "view": view}
@@ -109,56 +114,29 @@ def _format_reasoning_fallback(reasoning: dict) -> str:
     return "\n\n".join(parts)
 
 
-async def stream_mcp_analysis(cell_info: dict, edited_text: str, account=None, resume=None):
+async def stream_mcp_analysis(cell_info: dict, edited_text: str, account=None):
     """Submit an AI analysis via MCP and yield throttled Dash UI snapshots including live Markdown preview.
 
     ``account`` is the signed-in Dash user. The MCP token behind this path names the
     superadmin role as a whole, so without it every visitor of the page would share
     one owner: their tasks, their quota and their results would be visible to each
     other. Analysis stays on the MCP path; only the backtest submission is local.
-
-    ``resume`` reattaches to an analysis the page already started but stopped streaming
-    (a reload or a callback timeout): it is the persisted task dict carrying at least a
-    ``job_id`` plus the last ``body``/``thinking``/``progress``. When present this path
-    does NOT submit a new job -- it opens the still-running job again through ``watch_job``
-    and continues the stream to the final answer. ``watch_job`` is read-only and claims no
-    slot, so reconnecting never consumes extra account or global concurrency quota.
     """
     is_custom_query = bool(edited_text)
     symbol = cell_info.get("symbol", "")
     name = cell_info.get("name", "")
     stock_header = f"Symbol: {symbol} Name: {name.strip('88+')}:" if not is_custom_query else ""
-    resume = resume if isinstance(resume, dict) else {}
-    job_id_ref = resume.get("job_id") or None
     task_context = {"selection": cell_info, "prompt": edited_text}
-    if job_id_ref:
-        task_context["job_id"] = job_id_ref
+    yield {**task_context, "status": "starting"}
 
     show_full_process = await asyncio.to_thread(show_full_dash_process)
     tool_name, submit_args = _build_mcp_analysis_call(cell_info, edited_text)
     snapshots: asyncio.Queue[dict] = asyncio.Queue()
-    progress_messages: list[str] = list(resume.get("progress") or [])
-    preview_body = resume.get("body") or ""
-    thinking_text = resume.get("thinking") or ""
+    progress_messages: list[str] = []
+    preview_body = ""
+    thinking_text = ""
     reasoning_summary: dict[str, str] = {}
     next_snapshot_at = 0.0
-
-    if job_id_ref:
-        # Reconnect: first repaint what the dead page had already shown, so the panel keeps
-        # its content and spinner instead of flashing back to a blank "starting" state.
-        yield {
-            **task_context,
-            "status": "loading",
-            "header": stock_header,
-            "body": preview_body,
-            "progress": progress_messages.copy(),
-            "thinking": thinking_text,
-            "show_full_process": show_full_process,
-            "stock_analysis": not is_custom_query,
-            "updated_ts": time_time(),
-        }
-    else:
-        yield {**task_context, "status": "starting", "updated_ts": time_time()}
 
     def put_latest(snapshot: dict):
         if snapshot.get("status") == "loading" and not snapshots.empty():
@@ -175,10 +153,7 @@ async def stream_mcp_analysis(cell_info: dict, edited_text: str, account=None, r
             "thinking": effective_thinking,
             "show_full_process": show_full_process,
             "stock_analysis": not is_custom_query,
-            "updated_ts": time_time(),
         }
-        if job_id_ref:
-            snap["job_id"] = job_id_ref
         if preview_body:
             snap["body"] = preview_body
         return snap
@@ -222,20 +197,16 @@ async def stream_mcp_analysis(cell_info: dict, edited_text: str, account=None, r
         return f"AI analysis call exception：{detail}"
 
     async def run_mcp_flow():
-        nonlocal job_id_ref
         try:
             async with connect_mcp("admin", account) as session:
-                if not job_id_ref:
-                    submitted = await call_tool(session, tool_name, submit_args)
-                    job_id_ref = submitted.get("job_id")
-                    if not job_id_ref:
-                        raise MCPServiceError("MCP did not return an analysis job ID.")
-                # The job's live progress is a file on the MCP host, so this watch attaches
-                # whether we just submitted it or are reconnecting after a reload/timeout.
+                submitted = await call_tool(session, tool_name, submit_args)
+                job_id = submitted.get("job_id")
+                if not job_id:
+                    raise MCPServiceError("MCP did not return an analysis job ID.")
                 final_state = await call_tool(
                     session,
                     "watch_job",
-                    {"job_id": job_id_ref, "stream_analysis": True},
+                    {"job_id": job_id, "stream_analysis": True},
                     emit=on_mcp_event,
                     watch=True,
                 )
@@ -247,16 +218,12 @@ async def stream_mcp_analysis(cell_info: dict, edited_text: str, account=None, r
             answer = analysis_failure(exc.detail if isinstance(exc.detail, str) else str(exc.detail))
         except Exception as exc:
             answer = analysis_failure(exc)
-        final_snapshot = {
+        put_latest({
             "status": "success",
             "header": stock_header,
             "body": answer,
             "stock_analysis": not is_custom_query,
-            "updated_ts": time_time(),
-        }
-        if job_id_ref:
-            final_snapshot["job_id"] = job_id_ref
-        put_latest(final_snapshot)
+        })
 
     worker = asyncio.create_task(run_mcp_flow())
     try:
@@ -276,34 +243,15 @@ async def stream_mcp_analysis(cell_info: dict, edited_text: str, account=None, r
                 if snapshot["status"] == "success":
                     return
     except TimeoutError:
-        if job_id_ref:
-            # The Dash callback is ending but the MCP job is still alive on the server. Leave
-            # the panel loading (so the persisted task keeps its job_id) and tell the reader a
-            # refresh will resume the live stream -- the reconnect callback reattaches via
-            # watch_job instead of surfacing a dead "timed out" message.
-            body = f"{preview_body}\n\n{RESUME_REFRESH_HINT}" if preview_body else RESUME_REFRESH_HINT
-            yield {
-                **task_context,
-                "status": "loading",
-                "header": stock_header,
-                "body": body,
-                "progress": progress_messages.copy(),
-                "thinking": thinking_text or _format_reasoning_fallback(reasoning_summary),
-                "show_full_process": show_full_process,
-                "stock_analysis": not is_custom_query,
-                "job_id": job_id_ref,
-                "updated_ts": time_time(),
-            }
-        else:
-            timeout_msg = "⚠️ Analysis timed out; please check and try again."
-            body = f"{preview_body}\n\n{timeout_msg}" if preview_body else timeout_msg
-            yield {
-                **task_context,
-                "status": "timeout",
-                "header": stock_header,
-                "body": body,
-                "stock_analysis": not is_custom_query,
-            }
+        timeout_msg = "⚠️ Analysis timed out; please check and try again."
+        body = f"{preview_body}\n\n{timeout_msg}" if preview_body else timeout_msg
+        yield {
+            **task_context,
+            "status": "timeout",
+            "header": stock_header,
+            "body": body,
+            "stock_analysis": not is_custom_query,
+        }
     finally:
         if not worker.done():
             worker.cancel()
@@ -412,67 +360,35 @@ class TableCallback:
             State(analysis_id("analysis-visible", MATCH), "data"),
         )
 
-        # Per-page boot token held in a memory store: it is minted once when the document
-        # loads and never changes again on that page, so it transitions None -> token exactly
-        # one time per reload. The reconnect callback below triggers on it, giving us a "the
-        # page just loaded" signal without any timer or polling.
-        app.clientside_callback(
-            """function(tick, current) {
-                if (current) { return window.dash_clientside.no_update; }
-                return Math.random().toString(36).slice(2);
-            }""",
-            Output(analysis_id("analysis-epoch", MATCH), "data"),
-            Input(analysis_id("analysis-refresh", MATCH), "n_intervals"),
-            State(analysis_id("analysis-epoch", MATCH), "data"),
-        )
-
-        @callback(
-            Output(analysis_id("analysis-task", MATCH), "data", allow_duplicate=True),
-            Input(analysis_id("analysis-epoch", MATCH), "data"),
-            State(analysis_id("analysis-task", MATCH), "data"),
-            prevent_initial_call=True,
-            compress_payload=True,
-            compress_threshold=5_000,
-        )
-        async def reconnect_analysis(epoch, task):
-            """Reattach to an analysis that outlived the page that started it.
-
-            ``analysis-epoch`` is minted once per reload, so this runs a single time when the
-            page comes back -- never on a timer. It only acts on a persisted task that is still
-            running and carries a ``job_id``, and it resumes through the read-only ``watch_job``
-            stream, so a reload (or a timed-out callback) finishes on its own instead of freezing
-            on a stale spinner. Because the trigger never changes while the stream runs, this
-            cannot race itself or the freshly-started stream from ``start_ai``.
-            """
-            if not epoch or not _analysis_running(task) or not task.get("job_id"):
-                return  # generator yields nothing -> analysis-task is left untouched
-            claims = session_claims()
-            if claims.get("role") != "admin":
-                return
-            cell_info = task.get("selection")
-            if not cell_info:
-                return
-            async for snapshot in stream_mcp_analysis(
-                cell_info, task.get("prompt") or "", account=claims.get("user_id"), resume=task,
-            ):
-                yield snapshot
-
         @callback(
             Output(analysis_id("ai_summary_box", MATCH), "value"),
+            Output(analysis_id("analysis-preset-template", MATCH), "data"),
             Input({"type": "ai-summary-prompt-preset", "index": ALL, "scope": MATCH}, "n_clicks"),
             Input(analysis_id("analysis-visible", MATCH), "data"),
             State(analysis_id("ai_summary_box", MATCH), "value"),
+            State(analysis_id("analysis-preset-template", MATCH), "data"),
             prevent_initial_call=True,
         )
-        def update_analysis_prompt(clicks, task, current_text):
+        def update_analysis_prompt(clicks, task, current_text, stored_template):
             triggered = ctx.triggered_id
             if triggered is None:
-                return no_update
+                return no_update, no_update
             if triggered["type"] == "analysis-visible":
-                return "" if task and current_text and current_text.strip() == task["prompt"] else no_update
+                # A finished analysis restores the box to empty once it still shows only the
+                # preset summary (the full template lives in the store, not the visible editor).
+                if task and current_text and is_task_preset_summary(task, current_text):
+                    return "", None
+                return no_update, no_update
             if not any(clicks or []):
-                return no_update
-            return common_prompt_summary(triggered["index"]) or no_update
+                return no_update, no_update
+            template = common_prompt_for_value(triggered["index"])
+            if template is None:
+                return no_update, no_update
+            summary = common_prompt_summary_for_value(triggered["index"]) or ""
+            # Clicking the active preset again clears the selection.
+            if (current_text or "").strip() == summary.strip() and stored_template == template:
+                return "", None
+            return summary, template
 
         @callback(
             Output(
@@ -814,24 +730,24 @@ class TableCallback:
             State(analysis_id("store_selected_cell_info", MATCH), "data"),
             State(analysis_id("ai_summary_box", MATCH), "value"),
             State(analysis_id("analysis-task", MATCH), "data"),
+            State(analysis_id("analysis-preset-template", MATCH), "data"),
             prevent_initial_call=True,
             compress_payload=True,
             compress_threshold=5_000,
         )
-        async def start_ai(auto_clicks, cell_info, current_text, task):
+        async def start_ai(auto_clicks, cell_info, current_text, task, preset_template):
             claims = session_claims()
-            if not auto_clicks or claims.get("role") != "admin":
-                return
-            # A stream is already running for this panel -- either one this page just started
-            # or one reconnect_analysis is reattaching to after a reload. The button is hidden
-            # while running, so a click here would only double-submit; ignore it.
-            if _analysis_running(task):
+            if claims.get("role") != "admin" or _analysis_running(task) or not auto_clicks:
                 return
             cell_info = _selected_analysis_cell(task, cell_info)
             if not cell_info:
                 return
 
             edited_text = (current_text or "").strip()
+            # The editor shows only a preset's short summary; send the stored full template
+            # unless the user actually typed their own text over it.
+            if preset_template and is_preset_summary(edited_text):
+                edited_text = preset_template
             async for snapshot in stream_mcp_analysis(
                 cell_info, edited_text, account=claims.get("user_id"),
             ):

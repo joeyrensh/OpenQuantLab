@@ -17,15 +17,11 @@ def analysis_id(kind, scope):
 
 
 def analysis_task_stores():
-    # Mounted in the application shell. ``analysis-task`` persists to sessionStorage so a
-    # running analysis (with its MCP job_id) survives a page reload and reconnect_analysis can
-    # reattach to it; ``analysis-epoch`` stays in memory so it is minted fresh once per reload
-    # and acts as the one-shot "the page just loaded" trigger for that reconnect.
-    stores = []
-    for scope in (*STRATEGY_ANALYSIS_SCOPES, BACKTEST_ANALYSIS_SCOPE):
-        stores.append(dcc.Store(id=analysis_id("analysis-task", scope), storage_type="session"))
-        stores.append(dcc.Store(id=analysis_id("analysis-epoch", scope)))
-    return stores
+    # Mounted in the application shell. Memory stores reset on document reload.
+    return [
+        dcc.Store(id=analysis_id("analysis-task", scope))
+        for scope in (*STRATEGY_ANALYSIS_SCOPES, BACKTEST_ANALYSIS_SCOPE)
+    ]
 
 
 def build_analysis_panel(scope, market):
@@ -58,6 +54,9 @@ def build_analysis_panel(scope, market):
             dcc.Store(id=analysis_id("analysis-visible", scope)),
             dcc.Store(id=analysis_id("analysis-market", scope), data=market),
             dcc.Store(id=analysis_id("store_selected_cell_info", scope)),
+            # Holds the full template of the selected preset; the visible textarea only
+            # shows a short summary so the panel never dumps the entire prompt.
+            dcc.Store(id=analysis_id("analysis-preset-template", scope)),
             html.Div(
                 className="ai-analysis-panel",
                 style={"height": "auto", "whiteSpace": "pre-wrap", "width": "100%", "lineHeight": "1.6"},

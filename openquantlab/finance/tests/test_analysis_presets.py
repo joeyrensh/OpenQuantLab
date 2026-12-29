@@ -74,3 +74,26 @@ class PromptPresetTest(TestCase):
         self.assertIn("最新财报", prompt)
         self.assertIn("现金流", prompt)
 
+    def test_presets_show_summary_but_send_full_template(self):
+        from finance.dashreport.pages.common_prompt_presets import (
+            common_prompt_summary_for_value,
+            common_prompt_for_value,
+            is_preset_summary,
+            preset_template_for_summary,
+        )
+
+        for preset in self.presets:
+            value = preset["value"]
+            summary = common_prompt_summary_for_value(value)
+            # The visible editor shows a short summary, never the whole template.
+            self.assertTrue(summary, value)
+            self.assertLess(len(summary), len(preset["prompt"]), value)
+            self.assertNotEqual(summary, preset["prompt"], value)
+            # The summary round-trips back to the full template that is actually sent.
+            self.assertEqual(preset_template_for_summary(summary), common_prompt_for_value(value), value)
+            self.assertTrue(is_preset_summary(summary), value)
+
+        # Free text a user types is not mistaken for a preset summary.
+        self.assertFalse(is_preset_summary("some custom question about a stock"))
+        self.assertIsNone(preset_template_for_summary("some custom question about a stock"))
+
