@@ -41,8 +41,8 @@ providers:
         json_schema_models: [qwen3.7-max]
         json_object_models: [qwen3.7-max]
     tools:
-    - type: web_search
-    - type: web_extractor
+      - type: web_search
+      - type: web_extractor
     extra_body:
       enable_thinking: true
 
@@ -60,8 +60,8 @@ providers:
         json_schema_models: [qwen4-max]
         json_object_models: [qwen4-max]
     tools:
-    - type: web_search
-    - type: web_extractor
+      - type: web_search
+      - type: web_extractor
     request_params:
       reasoning:
         effort: low
@@ -83,8 +83,8 @@ providers:
         json_schema_models: [deepseek-v4.1-flash]
         json_object_models: [deepseek-v4.1-flash]
     tools:
-    - type: web_search
-    - type: web_extractor
+      - type: web_search
+      - type: web_extractor
     request_params:
       reasoning:
         effort: low
@@ -103,8 +103,8 @@ providers:
         json_schema_models: [qwen3.8-flash]
         json_object_models: [qwen3.8-flash]
     tools:
-    - type: web_search
-    - type: web_extractor
+      - type: web_search
+      - type: web_extractor
     request_params:
       reasoning:
         effort: low
@@ -125,7 +125,7 @@ providers:
         json_schema_models: [gpt-6.2-sol]
         json_object_models: [gpt-6.2-sol]
     tools:
-    - type: web_search
+      - type: web_search
 
 retention:
   login_session_seconds: 86400
@@ -143,7 +143,7 @@ features:
     # Idle time before a conversation and its stock lists expire, in seconds.
     session_idle_seconds: 7200
     # Maximum number of conversations retained by the server.
-    max_conversations: 256
+    max_conversations: 128
     # Most recent instrument lists retained per tab (1–100).
     max_stock_lists: 8
     max_history_turns: 10

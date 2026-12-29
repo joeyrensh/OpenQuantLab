@@ -868,6 +868,15 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
         for col in columns
         if col["type"] == "numeric"
     ]
+    # DIVIDEND stays a text column so a stock with no payout can render "-" (a numeric/ratio
+    # column would blank NaN), but it still shows numeric values, so put the whole column on the
+    # number font (including the "-") to match the other numeric columns.
+    if any(col["id"] == "DIVIDEND" for col in columns):
+        numeric_cell_styles.append({
+            "if": {"column_id": "DIVIDEND"},
+            "fontFamily": "var(--font-family-number)",
+            "fontWeight": "var(--font-weight-number)",
+        })
     style_data_conditional = numeric_cell_styles + style_data_conditional
 
     style_header_conditional = []
