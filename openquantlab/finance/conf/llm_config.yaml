@@ -143,7 +143,7 @@ features:
     # Idle time before a conversation and its stock lists expire, in seconds.
     session_idle_seconds: 7200
     # Maximum number of conversations retained by the server.
-    max_conversations: 128
+    max_conversations: 256
     # Most recent instrument lists retained per tab (1–100).
     max_stock_lists: 8
     max_history_turns: 10
@@ -214,7 +214,7 @@ features:
       schema_name: market_report
     request_params:
       reasoning:
-        effort: low
+        effort: high
 chat_limits:
   argument_limit_bytes: 65536
   analysis_preview_limit: 50000

@@ -14,6 +14,13 @@ from typing import Literal
 
 from finance import FINANCE_ROOT
 from finance.dashreport.pages.cron_manager import CronManager
+from finance.utility import app_config as _app_config
+from finance.utility.app_config import (
+    RUNTIME_LIVE_KEYS,
+    RUNTIME_RESTART_REQUIRED,
+    validate_runtime_patch,
+    validate_runtime_values,
+)
 
 VIEWS = ("cn", "us", "cn_dynamic", "us_dynamic")
 MAIN_CHARTS = (
@@ -55,7 +62,7 @@ DEFAULT_CONFIG = CONFIG.with_name("default_scoring_weights.json")
 WRITABLE = {
     "weights", "sub_weights", "stock_filter", "chart_display",
     "grouping_settings_cn", "grouping_settings_us", "grouping_settings_etf",
-    "backtest_settings", "schedule_settings",
+    "backtest_settings", "schedule_settings", "runtime",
 }
 SELECTION_KEYS = {"weights", "sub_weights", "stock_filter"}
 CRON = {
@@ -222,8 +229,17 @@ def backtest_result(run_id: str) -> dict:
 def settings(source: Literal["active", "default"] = "active") -> dict:
     path = CONFIG if source == "active" else DEFAULT_CONFIG
     raw = path.read_bytes()
+    # The revision is informational: saves are last-write-wins, so nothing vetoes a write with it.
+    # For the active file it still covers llm_config.yaml as well as the JSON, because the runtime
+    # section is stored in both, so a caller can tell whether either file moved since it last read.
+    # The default template is never written by save_settings, so it keeps a JSON-only digest.
+    revision = (
+        _app_config.config_revision(path)
+        if source == "active"
+        else hashlib.sha256(raw).hexdigest()
+    )
     return {
-        "source": source, "revision": hashlib.sha256(raw).hexdigest(),
+        "source": source, "revision": revision,
         "parameters": json.loads(raw), "writable_sections": sorted(WRITABLE),
     }
 
@@ -318,12 +334,27 @@ def backtest_configuration(overrides: dict | None) -> dict | None:
     }
 
 
-def save_settings(patch: dict, expected_revision: str) -> dict:
+def save_settings(patch: dict, expected_revision: str | None = None) -> dict:
+    """Apply a partial settings patch; the newest save wins.
+
+    ``expected_revision`` is accepted for call compatibility but deliberately not enforced: these
+    are superadmin-only settings with no real concurrent writer, and a token derived from an earlier
+    read goes stale whenever the other service (or an editor) touches either file first, which only
+    blocks a legitimate save. What is still enforced is correctness of the submitted values,
+    including the cross-field runtime ceiling against the merged result.
+    """
     old = settings()
-    if old["revision"] != expected_revision:
-        raise ValueError("Active settings changed; call get_settings again before updating")
     if not patch or set(patch) - WRITABLE:
         raise ValueError("Only the listed writable settings sections can be updated")
+    # Validate the runtime patch before touching either file, so a rejected update cannot leave the
+    # JSON mirror and llm_config.yaml describing different limits. The ceiling is checked against the
+    # merged result so lowering only global_concurrency cannot drop it below the per-account quota.
+    runtime = patch.get("runtime")
+    if runtime is not None:
+        validate_runtime_values(runtime)
+        validate_runtime_patch(
+            runtime, {**old["parameters"].get("runtime", {}), **runtime}
+        )
     schedules = patch.get("schedule_settings", {})
     if not isinstance(schedules, dict) or set(schedules) - set(CronManager.SCRIPT_MAPPING.values()):
         raise ValueError("Unknown schedule fields")
@@ -335,11 +366,29 @@ def save_settings(patch: dict, expected_revision: str) -> dict:
     if not changed and not schedules:
         return {"status": "unchanged", "revision": old["revision"], "changed_sections": []}
 
+    if "runtime" in changed:
+        # Mirror the runtime section into the live llm_config.yaml the app actually reads, using the
+        # same helper and shared schema as the Settings page. Both files come from this one payload,
+        # so they cannot end up describing different limits.
+        from finance.dashreport.pages.settings import _write_llm_runtime
+
+        _write_llm_runtime(after["runtime"])
     saved = CronManager.save_config(
-        CONFIG, after, schedules=schedules, required=schedules, expected_revision=expected_revision,
+        CONFIG, after, schedules=schedules, required=schedules,
     )
     status = "saved" if changed or saved["cron_status"] == "updated" else "unchanged"
     response = {**saved, "status": status, "changed_sections": changed}
+    if "runtime" in changed:
+        # Report only the keys whose values actually moved, so the caller is not told to restart
+        # for a no-op field that merely appeared in the patch.
+        moved = {
+            key for key in patch["runtime"]
+            if old["parameters"].get("runtime", {}).get(key) != after["runtime"][key]
+        }
+        response["runtime_effective"] = {
+            "requires_restart": sorted(moved & set(RUNTIME_RESTART_REQUIRED)),
+            "live": sorted(moved & set(RUNTIME_LIVE_KEYS)),
+        }
     if SELECTION_KEYS.intersection(changed):
         try:
             from finance.dashreport.pages.settings import export_dynamic_list

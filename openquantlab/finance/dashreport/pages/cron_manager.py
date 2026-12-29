@@ -109,7 +109,13 @@ class CronManager:
 
     @classmethod
     def save_config(cls, path, config, *, schedules=None, required=(), expected_revision=None):
-        """Save active JSON and the requested crontab entries as one operation."""
+        """Save active JSON and the requested crontab entries as one operation.
+
+        ``expected_revision`` is the sha256 of the JSON bytes the caller last read. It only guards
+        against losing a write inside this same process's lock window; configuration is
+        superadmin-only and effectively single-writer, so callers that would rather have the newest
+        submit win outright (the settings page, MCP update_settings) pass None.
+        """
         path = Path(path)
         schedules = {key: cls.normalize_schedule(value) for key, value in (schedules or {}).items() if value or key in required}
         if schedules:

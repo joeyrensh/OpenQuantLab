@@ -693,11 +693,24 @@ def get_settings(source: Literal["active", "default"] = "active") -> dict[str, A
 
 
 @admin_server.tool(annotations=WRITE)
-def update_settings(patch: dict[str, Any], expected_revision: str) -> dict[str, Any]:
+def update_settings(patch: dict[str, Any], expected_revision: str = "") -> dict[str, Any]:
     """SUPERADMIN. Save a partial update to active settings.
-    Get expected_revision from get_settings first. Changes under schedule_settings
-    take five-field cron expressions and update both the active JSON and the
-    corresponding existing crontab entries.
+    The newest save wins, so no prior revision is required; expected_revision is
+    accepted only for compatibility and is not enforced. The patch is partial and
+    merges over the values currently on disk, so unrelated keys are preserved.
+    Changes under schedule_settings take five-field cron expressions and update both
+    the active JSON and the corresponding existing crontab entries.
+
+    The runtime section (session and concurrency limits) is accepted too and is written to both
+    the active JSON and llm_config.yaml, which is the file the app actually reads. Its keys are
+    per_account_concurrency, global_concurrency, global_backtest_concurrency, cron_concurrency,
+    planner_slots, login_session_seconds, submission_record_seconds, session_idle_seconds,
+    max_conversations and max_history_turns; each must be an integer within its documented bounds
+    and per_account_concurrency must not exceed global_concurrency. The response reports
+    runtime_effective: values under "live" apply to new chat messages immediately, while values
+    under "requires_restart" are read once at startup and only take effect after the owning service
+    restarts (the MCP service for concurrency and retention, Dash for planner slots and login
+    sessions). Tell the user which restart is needed instead of implying the change is instant.
     """
     admin()
     with LOCK:

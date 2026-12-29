@@ -47,7 +47,7 @@
         "login_session_seconds": 86400,
         "submission_record_seconds": 86400,
         "session_idle_seconds": 7200,
-        "max_conversations": 128,
+        "max_conversations": 256,
         "max_history_turns": 10
     },
     "grouping_settings_cn": {

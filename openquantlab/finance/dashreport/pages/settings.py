@@ -1,6 +1,5 @@
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -261,33 +260,17 @@ CHT_KEYS = list(_init_cfg_for_keys.get("chart_display", {}).keys())
 # Runtime section mirrors llm_config.yaml. Each key maps to a path in that file so a save
 # writes both the applied scoring_weights.json and the live llm_config.yaml. Defaults come from
 # default_scoring_weights.json so the card still renders if the active file predates this section.
-RUNTIME_LLM_PATHS = {
-    "per_account_concurrency": ("tasks", "per_account_concurrency"),
-    "global_concurrency": ("tasks", "global_concurrency"),
-    "global_backtest_concurrency": ("tasks", "global_backtest_concurrency"),
-    "cron_concurrency": ("tasks", "cron_concurrency"),
-    "planner_slots": ("tasks", "planner_slots"),
-    "login_session_seconds": ("retention", "login_session_seconds"),
-    "submission_record_seconds": ("retention", "submission_record_seconds"),
-    "session_idle_seconds": ("features", "mobile_chat", "session_idle_seconds"),
-    "max_conversations": ("features", "mobile_chat", "max_conversations"),
-    "max_history_turns": ("features", "mobile_chat", "max_history_turns"),
-}
-RUNTIME_KEYS = list(RUNTIME_LLM_PATHS.keys())
+# The schema lives in app_config so this page and the MCP adapter can never drift apart.
+from finance.utility import app_config as _app_config
+from finance.utility.app_config import (
+    RUNTIME_BOUNDS,
+    RUNTIME_LLM_PATHS,
+    validate_runtime_patch,
+    validate_runtime_values,
+)
+
+RUNTIME_KEYS = list(RUNTIME_LLM_PATHS)
 RUNTIME_DEFAULTS = _init_cfg_for_keys.get("runtime", {}) or load_default_config().get("runtime", {})
-# (min, max, step, integer?) bounds per runtime key, for input + validation.
-RUNTIME_BOUNDS = {
-    "per_account_concurrency": (1, 64, 1, True),
-    "global_concurrency": (1, 64, 1, True),
-    "global_backtest_concurrency": (1, 64, 1, True),
-    "cron_concurrency": (1, 64, 1, True),
-    "planner_slots": (1, 64, 1, True),
-    "login_session_seconds": (60, 604800, 60, True),
-    "submission_record_seconds": (60, 2592000, 60, True),
-    "session_idle_seconds": (60, 604800, 60, True),
-    "max_conversations": (1, 100000, 1, True),
-    "max_history_turns": (1, 200, 1, True),
-}
 
 _bt_cfg_for_keys = _init_cfg_for_keys.get("backtest_settings", {})
 BT_MACD_KEYS = list(_bt_cfg_for_keys.get("macd", {}).keys())
@@ -589,8 +572,12 @@ def build_runtime_card(cfg):
             dbc.CardBody(
                 [
                     html.P(
-                        "These mirror llm_config.yaml (tasks / retention / chat). Saving writes that file too; "
-                        "the MCP service picks the concurrency limits up on its next restart.",
+                        "These mirror llm_config.yaml (tasks / retention / chat), so saving writes "
+                        "both this file and that one. Concurrency, planner slots and the retention "
+                        "limits are read once at startup, so restart the MCP service (and Dash for "
+                        "planner slots / login session) to apply them; the chat limits "
+                        "(session idle, max conversations, max history turns) apply to new messages "
+                        "immediately.",
                         className="scoring-instructions mb-3",
                     ),
                     *row_list,
@@ -602,39 +589,70 @@ def build_runtime_card(cfg):
     )
 
 
+def _llm_config_lock(target: Path):
+    """Advisory lock guarding llm_config.yaml against concurrent Dash + MCP writers.
+
+    Both entry points rewrite the whole file round-trip, so without a shared lock the last writer
+    would silently drop the other's keys. The lock lives in a sidecar file because the target may
+    not exist yet; the sidecar is created with O_CREAT so two racers still take the same inode.
+    """
+    import fcntl
+    from contextlib import contextmanager
+
+    @contextmanager
+    def acquire():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        sidecar = target.with_name(f".{target.name}.lock")
+        handle = os.open(str(sidecar), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(handle)
+
+    return acquire()
+
+
 def _write_llm_runtime(values: dict) -> None:
-    """Persist runtime values into llm_config.yaml, preserving comments via ruamel round-trip."""
+    """Persist runtime values into llm_config.yaml, preserving comments via ruamel round-trip.
+
+    Bounds are validated before the file is opened, and the concurrency ceiling against the values
+    already in llm_config.yaml, so a partial write cannot leave the two limits in an impossible
+    pair. The path is read from app_config at call time so callers (and tests) can retarget it.
+    """
     from ruamel.yaml import YAML
 
-    from finance.utility.app_config import APP_CONFIG_PATH
+    validate_runtime_values(values)
+    target = Path(_app_config.APP_CONFIG_PATH)
+    with _llm_config_lock(target):
+        yaml = YAML(typ="rt")
+        yaml.preserve_quotes = True
+        yaml.indent(mapping=2, sequence=4, offset=2)
+        data = yaml.load(target.read_text(encoding="utf-8")) if target.exists() else {}
+        data = data or {}
+        # Read the limits already in force from llm_config.yaml, walking each mapped path the same
+        # way the write below does, so the ceiling check judges the real current pair.
+        def _current_value(path):
+            node = data
+            for segment in path:
+                if not isinstance(node, dict):
+                    return None
+                node = node.get(segment)
+            return node
 
-    yaml = YAML(typ="rt")
-    yaml.preserve_quotes = True
-    yaml.indent(mapping=2, sequence=4, offset=2)
-    data = yaml.load(APP_CONFIG_PATH.read_text(encoding="utf-8")) or {}
-    for key, path in RUNTIME_LLM_PATHS.items():
-        if key not in values:
-            continue
-        node = data
-        for segment in path[:-1]:
-            node = node.setdefault(segment, {})
-        node[path[-1]] = values[key]
-    # Validate the concurrency ceiling the same way the app does at startup, before writing.
-    tasks = data.get("tasks") or {}
-    per_account = tasks.get("per_account_concurrency")
-    global_limit = tasks.get("global_concurrency")
-    if (
-        isinstance(per_account, int)
-        and isinstance(global_limit, int)
-        and per_account > global_limit
-    ):
-        raise ValueError("per_account_concurrency must not exceed global_concurrency")
-    tmp = APP_CONFIG_PATH.with_suffix(".yaml.tmp")
-    with tmp.open("w", encoding="utf-8") as handle:
-        yaml.dump(data, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, APP_CONFIG_PATH)
+        current = {key: _current_value(path) for key, path in RUNTIME_LLM_PATHS.items()}
+        for key, value in validate_runtime_patch(values, current).items():
+            path = RUNTIME_LLM_PATHS[key]
+            node = data
+            for segment in path[:-1]:
+                node = node.setdefault(segment, {})
+            node[path[-1]] = value
+        tmp = target.with_suffix(".yaml.tmp")
+        with tmp.open("w", encoding="utf-8") as handle:
+            yaml.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
 
 
 def format_to_sci(val) -> str:
@@ -1950,15 +1968,18 @@ def register_callbacks(app: Dash):
                 )
             else:
                 try:
+                    # The runtime mirror rewrites llm_config.yaml with the same submit payload, so the
+                    # two files cannot diverge within a save. Configuration writes are superadmin-only
+                    # and effectively single-writer, so the last save wins rather than being vetoed by
+                    # a revision token that goes stale across an out-of-band or other-service write.
+                    if runtime_dict != current_cfg.get("runtime"):
+                        _write_llm_runtime(runtime_dict)
                     saved = CronManager.save_config(
                         JSON_FILE_PATH,
                         current_cfg,
                         schedules=schedule_dict,
                         required={key for key, value in schedule_dict.items() if old_schedule.get(key) != value},
-                        expected_revision=sha256(raw_config).hexdigest(),
                     )
-                    # Mirror the runtime section into the live llm_config.yaml the app reads.
-                    _write_llm_runtime(runtime_dict)
                     if save_as_default:
                         active = Path(JSON_FILE_PATH).read_bytes()
                         Path(DEFAULT_JSON_FILE_PATH).write_bytes(active)
