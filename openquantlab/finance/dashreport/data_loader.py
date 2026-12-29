@@ -51,6 +51,7 @@ class ReportDataLoader:
             "AVG DAYS",
         ],
         "formats": {
+            "IDX": ("int",),
             "OPEN": ("int",),
             "L5 OPEN": ("int",),
             "L5 CLOSE": ("int",),
@@ -92,6 +93,7 @@ class ReportDataLoader:
             "STRATEGY",
         ],
         "formats": {
+            "IDX": ("int",),
             "BASE": ("float",),
             "ADJBASE": ("float",),
             "PNL": ("int", "format"),
@@ -132,6 +134,7 @@ class ReportDataLoader:
             "STRATEGY",
         ],
         "formats": {
+            "IDX": ("int",),
             "TOTAL VALUE": ("float",),
             "PE": ("float",),
             "DIVIDEND": ("text",),

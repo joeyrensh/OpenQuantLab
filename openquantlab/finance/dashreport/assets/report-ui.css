@@ -714,6 +714,11 @@
   font-family: inherit !important;
 }
 
+/* Numeric column header right-alignment is applied inline via style_header_conditional in utils.py
+   (textAlign keyed on column_id). A CSS class cannot win here: the header <th> carries an inline
+   "text-align: left" from style_header, and Dash's column class_name / conditional "class" only
+   reach cells, never the <th>. Text columns keep their table-wide left alignment. */
+
 #page-content .default-table .dash-spreadsheet-inner tr:hover td {
   border-bottom-color: var(--blue-line-color) !important;
 }

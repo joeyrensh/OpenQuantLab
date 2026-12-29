@@ -868,11 +868,12 @@ class BacktestPage:
             df = df[cols]
             cols_format = {
                 "DATE": ("date", "format"),
+                "TOTAL VALUE": ("float",),
                 "PRICE": ("float",),
                 "PNL RATIO": ("ratio", "format"),
                 "VOLUME": ("float",),
                 "INDUSTRY": ("text",),
-                "PE": ("text",),
+                "PE": ("float",),
                 "DIVIDEND": ("text",),
                 "TYPE": ("text", "format"),
             }

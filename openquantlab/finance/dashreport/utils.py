@@ -309,7 +309,7 @@ def data_bars(df, column, source_values=None):
             "backgroundClip": "padding-box",
             "minWidth": _ratio_bar_min_width(label_width_em),
             "borderRadius": "0",
-            "textAlign": "left",
+            "textAlign": "right",
             "verticalAlign": "middle",
             "paddingLeft": track_start,
             "paddingRight": cell_padding_inline,
@@ -392,8 +392,8 @@ def _discrete_background_color_bins_with_style(
     elif visual == "bottom-line":
         mid_style.update(
             {
-                "textAlign": "left",
-                "paddingLeft": _css_length(cell_padding_px),
+                "textAlign": "right",
+                "paddingRight": _css_length(cell_padding_px),
             }
         )
     styles.append(mid_style)
@@ -450,11 +450,11 @@ def _discrete_background_color_bins_with_style(
         elif visual == "bottom-line":
             style.update(
                 {
-                    # Draw a centered, solid-color underline narrower than
-                    # the cell so adjacent cells remain visually separated.
+                    # Draw a right-anchored, solid-color underline narrower than
+                    # the cell so it sits under the right-aligned numeric value.
                     "background": (
                         "linear-gradient(90deg, {color} 0, {color} 100%) "
-                        "left bottom / {width_pct} {line_width} no-repeat"
+                        "right bottom / {width_pct} {line_width} no-repeat"
                     ).format(
                         color=mixed_color,
                         width_pct=(
@@ -464,8 +464,8 @@ def _discrete_background_color_bins_with_style(
                         ),
                         line_width=_css_length(line_width_px),
                     ),
-                    "textAlign": "left",
-                    "paddingLeft": _css_length(cell_padding_px),
+                    "textAlign": "right",
+                    "paddingRight": _css_length(cell_padding_px),
                 }
             )
         elif visual == "heatmap":
@@ -705,6 +705,9 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
                 "placeholder_text": "Search",
                 "case": "sensitive",
             }
+            # NOTE: numeric header alignment is done via style_header_conditional (inline
+            # textAlign keyed on column_id) further below, because Dash's column class_name and
+            # conditional "class" only reach cells, never the header <th> (verified on live DOM).
     # Preserve original values only for columns whose displayed content changes
     # and is still needed by callbacks/highlighting.
     for col in ("SYMBOL", "NAME"):
@@ -858,12 +861,15 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
     )
 
     # Keep numeric table values on the shared typography tokens so their face,
-    # size, and weight can be tuned in CSS without affecting text columns.
+    # size, and weight can be tuned in CSS without affecting text columns. Right-align the
+    # int/float/ratio columns (type "numeric") to match the chat tables' ".numeric" rule; the
+    # remaining columns keep the table-wide style_cell left alignment.
     numeric_cell_styles = [
         {
             "if": {"column_id": col["id"]},
             "fontFamily": "var(--font-family-number)",
             "fontWeight": "var(--font-weight-number)",
+            "textAlign": "right",
         }
         for col in columns
         if col["type"] == "numeric"
@@ -876,10 +882,26 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             "if": {"column_id": "DIVIDEND"},
             "fontFamily": "var(--font-family-number)",
             "fontWeight": "var(--font-weight-number)",
+            "textAlign": "right",
         })
     style_data_conditional = numeric_cell_styles + style_data_conditional
 
     style_header_conditional = []
+    # Right-align ONLY numeric column headers to match their right-aligned cells (chat's
+    # ".numeric" rule). We must set an inline textAlign via style_header_conditional keyed on
+    # column_id: the <th> carries an inline "text-align: left" from style_header, so a CSS class
+    # cannot win, and Dash's column class_name / conditional "class" only reach cells, never the
+    # header <th> (verified against the live DOM). column_id header conditionals DO apply (the
+    # ratio minWidth rule below already relies on it), so this overrides just numeric headers.
+    # Text columns (Industry/Trend/Name) keep their table-wide left alignment.
+    style_header_conditional = [
+        {
+            "if": style["if"],
+            "textAlign": "right",
+            "paddingRight": "2px",
+        }
+        for style in numeric_cell_styles
+    ] + style_header_conditional
 
     for col in original_df.columns:
         if (
