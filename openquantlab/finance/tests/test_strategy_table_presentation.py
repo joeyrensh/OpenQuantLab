@@ -43,6 +43,32 @@ class StrategyTablePresentationTest(TestCase):
             self.assertEqual(new["df"].at[0, "STRATEGY CNT"], 3)
             self.assertEqual(new["df"].at[0, "MAX DD"], -0.05)
 
+    def test_dividend_column_position_and_default(self):
+        with TemporaryDirectory() as directory, patch.object(ReportDataLoader, "DATA_PATH", Path(directory)):
+            root = Path(directory)
+            # Unknown symbols (no trailing dividend / not in the market snapshot) render as "-".
+            pd.DataFrame([{"SYMBOL": "ZZZNOTREAL", "NAME": "X", "PE": 10}]).to_csv(
+                root / "cn_stockdetail.csv"
+            )
+            detail = ReportDataLoader.load("cn", ("detail",))["detail"]
+            cols = detail["columns"]
+            self.assertEqual(cols[cols.index("PE") + 1], "DIVIDEND")
+            self.assertEqual(detail["df"].at[0, "DIVIDEND"], "-")
+            self.assertEqual(detail["formats"]["DIVIDEND"], ("text",))
+
+            pd.DataFrame([{"SYMBOL": "ZZZNOTREAL", "NAME": "X", "PE": 10}]).to_csv(
+                root / "cn_stockdetail_short.csv"
+            )
+            short = ReportDataLoader.load("cn", ("detail_short",))["detail_short"]
+            scols = short["columns"]
+            self.assertEqual(scols[scols.index("PE") + 1], "DIVIDEND")
+
+            # ETF excludes PE, so DIVIDEND must land right after Mkt Cap (TOTAL VALUE).
+            pd.DataFrame([{"SYMBOL": "ZZZNOTREAL", "NAME": "X"}]).to_csv(root / "cnetf.csv")
+            etf = ReportDataLoader.load("cn", ("cn_etf",))["cn_etf"]
+            ecol = etf["columns"]
+            self.assertEqual(ecol[ecol.index("TOTAL VALUE") + 1], "DIVIDEND")
+
     def test_dash_and_chat_share_labels_column_order_and_pinning(self):
         state_dir = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {"OPENQUANT_DASH_AUTH_DB": str(Path(state_dir) / "auth.sqlite3")}))

@@ -17,6 +17,7 @@ from finance.dashreport.backtest_tasks import (
 from finance.dashreport.chart_builder import ChartBuilder
 from finance.dashreport.pages.chart_callback import ChartCallback
 from finance.dashreport.utils import Header, make_dash_format_table
+from finance.dashreport.data_loader import ReportDataLoader
 from finance.utility.toolkit import ToolKit
 from finance.utility.backtrader_exec import BacktraderExec
 from finance import FINANCE_ROOT
@@ -851,7 +852,20 @@ class BacktestPage:
                 "strategy": "STRATEGY",
             }
             df = df.rename(columns=rename_map)
-            df = df[[v for k, v in rename_map.items() if v in df.columns]]
+            cols = [v for k, v in rename_map.items() if v in df.columns]
+            market = data.get("market", "cn")
+            # Trailing-12-month dividend yield (latest close), consistent with the strategy
+            # tables; symbols with no trailing dividend render as "-". Inserted right after P/E.
+            dividend_map = ReportDataLoader.dividend_yield_map(market)
+            df["DIVIDEND"] = (
+                df["SYMBOL"].astype(str).str.strip().str.upper().map(dividend_map).fillna("-")
+                if "SYMBOL" in df.columns else "-"
+            )
+            if "PE" in cols:
+                cols.insert(cols.index("PE") + 1, "DIVIDEND")
+            else:
+                cols.append("DIVIDEND")
+            df = df[cols]
             cols_format = {
                 "DATE": ("date", "format"),
                 "PRICE": ("float",),
@@ -859,6 +873,7 @@ class BacktestPage:
                 "VOLUME": ("float",),
                 "INDUSTRY": ("text",),
                 "PE": ("text",),
+                "DIVIDEND": ("text",),
                 "TYPE": ("text", "format"),
             }
             stock_list = data.get("s", [])
@@ -870,7 +885,6 @@ class BacktestPage:
                 .head(1)
             )
             df = df.drop(columns=["_order"])
-            market = data.get("market", "cn")
             trade_date = get_default_date(market)
             return make_dash_format_table(df, cols_format, market, trade_date, "trade")
 

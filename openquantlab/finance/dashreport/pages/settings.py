@@ -86,6 +86,18 @@ LABEL_MAPPING = {
     "minichart_time_range": "Mini Chart Time Range",
     "kline_limit": "Max Klines",
     "min_kline_time_range": "Min Kline Time Range",
+    # 运行时（会话 / 并发）——镜像 llm_config.yaml
+    "runtime": "Session & Concurrency",
+    "per_account_concurrency": "Per-Account Concurrency",
+    "global_concurrency": "Global Analysis Concurrency",
+    "global_backtest_concurrency": "Global Backtest Concurrency",
+    "cron_concurrency": "Scheduled Job Concurrency",
+    "planner_slots": "Planner Slots",
+    "login_session_seconds": "Login Session (s)",
+    "submission_record_seconds": "Submission Retention (s)",
+    "session_idle_seconds": "Chat Session Idle (s)",
+    "max_conversations": "Max Conversations",
+    "max_history_turns": "Max History Turns",
     # 股票分组设置
     "grouping_settings": "Market & Grouping Settings",
     "market": "Target Market Config",
@@ -245,6 +257,37 @@ SCORING_GROUPS = {
 WEIGHT_UNITS = 100
 STK_KEYS = list(_init_cfg_for_keys.get("stock_filter", {}).keys())
 CHT_KEYS = list(_init_cfg_for_keys.get("chart_display", {}).keys())
+
+# Runtime section mirrors llm_config.yaml. Each key maps to a path in that file so a save
+# writes both the applied scoring_weights.json and the live llm_config.yaml. Defaults come from
+# default_scoring_weights.json so the card still renders if the active file predates this section.
+RUNTIME_LLM_PATHS = {
+    "per_account_concurrency": ("tasks", "per_account_concurrency"),
+    "global_concurrency": ("tasks", "global_concurrency"),
+    "global_backtest_concurrency": ("tasks", "global_backtest_concurrency"),
+    "cron_concurrency": ("tasks", "cron_concurrency"),
+    "planner_slots": ("tasks", "planner_slots"),
+    "login_session_seconds": ("retention", "login_session_seconds"),
+    "submission_record_seconds": ("retention", "submission_record_seconds"),
+    "session_idle_seconds": ("features", "mobile_chat", "session_idle_seconds"),
+    "max_conversations": ("features", "mobile_chat", "max_conversations"),
+    "max_history_turns": ("features", "mobile_chat", "max_history_turns"),
+}
+RUNTIME_KEYS = list(RUNTIME_LLM_PATHS.keys())
+RUNTIME_DEFAULTS = _init_cfg_for_keys.get("runtime", {}) or load_default_config().get("runtime", {})
+# (min, max, step, integer?) bounds per runtime key, for input + validation.
+RUNTIME_BOUNDS = {
+    "per_account_concurrency": (1, 64, 1, True),
+    "global_concurrency": (1, 64, 1, True),
+    "global_backtest_concurrency": (1, 64, 1, True),
+    "cron_concurrency": (1, 64, 1, True),
+    "planner_slots": (1, 64, 1, True),
+    "login_session_seconds": (60, 604800, 60, True),
+    "submission_record_seconds": (60, 2592000, 60, True),
+    "session_idle_seconds": (60, 604800, 60, True),
+    "max_conversations": (1, 100000, 1, True),
+    "max_history_turns": (1, 200, 1, True),
+}
 
 _bt_cfg_for_keys = _init_cfg_for_keys.get("backtest_settings", {})
 BT_MACD_KEYS = list(_bt_cfg_for_keys.get("macd", {}).keys())
@@ -503,6 +546,95 @@ def build_chart_display_card(cfg):
         ],
         className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
     )
+
+
+def build_runtime_card(cfg):
+    """Session & concurrency inputs whose values are mirrored into llm_config.yaml on save."""
+    runtime_cfg = {**RUNTIME_DEFAULTS, **(cfg.get("runtime", {}) or {})}
+    row_list = []
+    for k in RUNTIME_KEYS:
+        min_v, max_v, step_v, is_int = RUNTIME_BOUNDS[k]
+        value = runtime_cfg.get(k, RUNTIME_DEFAULTS.get(k, min_v))
+        row_list.append(
+            dbc.Row(
+                [
+                    dbc.Label(
+                        LABEL_MAPPING.get(k, k), width=4, className="mb-0 fw-normal l2_label"
+                    ),
+                    dbc.Col(
+                        dbc.Input(
+                            id=f"input_rt_{k}",
+                            type="number",
+                            min=min_v,
+                            max=max_v,
+                            step=step_v,
+                            value=value,
+                            debounce=True,
+                            className="custom-grp-input",
+                        ),
+                        width=8,
+                    ),
+                ],
+                className="mb-3 align-items-center",
+            )
+        )
+    return dbc.Card(
+        [
+            dbc.CardHeader(
+                html.H3(
+                    LABEL_MAPPING.get("runtime", "Session & Concurrency"),
+                    className="fs-5 fw-bold text-dark l1_label",
+                )
+            ),
+            dbc.CardBody(
+                [
+                    html.P(
+                        "These mirror llm_config.yaml (tasks / retention / chat). Saving writes that file too; "
+                        "the MCP service picks the concurrency limits up on its next restart.",
+                        className="scoring-instructions mb-3",
+                    ),
+                    *row_list,
+                ],
+                className="py-3 card-body",
+            ),
+        ],
+        className="h-100 shadow-sm border-0 rounded-3 mb-4 weight-config-card",
+    )
+
+
+def _write_llm_runtime(values: dict) -> None:
+    """Persist runtime values into llm_config.yaml, preserving comments via ruamel round-trip."""
+    from ruamel.yaml import YAML
+
+    from finance.utility.app_config import APP_CONFIG_PATH
+
+    yaml = YAML(typ="rt")
+    yaml.preserve_quotes = True
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    data = yaml.load(APP_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+    for key, path in RUNTIME_LLM_PATHS.items():
+        if key not in values:
+            continue
+        node = data
+        for segment in path[:-1]:
+            node = node.setdefault(segment, {})
+        node[path[-1]] = values[key]
+    # Validate the concurrency ceiling the same way the app does at startup, before writing.
+    tasks = data.get("tasks") or {}
+    per_account = tasks.get("per_account_concurrency")
+    global_limit = tasks.get("global_concurrency")
+    if (
+        isinstance(per_account, int)
+        and isinstance(global_limit, int)
+        and per_account > global_limit
+    ):
+        raise ValueError("per_account_concurrency must not exceed global_concurrency")
+    tmp = APP_CONFIG_PATH.with_suffix(".yaml.tmp")
+    with tmp.open("w", encoding="utf-8") as handle:
+        yaml.dump(data, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, APP_CONFIG_PATH)
 
 
 def format_to_sci(val) -> str:
@@ -1256,7 +1388,13 @@ def create_layout(app: Dash):
                 className="scoring-instructions settings-wide-card",
             ),
             *(build_scoring_card(init_cfg, group, *spec) for group, spec in SCORING_GROUPS.items()),
+        ],
+        className="settings-card-grid",
+    )
+    runtime = html.Div(
+        [
             build_chart_display_card(init_cfg),
+            build_runtime_card(init_cfg),
         ],
         className="settings-card-grid",
     )
@@ -1278,6 +1416,7 @@ def create_layout(app: Dash):
     panels = [
         ("weights", "Scoring & display", "Set the relative importance of each signal and the chart display ranges.", weights),
         ("strategy", "Strategy rules", "Set capital, stock filters, signals, and exit conditions.", strategy),
+        ("runtime", "Runtime", "Set chart display ranges, session lifetimes, and task concurrency (mirrored into llm_config.yaml).", runtime),
         ("schedule", "Scheduled jobs", "Edit the cron expressions for strategy runs, proxies, and corporate actions.",
          create_schedule_card(init_cfg)),
     ]
@@ -1286,6 +1425,7 @@ def create_layout(app: Dash):
         options=[
             {"label": "Weights", "value": "weights"},
             {"label": "Strategy", "value": "strategy"},
+            {"label": "Runtime", "value": "runtime"},
             {"label": "Schedule", "value": "schedule"},
         ],
         value="weights",
@@ -1451,10 +1591,10 @@ def register_callbacks(app: Dash):
                     if (clipped > 0) menu.scrollLeft += Math.ceil(clipped);
                 }
             });
-            return ["weights", "strategy", "schedule"].map(key => key !== section);
+            return ["weights", "strategy", "runtime", "schedule"].map(key => key !== section);
         }
         """,
-        [Output(f"settings-panel-{key}", "hidden") for key in ("weights", "strategy", "schedule")],
+        [Output(f"settings-panel-{key}", "hidden") for key in ("weights", "strategy", "runtime", "schedule")],
         Input("settings-section", "value"),
     )
 
@@ -1536,6 +1676,7 @@ def register_callbacks(app: Dash):
         ]
         + bt_inputs
         + schedule_inputs
+        + [Input(f"input_rt_{k}", "value") for k in RUNTIME_KEYS]
     )
 
     reset_outputs = (
@@ -1558,6 +1699,7 @@ def register_callbacks(app: Dash):
         ]
         + bt_outputs
         + schedule_outputs
+        + [Output(f"input_rt_{k}", "value") for k in RUNTIME_KEYS]
     )
 
     @app.callback(
@@ -1651,6 +1793,9 @@ def register_callbacks(app: Dash):
         sch_cfg = def_cfg.get("schedule_settings", {})
         cron_vals = [sch_cfg.get(k) for k in SCHEDULE_KEYS]
 
+        def_cfg_runtime = {**RUNTIME_DEFAULTS, **(def_cfg.get("runtime", {}) or {})}
+        rt_vals = [def_cfg_runtime.get(k) for k in RUNTIME_KEYS]
+
         return (
             [reset_scoring]
             + stk_vals
@@ -1665,6 +1810,7 @@ def register_callbacks(app: Dash):
             + bt_sqz
             + bt_exit
             + cron_vals
+            + rt_vals
         )
 
     # -------------------------- 逻辑2：Save 与 Save as Default --------------------------
@@ -1730,6 +1876,23 @@ def register_callbacks(app: Dash):
         idx += len(BT_EXIT_KEYS)
 
         schedule_vals = args[idx : idx + len(SCHEDULE_KEYS)]
+        idx += len(SCHEDULE_KEYS)
+
+        runtime_vals = args[idx : idx + len(RUNTIME_KEYS)]
+        runtime_dict = {}
+        for key, value in zip(RUNTIME_KEYS, runtime_vals):
+            min_v, max_v, _step, _is_int = RUNTIME_BOUNDS[key]
+            if value is None or int(value) != value or not min_v <= int(value) <= max_v:
+                return no_update, html.Span(
+                    f"{LABEL_MAPPING.get(key, key)} must be a whole number between {min_v} and {max_v}.",
+                    style={"color": "#dc3545"},
+                )
+            runtime_dict[key] = int(value)
+        if runtime_dict["per_account_concurrency"] > runtime_dict["global_concurrency"]:
+            return no_update, html.Span(
+                "Per-Account Concurrency must not exceed Global Analysis Concurrency.",
+                style={"color": "#dc3545"},
+            )
 
         init_config_files()
         raw_config = Path(JSON_FILE_PATH).read_bytes()
@@ -1771,6 +1934,7 @@ def register_callbacks(app: Dash):
 
         schedule_dict = dict(zip(SCHEDULE_KEYS, schedule_vals))
         current_cfg["schedule_settings"] = schedule_dict
+        current_cfg["runtime"] = runtime_dict
 
         preview_json = json.dumps(current_cfg, indent=4, ensure_ascii=False)
         triggered = ctx.triggered_prop_ids
@@ -1793,12 +1957,14 @@ def register_callbacks(app: Dash):
                         required={key for key, value in schedule_dict.items() if old_schedule.get(key) != value},
                         expected_revision=sha256(raw_config).hexdigest(),
                     )
+                    # Mirror the runtime section into the live llm_config.yaml the app reads.
+                    _write_llm_runtime(runtime_dict)
                     if save_as_default:
                         active = Path(JSON_FILE_PATH).read_bytes()
                         Path(DEFAULT_JSON_FILE_PATH).write_bytes(active)
-                        msg_text = "✅ Saved to both default & active configurations successfully."
+                        msg_text = "✅ Saved to default, active & llm_config.yaml successfully."
                     else:
-                        msg_text = "✅ Active configuration saved successfully."
+                        msg_text = "✅ Active configuration & llm_config.yaml saved successfully."
 
                     export_dynamic_list()
 

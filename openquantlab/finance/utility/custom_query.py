@@ -1395,6 +1395,8 @@ def _planned_strategy_context(
                         contexts.append(
                             f"- {row.get('SYMBOL', '')} | name={row.get('NAME', '')} "
                             f"| industry={row.get('IND', '')} "
+                            f"| PE={row.get('PE', '') or 'unknown'} "
+                            f"| DIVIDEND_YIELD={row.get('DIVIDEND', '') or 'unknown'} "
                             f"| OPEN_DATE={row.get('OPEN DATE', 'unknown')} "
                             f"| PNL={_fmt_number(row.get('PNL'))} "
                             f"| PNL_RATIO={_fmt_pct(row.get('PNL RATIO'))} "

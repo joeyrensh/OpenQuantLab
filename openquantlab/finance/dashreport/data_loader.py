@@ -1,6 +1,8 @@
 from __future__ import annotations
 from collections import OrderedDict
+import os
 import pickle
+import re
 import pandas as pd
 from typing import Dict, Iterable, Optional, Tuple
 import copy
@@ -71,6 +73,7 @@ class ReportDataLoader:
             "NAME",
             "TOTAL VALUE",
             "PE",
+            "DIVIDEND",
             "ERP",
             "SHARPE RATIO",
             "SORTINO RATIO",
@@ -100,6 +103,7 @@ class ReportDataLoader:
             "OPEN DATE": ("date", "format"),
             "TOTAL VALUE": ("float",),
             "PE": ("float",),
+            "DIVIDEND": ("text",),
             "ERP": ("float",),
             "SHARPE RATIO": ("float",),
             "SORTINO RATIO": ("float",),
@@ -116,6 +120,7 @@ class ReportDataLoader:
             "NAME",
             "TOTAL VALUE",
             "PE",
+            "DIVIDEND",
             "ERP",
             "OPEN DATE",
             "CLOSE DATE",
@@ -129,6 +134,7 @@ class ReportDataLoader:
         "formats": {
             "TOTAL VALUE": ("float",),
             "PE": ("float",),
+            "DIVIDEND": ("text",),
             "ERP": ("float",),
             "BASE": ("float",),
             "ADJBASE": ("float",),
@@ -148,6 +154,124 @@ class ReportDataLoader:
         "category": CATEGORY_SCHEMA, "detail": DETAIL_SCHEMA,
         "detail_short": DETAIL_SHORT_SCHEMA, "cn_etf": CNETF_SCHEMA,
     }
+
+    # Dividend yield (TTM) cache: base market -> (mtime signature, {symbol: "x.xx%"}).
+    # Keyed by the actions file + latest snapshot file mtimes so a data refresh invalidates it.
+    # Uses its own lock: _load_dataset holds _dataset_cache_lock while the loaders run, and the
+    # loaders call dividend_yield_map, so reusing that (non-reentrant) lock would deadlock.
+    _dividend_cache: Dict[str, Tuple[tuple, Dict[str, str]]] = {}
+    _dividend_cache_lock = Lock()
+
+    @staticmethod
+    def _base_market(prefix: str) -> str:
+        """Map a table prefix (cn_dynamic, us_special, cn, ...) to its stockinfo market dir."""
+        return "us" if str(prefix).startswith("us") else "cn"
+
+    @classmethod
+    def dividend_yield_map(cls, prefix: str) -> Dict[str, str]:
+        """Trailing-12-month cash dividend per share / latest close, as ``"x.xx%"``.
+
+        Reads the corporate-actions snapshot (``{m}_stock_actions_history.csv`` -- the
+        un-suffixed base file is the latest, matching the backtest loader) and the newest
+        daily market file for the current price. A symbol with no trailing dividend, no
+        price, or any read failure is simply absent, so callers render it as ``"-"``.
+        """
+        base = cls._base_market(prefix)
+        info_dir = FINANCE_ROOT / f"{base}stockinfo"
+        actions_path = info_dir / f"{base}_stock_actions_history.csv"
+        snapshot_path = cls._latest_snapshot_path(info_dir)
+        if snapshot_path is None:
+            return {}
+        try:
+            signature = (
+                os.stat(actions_path).st_mtime_ns if actions_path.exists() else -1,
+                os.stat(snapshot_path).st_mtime_ns,
+            )
+        except OSError:
+            signature = (-1, -1)
+        cached = cls._dividend_cache.get(base)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
+        yields = cls._compute_dividend_yield_map(actions_path, snapshot_path)
+        with cls._dividend_cache_lock:
+            cls._dividend_cache[base] = (signature, yields)
+        return yields
+
+    @staticmethod
+    def _latest_snapshot_path(info_dir):
+        """Newest ``stock_{YYYYMMDD}.csv`` daily snapshot in a market's stockinfo dir."""
+        latest = None
+        latest_key = ""
+        try:
+            entries = os.listdir(info_dir)
+        except OSError:
+            return None
+        for name in entries:
+            match = re.fullmatch(r"stock_(\d{8})\.csv", name)
+            if match and match.group(1) > latest_key:
+                latest_key = match.group(1)
+                latest = info_dir / name
+        return latest
+
+    @staticmethod
+    def _compute_dividend_yield_map(actions_path, snapshot_path) -> Dict[str, str]:
+        try:
+            snapshot = pd.read_csv(snapshot_path, usecols=["symbol", "close"], dtype={"symbol": str})
+        except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
+            return {}
+        if snapshot.empty or "close" not in snapshot:
+            return {}
+        snapshot["symbol"] = snapshot["symbol"].astype(str).str.strip().str.upper()
+        snapshot["close"] = pd.to_numeric(snapshot["close"], errors="coerce")
+        close = (
+            snapshot.dropna(subset=["close"])
+            .groupby("symbol")["close"]
+            .last()
+        )
+        close = close[close > 0]
+        if close.empty:
+            return {}
+
+        as_of = pd.to_datetime(str(snapshot_path.stem.removeprefix("stock_")), format="%Y%m%d", errors="coerce")
+        if pd.isna(as_of):
+            return {}
+        window_start = as_of - pd.Timedelta(days=365)
+
+        try:
+            actions = pd.read_csv(
+                actions_path, usecols=["symbol", "date", "dividend"], dtype={"symbol": str, "date": str}
+            )
+        except (OSError, ValueError, KeyError, pd.errors.ParserError, pd.errors.EmptyDataError):
+            return {}
+        if actions.empty:
+            return {}
+        actions["symbol"] = actions["symbol"].astype(str).str.strip().str.upper()
+        actions["dividend"] = pd.to_numeric(actions["dividend"], errors="coerce").fillna(0.0)
+        action_dates = pd.to_datetime(actions["date"], errors="coerce")
+        actions = actions[(action_dates > window_start) & (action_dates <= as_of) & (actions["dividend"] > 0)]
+        if actions.empty:
+            return {}
+        per_share = actions.groupby("symbol")["dividend"].sum()
+
+        yields: Dict[str, str] = {}
+        for symbol, amount in per_share.items():
+            price = close.get(symbol)
+            if price is None or pd.isna(price) or price <= 0 or amount <= 0:
+                continue
+            yields[symbol] = f"{amount / float(price) * 100:.2f}%"
+        return yields
+
+    @staticmethod
+    def _attach_dividend(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
+        """Add a string ``DIVIDEND`` column ("x.xx%" or "-") keyed on SYMBOL."""
+        if "SYMBOL" not in df.columns:
+            df["DIVIDEND"] = "-"
+            return df
+        yields = ReportDataLoader.dividend_yield_map(prefix)
+        normalized = df["SYMBOL"].astype(str).str.strip().str.upper()
+        df["DIVIDEND"] = normalized.map(yields).fillna("-")
+        return df
 
     @staticmethod
     def _apply_schema(df: pd.DataFrame, schema: dict) -> Dict[str, object]:
@@ -322,6 +446,17 @@ class ReportDataLoader:
             "cn_etf": [D / f"{prefix}etf.csv"],
         }
 
+        # Holdings tables carry a computed DIVIDEND column, so their cache signature must also
+        # watch the corporate-actions file and the latest market snapshot that feed it.
+        if dataset in ("detail", "detail_short", "cn_etf"):
+            info_dir = FINANCE_ROOT / f"{ReportDataLoader._base_market(prefix)}stockinfo"
+            base = ReportDataLoader._base_market(prefix)
+            mapping[dataset] = [
+                *mapping[dataset],
+                info_dir / f"{base}_stock_actions_history.csv",
+                ReportDataLoader._latest_snapshot_path(info_dir) or (info_dir / "_missing"),
+            ]
+
         if dataset == "annual_return":
             overall = D / f"{prefix}_df_result.csv"
             if not overall.exists():
@@ -478,13 +613,17 @@ class ReportDataLoader:
 
     @staticmethod
     def _load_detail(prefix: str) -> Dict[str, object]:
-        return ReportDataLoader._load_holdings(f"{prefix}_stockdetail.csv", ReportDataLoader.DETAIL_SCHEMA)
+        return ReportDataLoader._load_holdings(
+            f"{prefix}_stockdetail.csv", ReportDataLoader.DETAIL_SCHEMA, prefix
+        )
 
     @staticmethod
-    def _load_holdings(filename: str, schema: dict) -> Dict[str, object]:
+    def _load_holdings(filename: str, schema: dict, prefix: str = None) -> Dict[str, object]:
         path = ReportDataLoader.DATA_PATH / filename
         if not path.exists():
-            return ReportDataLoader._apply_schema(pd.DataFrame(), schema)
+            result = ReportDataLoader._apply_schema(pd.DataFrame(), schema)
+            ReportDataLoader._attach_dividend(result["df"], prefix)
+            return result
 
         df = pd.read_csv(
             path,
@@ -514,16 +653,20 @@ class ReportDataLoader:
             },
         )
 
-        return ReportDataLoader._apply_schema(df, schema)
+        result = ReportDataLoader._apply_schema(df, schema)
+        ReportDataLoader._attach_dividend(result["df"], prefix)
+        return result
 
     @staticmethod
     def _load_detail_short(prefix: str) -> Dict[str, object]:
         path = ReportDataLoader.DATA_PATH / f"{prefix}_stockdetail_short.csv"
         if not path.exists():
-            return ReportDataLoader._apply_schema(
+            result = ReportDataLoader._apply_schema(
                 pd.DataFrame(),
                 ReportDataLoader.DETAIL_SHORT_SCHEMA,
             )
+            ReportDataLoader._attach_dividend(result["df"], prefix)
+            return result
 
         df = pd.read_csv(
             path,
@@ -546,11 +689,15 @@ class ReportDataLoader:
             },
         )
 
-        return ReportDataLoader._apply_schema(
+        result = ReportDataLoader._apply_schema(
             df,
             ReportDataLoader.DETAIL_SHORT_SCHEMA,
         )
+        ReportDataLoader._attach_dividend(result["df"], prefix)
+        return result
 
     @staticmethod
     def _load_cnetf(prefix: str) -> Dict[str, object]:
-        return ReportDataLoader._load_holdings(f"{prefix}etf.csv", ReportDataLoader.CNETF_SCHEMA)
+        return ReportDataLoader._load_holdings(
+            f"{prefix}etf.csv", ReportDataLoader.CNETF_SCHEMA, prefix
+        )

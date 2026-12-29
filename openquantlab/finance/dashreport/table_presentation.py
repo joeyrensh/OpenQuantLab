@@ -24,6 +24,7 @@ TABLE_COLUMN_LABELS = {
     "VOLUME": "Volume",
     # --- 估值 & 风险指标 ---
     "PE": "P/E",
+    "DIVIDEND": "Dividend (%)",
     "ERP": "ERP",
     "SHARPE RATIO": "Sharpe",
     "SORTINO RATIO": "Sortino",

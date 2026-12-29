@@ -38,6 +38,18 @@
         "kline_limit": 20,
         "min_kline_time_range": 200
     },
+    "runtime": {
+        "per_account_concurrency": 2,
+        "global_concurrency": 4,
+        "global_backtest_concurrency": 2,
+        "cron_concurrency": 2,
+        "planner_slots": 2,
+        "login_session_seconds": 86400,
+        "submission_record_seconds": 86400,
+        "session_idle_seconds": 7200,
+        "max_conversations": 256,
+        "max_history_turns": 10
+    },
     "grouping_settings_cn": {
         "grouping_mode": "manual",
         "bins": "5e9, 1e10, 5e10, 1e11, 2e11, inf",
