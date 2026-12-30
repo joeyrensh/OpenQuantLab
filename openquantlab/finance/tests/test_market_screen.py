@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from finance.utility import market_screen as ms
 
@@ -377,6 +378,80 @@ def test_formats_hint_the_client_per_field(market_dir):
     hidden = screen("cn", with_dividend=False, limit=5)
     assert "dividend_yield" not in hidden["formats"]
     assert "dividend_yield" not in hidden["rows"][0]
+
+
+def test_table_page_union_replays_screen_value_bounds():
+    """A later page must re-run the screen with its numeric bounds intact.
+
+    /table-page rebuilds the call from MarketScreenPageRequest. If a bound is missing from
+    that model, page two silently drops the filter and the user sees unrelated rows.
+    """
+    from finance.dashreport.planner import TABLE_PAGE_ADAPTER
+
+    payload = {"tool": "market_screen", "market": "us", "ret": [250], "pe_max": 30,
+               "ret_max": 5, "dividend_yield_min": 4, "max_symbols": 2000,
+               "sort_by": "dividend_yield", "offset": 200, "limit": 200}
+
+    parsed = TABLE_PAGE_ADAPTER.validate_python(payload)
+
+    assert parsed.tool == "market_screen"
+    assert (parsed.pe_max, parsed.ret_max, parsed.dividend_yield_min) == (30.0, 5.0, 4.0)
+    assert parsed.offset == 200 and parsed.max_symbols == 2000
+    # Round-trip back to the tool arguments the gateway will post.
+    dumped = parsed.model_dump(mode="json", exclude={"tool"})
+    assert dumped["pe_max"] == 30 and dumped["ret_max"] == 5
+    assert dumped["dividend_yield_min"] == 4
+
+
+def test_table_page_union_rejects_unknown_screen_argument():
+    from finance.dashreport.planner import TABLE_PAGE_ADAPTER
+
+    with pytest.raises(ValidationError):
+        TABLE_PAGE_ADAPTER.validate_python({"tool": "market_screen", "market": "us",
+                                            "pe_lower": 30})
+
+
+def test_value_bounds_filter_before_truncation(market_dir):
+    build(market_dir, ["20260105", "20260106"], universe=6)   # 6 只股票 + 1 只 ETF
+
+    # 全部标的 pe=10.0：上界 5 应筛空，上界 15 应全中
+    assert screen("cn", pe_max=5, limit=10)["rows"] == []
+    assert screen("cn", pe_max=15, limit=10)["filtered_total"] == 7
+
+    # 股息率：fixture 只给 SH1000 有 3.00%，SH1001 是 "-"（null 必须被丢弃）
+    yields = screen("cn", dividend_yield_min=1, limit=10)
+    assert [r["symbol"] for r in yields["rows"]] == ["SH1000"]
+    assert yields["filtered_total"] == 1
+    assert yields["filters"]["dividend_yield_min"] == 1
+
+    # 收盘价逐日抬升，最后一日为 10+index+1
+    closes = screen("cn", close_max=12, limit=10)
+    assert closes["rows"] and all(r["close"] <= 12 for r in closes["rows"])
+    assert closes["filters"]["close_max"] == 12
+
+
+def test_ret_bounds_apply_to_deepest_window(market_dir):
+    build(market_dir, [f"202601{day:02d}" for day in range(1, 8)], universe=6)
+
+    # fixture 的 5 日涨幅约 31%~45%（ETF 更高），40 为界应筛掉高涨幅但留下部分
+    limited = screen("cn", ret=[1, 5], ret_max=40, sessions=8, limit=10)
+
+    # 回显解析后的真实列名，模型据此知道约束落在哪个窗口上
+    assert limited["filters"]["ret_column"] == "ret_5d"
+    assert limited["filters"]["ret_5d_max"] == 40
+    assert limited["rows"] and all(r["ret_5d"] <= 40 for r in limited["rows"])
+    assert limited["filtered_total"] < 7
+
+
+def test_ret_bounds_without_ret_and_dividend_bounds_without_map_error(market_dir):
+    build(market_dir, ["20260105", "20260106"], universe=3)
+
+    with pytest.raises(ms.ScreenError, match="ret_min/ret_max need at least one window"):
+        screen("cn", ret_max=5)
+    with pytest.raises(ms.ScreenError, match="with_dividend=True"):
+        screen("cn", with_dividend=False, dividend_yield_min=2)
+    with pytest.raises(ms.ScreenError, match="pe_max must be a number"):
+        screen("cn", pe_max="cheap")
 
 
 def test_default_limit_matches_other_read_tools(market_dir):

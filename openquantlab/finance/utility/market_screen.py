@@ -247,10 +247,30 @@ def _dividend_map(market: str) -> dict[str, str]:
         return {}
 
 
+def _within(value: Optional[float], low: Optional[float], high: Optional[float]) -> bool:
+    """True when a value satisfies both bounds. A missing value fails any applied bound.
+
+    "PE<30" cannot be satisfied by an unknown PE, so nulls are dropped rather than kept;
+    the caller reports how many rows were lost that way.
+    """
+    if low is None and high is None:
+        return True
+    if value is None:
+        return False
+    if low is not None and value < low:
+        return False
+    return not (high is not None and value > high)
+
+
 def market_screen(market: str, *, industry: Optional[str] = None, sector: Optional[str] = None,
                   industry_kw: Optional[str] = None, name_kw: Optional[str] = None,
                   symbols: Optional[Sequence[str]] = None, instrument: str = "stock",
                   ret: Optional[Sequence[int]] = None, with_dividend: bool = True,
+                  pe_min: Optional[float] = None, pe_max: Optional[float] = None,
+                  close_min: Optional[float] = None, close_max: Optional[float] = None,
+                  total_value_min: Optional[float] = None, total_value_max: Optional[float] = None,
+                  dividend_yield_min: Optional[float] = None, dividend_yield_max: Optional[float] = None,
+                  ret_min: Optional[float] = None, ret_max: Optional[float] = None,
                   sessions: int = 253, max_symbols: int = DEFAULT_CANDIDATES,
                   sort_by: str = "total_value", sort_dir: str = "desc",
                   offset: int = 0, limit: int = MAX_PAGE,
@@ -263,6 +283,16 @@ def market_screen(market: str, *, industry: Optional[str] = None, sector: Option
     periods = _validated_periods(ret)
     sort_by, sort_dir = _validated_sort(sort_by, periods, sort_dir)
     offset, limit, sessions, max_symbols = _validated_bounds(offset, limit, sessions, max_symbols)
+    for label, value in (("pe_min", pe_min), ("pe_max", pe_max), ("close_min", close_min),
+                         ("close_max", close_max), ("total_value_min", total_value_min),
+                         ("total_value_max", total_value_max),
+                         ("dividend_yield_min", dividend_yield_min),
+                         ("dividend_yield_max", dividend_yield_max),
+                         ("ret_min", ret_min), ("ret_max", ret_max)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ScreenError(f"{label} must be a number.")
+    if (dividend_yield_min is not None or dividend_yield_max is not None) and not with_dividend:
+        raise ScreenError("dividend_yield bounds need with_dividend=True.")
 
     directory = _market_dir(market)
     days = _session_days(directory, as_of or date.today(), sessions)
@@ -318,6 +348,42 @@ def market_screen(market: str, *, industry: Optional[str] = None, sector: Option
         dividends = _dividend_map(market)
         for row in rows:
             row["dividend_yield"] = _to_percent(dividends.get(row["symbol"], ""))
+
+    # Value predicates run before truncation: filtering after max_symbols would report
+    # "N matches" from only the first slice and silently lose qualifying rows.
+    bounds: dict[str, tuple[Optional[float], Optional[float]]] = {}
+    for column, low, high in (("pe", pe_min, pe_max), ("close", close_min, close_max),
+                              ("total_value", total_value_min, total_value_max),
+                              ("dividend_yield", dividend_yield_min, dividend_yield_max)):
+        if low is not None or high is not None:
+            bounds[column] = (low, high)
+    if ret_min is not None or ret_max is not None:
+        if not periods:
+            raise ScreenError("ret_min/ret_max need at least one window in ret to compare against.")
+        ret_column = f"ret_{max(periods)}d"
+        bounds[ret_column] = (ret_min, ret_max)
+        applied["ret_column"] = ret_column
+    if bounds:
+        for column, (low, high) in bounds.items():
+            if low is not None:
+                applied[f"{column}_min"] = low
+            if high is not None:
+                applied[f"{column}_max"] = high
+        bounded = tuple(bounds)
+        matched, dropped_nulls = [], 0
+        for row in rows:
+            if all(_within(row.get(column), *bounds[column]) for column in bounded):
+                matched.append(row)
+            elif any(row.get(column) is None for column in bounded):
+                # Counted separately: this is the difference between "no rows match" and
+                # "rows exist but the screened value is unknown".
+                dropped_nulls += 1
+        rows = matched
+        notes.append(
+            "Value bounds drop rows whose screened column is null (an unknown pe or dividend "
+            "yield cannot satisfy a threshold)"
+            + (f"; {dropped_nulls} rows were excluded for that reason." if dropped_nulls else ".")
+        )
 
     rows = _sort_rows(rows, sort_by, sort_dir)
     truncated = len(rows) > max_symbols

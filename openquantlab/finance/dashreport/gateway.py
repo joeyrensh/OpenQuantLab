@@ -296,6 +296,28 @@ def stream_events(produce, terminal, session_claims):
     })
 
 
+def merge_table_card(timeline_items: list, table_cards: dict, card: dict) -> None:
+    """Append ``card`` unless an equivalent table card is already shown.
+
+    Cards are equivalent when the tool and every argument except ``offset`` match - exactly
+    what a model paging by hand produces. Stacking one table per call makes the answer
+    unreadable, and the client fetches later pages itself, so the earliest offset wins. The
+    rows still reach the model as data; only the presentation is deduplicated.
+    """
+    page_args = card.get("args") or {}
+    signature = json.dumps(
+        {"tool": card.get("tool"),
+         "args": {key: value for key, value in page_args.items() if key != "offset"}},
+        sort_keys=True, default=str)
+    if signature in table_cards:
+        slot = table_cards[signature]
+        if (page_args.get("offset") or 0) < (timeline_items[slot]["args"].get("offset") or 0):
+            timeline_items[slot] = card
+        return
+    table_cards[signature] = len(timeline_items)
+    timeline_items.append(card)
+
+
 def register_mobile_chat(server, session_claims):
     # The signed-in account owns its previews, tasks, context and caches, so a
     # second browser, device or tab of the same account continues the same work.
@@ -704,6 +726,9 @@ def register_mobile_chat(server, session_claims):
                 # Compact, wall-clock display references for this user turn: charts and
                 # tables the other device must re-request by argument, never by payload.
                 timeline_items = []
+                # tool+args (ignoring offset) -> index in timeline_items, so a model that
+                # pages by hand still yields exactly one table card for the user.
+                table_cards: dict[str, int] = {}
 
                 def clarify(reply):
                     fallback = ("请补充你要查询的内容、页面或执行目标。" if chinese else
@@ -918,11 +943,12 @@ def register_mobile_chat(server, session_claims):
                         output["pagination"] = page_args
                         # The same arguments the client later posts to /table-page, so the
                         # round's table can be re-requested verbatim on another device.
-                        timeline_items.append({
+                        card = {
                             "tool": name, "type": "table",
                             "title": data.get("title", "") if isinstance(data, dict) else "",
                             "args": page_args,
-                        })
+                        }
+                        merge_table_card(timeline_items, table_cards, card)
 
                     remember_query = None
                     scope_data = data

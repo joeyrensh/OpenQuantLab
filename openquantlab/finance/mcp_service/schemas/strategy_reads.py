@@ -68,6 +68,12 @@ ScreenRet = Annotated[list[int], Field(
 ScreenSymbols = Annotated[list[str], Field(
     description="Canonical SYMBOL values from search_instruments to restrict the screen. At most 300.",
 )]
+ValueBound = Annotated[
+    float | None,
+    Field(description="Threshold applied to a computed column before ranking. A row whose value is "
+                      "null fails the bound and is excluded, since an unknown PE cannot satisfy PE<30. "
+                      "Applied before max_symbols truncation, so filtered_total is the true match count."),
+]
 
 
 class MarketScreenInput(PageInput):
@@ -82,6 +88,16 @@ class MarketScreenInput(PageInput):
     instrument: ScreenInstrument = "stock"
     ret: ScreenRet | None = None
     with_dividend: bool = True
+    pe_min: ValueBound = None
+    pe_max: ValueBound = None
+    close_min: ValueBound = None
+    close_max: ValueBound = None
+    total_value_min: ValueBound = None
+    total_value_max: ValueBound = None
+    dividend_yield_min: ValueBound = None
+    dividend_yield_max: ValueBound = None
+    ret_min: ValueBound = None
+    ret_max: ValueBound = None
     sort_by: str = Field(default="total_value", max_length=32)
     sort_dir: Literal["asc", "desc"] = "desc"
     max_symbols: int = Field(default=DEFAULT_SCREEN_CANDIDATES, ge=1, le=3000)

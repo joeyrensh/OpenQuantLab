@@ -769,6 +769,11 @@ class TickerInfo:
                     subset=["symbol", "date"], keep="first", inplace=True
                 )
                 dic[j] = df
+                # Daily partitions mean one small frame per file; pandas leaves enough
+                # unreachable cycles behind across hundreds of files that RSS climbs well
+                # above the retained rows. Periodic collection keeps it near the data size.
+                if len(dic) % 25 == 0:
+                    gc.collect()
 
             if on_file_read:
                 completed = j + 1

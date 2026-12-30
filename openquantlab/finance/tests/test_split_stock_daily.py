@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -9,6 +10,8 @@ import pytest
 
 from finance.utility.split_stock_daily import (
     SplitError,
+    TMP_DIR_SUFFIX,
+    TMP_FILE_SUFFIX,
     latest_snapshot_date,
     split_into_daily,
 )
@@ -120,6 +123,172 @@ def test_force_rewrites_existing_partition(tmp_path):
 
     assert result.skipped_existing == []
     assert "symbol" in (tmp_path / "stock_20250102.csv").read_text(encoding="utf-8")
+
+
+def test_download_driver_picks_granularity_from_the_symbol_scope():
+    """Full-list downloads replace the day; specified-symbol downloads re-flash per symbol.
+
+    The driver is a top-level script (importing it would start a download), so the call site
+    is checked directly. Bare force on a partial list destroys every other symbol of the day,
+    and bare merge on a full list would keep rows the market no longer contains.
+    """
+    source = Path(__file__).resolve().parents[1] / "history_data_download_fqt.py"
+    text = source.read_text(encoding="utf-8")
+
+    call = re.search(r"split_into_daily\((.*?)\)", text, re.DOTALL)
+    assert call, "download driver no longer splits into daily partitions"
+    arguments = call.group(1)
+    assert "merge=symbols is not None" in arguments
+    assert "force=symbols is None" in arguments
+    assert re.search(r"^symbols = ", text, re.MULTILINE), "driver lost its scope switch"
+    # The backfill driver was retired because these two modes now cover its use case.
+    assert not (Path(__file__).resolve().parents[1] / "history_data_backfill_fqt.py").exists()
+
+
+def test_merge_backfills_columns_the_download_did_not_fetch(tmp_path):
+    """A re-flashed row must keep pe/total_value from its stored record, not blank them.
+
+    The history crawlers fetch only OHLCV, so those columns are never in the incoming rows.
+    Overwriting the whole row would silently delete a day's valuation data for whichever
+    symbols happened to be re-downloaded.
+    """
+    rich = ",symbol,name,open,close,high,low,volume,total_value,pe,date"
+    (tmp_path / "stock_20250102.csv").write_text(
+        rich + "\n"
+        "0,SH600000,浦发银行,9.0,9.5,9.8,8.9,12345,2800000000,5.1,2025-01-02\n", encoding="utf-8")
+    bulk = tmp_path / "bulk.csv"
+    bulk.write_text(
+        ",symbol,name,open,close,high,low,volume,date\n"
+        "0,SH600000,浦发银行,9.1,9.7,9.9,9.0,13000,2025-01-02\n", encoding="utf-8")
+
+    split_into_daily(tmp_path, bulk, merge=True)
+
+    line = (tmp_path / "stock_20250102.csv").read_text(encoding="utf-8").splitlines()[1]
+    fields = line.split(",")
+    # Fetched columns took the new values...
+    assert fields[3] == "9.1" and fields[4] == "9.7" and fields[7] == "13000"
+    # ...and the columns this download never carried came back from the stored record.
+    assert fields[8] == "2800000000" and fields[9] == "5.1"
+    assert line == "0,SH600000,浦发银行,9.1,9.7,9.9,9.0,13000,2800000000,5.1,2025-01-02"
+
+
+def test_merge_leaves_unfetched_columns_empty_only_for_brand_new_symbols(tmp_path):
+    """A symbol with no stored record has nothing to backfill from, so it stays blank."""
+    rich = ",symbol,name,open,close,high,low,volume,total_value,pe,date"
+    (tmp_path / "stock_20250102.csv").write_text(
+        rich + "\n"
+        "0,SH600000,浦发银行,9.0,9.5,9.8,8.9,12345,2800000000,5.1,2025-01-02\n", encoding="utf-8")
+    bulk = tmp_path / "bulk.csv"
+    bulk.write_text(
+        ",symbol,name,open,close,high,low,volume,date\n"
+        "0,NEWSTOCK,新标的,1.1,1.2,1.3,1.0,500,2025-01-02\n", encoding="utf-8")
+
+    result = split_into_daily(tmp_path, bulk, merge=True)
+
+    lines = (tmp_path / "stock_20250102.csv").read_text(encoding="utf-8").splitlines()
+    fresh = next(line for line in lines if "NEWSTOCK" in line)
+    assert fresh.split(",")[-3:] == ["", "", "2025-01-02"]
+    assert result.preserved_rows == {"20250102": 1}
+
+
+def test_merge_replaces_only_the_supplied_symbols(tmp_path):
+    source = tmp_path / "bulk.csv"
+    write_fat(source, dates=("2025-01-02",))
+    day = tmp_path / "stock_20250102.csv"
+    columns = DATA_COLUMNS
+    originals = pd.DataFrame([
+        {"symbol": "SH600000", "name": "旧值", "open": 1.0, "close": 1.0, "high": 1.0,
+         "low": 1.0, "volume": 1, "date": "2025-01-02"},
+        {"symbol": "ZZZZZZ", "name": "本次没下载", "open": 8.0, "close": 8.8, "high": 9.0,
+         "low": 7.0, "volume": 77, "date": "2025-01-02"},
+    ])[columns]
+    originals.to_csv(day, index=True, index_label="")
+
+    result = split_into_daily(tmp_path, source, merge=True)
+
+    merged = pd.read_csv(day, index_col=0)
+    # 3 replaced + 1 carried over: the exact count is what proves replacement happened
+    # rather than the whole day being kept or the whole day being replaced.
+    assert len(merged) == 4
+    assert set(merged["symbol"]) == {"SH600000", "SZ000001", "SH600519", "ZZZZZZ"}
+    survivor = merged[merged["symbol"] == "ZZZZZZ"].iloc[0]
+    assert float(survivor["close"]) == 8.8 and int(survivor["volume"]) == 77
+    replaced = merged[merged["symbol"] == "SH600000"].iloc[0]
+    assert replaced["name"] != "旧值" and float(replaced["close"]) != 1.0
+    assert result.preserved_rows == {"20250102": 1}
+    # Incoming-row conservation still holds and is independent of what was carried over.
+    assert result.rows_written == result.rows_read
+
+
+def test_merge_creates_missing_partition_and_keeps_atomicity(tmp_path):
+    source = tmp_path / "bulk.csv"
+    write_fat(source)
+
+    result = split_into_daily(tmp_path, source, merge=True)
+
+    assert sorted(result.dates) == ["20250102", "20250103"]
+    assert sum(result.preserved_rows.values()) == 0
+    assert list(tmp_path.glob("*" + TMP_DIR_SUFFIX)) == []
+    assert list(tmp_path.glob("*" + TMP_FILE_SUFFIX)) == []
+
+
+def test_merge_widens_incoming_rows_to_the_richer_existing_schema(tmp_path):
+    """The real daily case: a stored day file holds pe/total_value, a partial download does not.
+
+    Refusing here would break the scheduled job, and dropping the columns would erase the
+    whole day's valuation data, so the merge must widen the incoming rows and keep every
+    carried-over value byte-identical.
+    """
+    rich = ",symbol,name,open,close,high,low,volume,total_value,pe,date"
+    (tmp_path / "stock_20250102.csv").write_text(
+        rich + "\n"
+        "0,SH600000,浦发银行,9.0,9.5,9.8,8.9,12345,2800000000,5.1,2025-01-02\n"
+        "1,ZZZZZZ,本次没下载,8.0,8.8,9.0,7.0,777,1000000,3.3,2025-01-02\n", encoding="utf-8")
+    bulk = tmp_path / "bulk.csv"
+    bulk.write_text(
+        ",symbol,name,open,close,high,low,volume,date\n"
+        "0,SH600000,浦发银行,9.1,9.7,9.9,9.0,13000,2025-01-02\n", encoding="utf-8")
+
+    result = split_into_daily(tmp_path, bulk, merge=True)
+
+    lines = (tmp_path / "stock_20250102.csv").read_text(encoding="utf-8").splitlines()
+    assert lines[0] == rich
+    assert len(lines) == 3
+    survivor = next(line for line in lines if "ZZZZZZ" in line)
+    assert survivor == "1,ZZZZZZ,本次没下载,8.0,8.8,9.0,7.0,777,1000000,3.3,2025-01-02"
+    replaced = next(line for line in lines if "SH600000" in line)
+    assert ",9.7," in replaced and ",13000," in replaced
+    assert result.preserved_rows == {"20250102": 1}
+
+
+def test_merge_keeps_new_columns_and_blanks_them_on_carried_rows(tmp_path):
+    """The reverse case: the download introduces a column the stored day file lacks."""
+    (tmp_path / "stock_20250102.csv").write_text(
+        ",symbol,name,open,close,high,low,volume,date\n"
+        "0,ZZZZZZ,本次没下载,8.0,8.8,9.0,7.0,777,2025-01-02\n", encoding="utf-8")
+    bulk = tmp_path / "bulk.csv"
+    bulk.write_text(
+        ",symbol,name,open,close,high,low,volume,pe,date\n"
+        "0,SH600000,浦发银行,9.1,9.7,9.9,9.0,13000,5.4,2025-01-02\n", encoding="utf-8")
+
+    split_into_daily(tmp_path, bulk, merge=True)
+
+    lines = (tmp_path / "stock_20250102.csv").read_text(encoding="utf-8").splitlines()
+    assert "pe" in lines[0].split(",")
+    survivor = next(line for line in lines if "ZZZZZZ" in line)
+    # pe is left empty on the carried row, never invented from the other symbol's value.
+    assert survivor.split(",")[-1] == ""
+    assert len(survivor.split(",")) == len(lines[0].split(","))
+
+
+def test_merge_rejects_a_partition_without_a_symbol_column(tmp_path):
+    source = tmp_path / "bulk.csv"
+    write_fat(source, dates=("2025-01-02",))
+    (tmp_path / "stock_20250102.csv").write_text(
+        ",code,close,date\n0,SH600000,2025-01-02\n", encoding="utf-8")
+
+    with pytest.raises(SplitError, match="no 'symbol' column"):
+        split_into_daily(tmp_path, source, merge=True)
 
 
 def test_dry_run_writes_nothing(tmp_path):

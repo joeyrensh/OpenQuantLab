@@ -37,6 +37,8 @@ STOCK_NAME = re.compile(r"^stock_(\d{8})\.csv$")
 DEFAULT_CHUNK_ROWS = 50_000
 TMP_DIR_SUFFIX = ".split_tmp"
 TMP_FILE_SUFFIX = ".tmp"
+# Row-label spellings pandas produces for a leading unnamed index column.
+_INDEX_LABELS = frozenset({"Unnamed: 0", "", "index"})
 
 
 class SplitError(RuntimeError):
@@ -66,6 +68,7 @@ class SplitResult:
     expected_rows: dict[str, int] = field(default_factory=dict)
     written_rows: dict[str, int] = field(default_factory=dict)
     skipped_existing: list[str] = field(default_factory=list)
+    preserved_rows: dict[str, int] = field(default_factory=dict)
     columns: list[str] = field(default_factory=list)
     has_unnamed_index: bool = False
     source_deleted: bool = False
@@ -177,8 +180,76 @@ def _validate(result: SplitResult, tmp_dir: Path, counted: Counter,
         raise SplitError("; ".join(problems[:8]))
 
 
+def _data_columns(header: list[str]) -> list[str]:
+    """Normalise a CSV header to its named data columns.
+
+    The splitter writes a leading unnamed index column, which pandas reports as ``""`` on
+    read back but as ``"Unnamed: 0"`` in the source frame, so both spellings are dropped.
+    """
+    columns = list(header)
+    if columns and columns[0] in ("", "Unnamed: 0"):
+        columns = columns[1:]
+    return [c for c in columns if c not in ("", "Unnamed: 0")]
+
+
+def _merge_preserved(staging: Path, final: Path, columns: list[str], index_mode: bool) -> int:
+    """Fold ``final``'s rows that ``staging`` does not supply into ``staging``.
+
+    Two things happen, and both are needed to make a targeted re-download safe:
+
+    * rows keyed by a (symbol, date) the download did not carry are kept as they were;
+    * rows the download did carry take the fetched columns from the new data and every other
+      column from the stored record. The history crawlers fetch only OHLCV, so ``pe`` and
+      ``total_value`` come back from the old row instead of going blank.
+
+    Both sides are read with ``dtype=str, keep_default_na=False``, so every value stays the
+    verbatim text from disk and re-emitting the file cannot round or reformat a price the
+    download never touched. Columns are taken to the union of the two shapes, existing order
+    first, because a partial download may legitimately carry fewer columns than a day file
+    written by the full daily job.
+
+    Returns the number of carried-over rows.
+    """
+    if not final.exists():
+        return 0
+    import pandas as pd
+
+    with open(final, newline="", encoding="utf-8-sig") as handle:
+        existing_header = next(csv.reader(handle), None) or []
+    incoming = pd.read_csv(staging, dtype=str, keep_default_na=False)
+    existing = pd.read_csv(final, dtype=str, keep_default_na=False)
+
+    # pandas names the leading empty column 'Unnamed: 0'; it is the row label, not data, and
+    # must be dropped from both sides or it re-emerges as a trailing column.
+    for frame in (incoming, existing):
+        frame.drop(columns=[c for c in frame.columns if c in _INDEX_LABELS], inplace=True)
+    if "symbol" not in existing.columns:
+        raise SplitError(f"{final.name}: no 'symbol' column to key the merge on")
+
+    ordered = [c for c in _data_columns(existing_header) if c in existing.columns]
+    ordered += [c for c in incoming.columns if c not in ordered]
+
+    # Field-level re-flash: the download only carries the columns it fetched, so every other
+    # column of a stored record must survive. pe and total_value are the common case — the
+    # history crawlers do not produce them, and inventing an empty cell would quietly erase a
+    # day's valuation data for whichever symbols happened to be re-downloaded.
+    passthrough = [c for c in ordered if c not in incoming.columns and c in existing.columns]
+    if passthrough:
+        lookup = existing.drop_duplicates("symbol").set_index("symbol")[passthrough]
+        for column in passthrough:
+            incoming[column] = incoming["symbol"].map(lookup[column])
+
+    supplied = set(incoming["symbol"])
+    carried = existing[~existing["symbol"].isin(supplied)]
+    merged = pd.concat([incoming.reindex(columns=ordered), carried.reindex(columns=ordered)])
+
+    label = "" if index_mode else None
+    merged.to_csv(staging, index=index_mode, index_label=label)
+    return len(carried)
+
+
 def split_into_daily(directory, source_file=None, *, delete_source=False,
-                     dry_run=False, force=False,
+                     dry_run=False, force=False, merge=False,
                      chunk_rows=DEFAULT_CHUNK_ROWS) -> SplitResult:
     """Split multi-date ``stock_*.csv`` files into one file per trading date.
 
@@ -186,8 +257,14 @@ def split_into_daily(directory, source_file=None, *, delete_source=False,
     :param source_file: file to split; omit to auto-discover fat files in *directory*.
     :param delete_source: remove the source once conservation checks pass.
     :param dry_run: report the plan only; write nothing.
-    :param force: overwrite an existing ``stock_{date}.csv`` instead of skipping it.
+    :param force: write into an existing ``stock_{date}.csv`` instead of skipping it, replacing
+        the whole day. Correct only when the source covers the entire market for that date.
+    :param merge: re-flash at (symbol, date) granularity - the fetched columns of a supplied
+        symbol take the new values, its other columns (pe, total_value) keep what was stored,
+        and symbols the source does not carry are left alone. Implies *force*. Use this for a
+        partial symbol list; bare *force* would replace the day with only those symbols.
     """
+    force = force or merge
     directory = Path(directory)
     if not directory.is_dir():
         raise SplitError(f"directory not found: {directory}")
@@ -206,18 +283,19 @@ def split_into_daily(directory, source_file=None, *, delete_source=False,
     combined: "SplitResult | None" = None
     for source in sources:
         combined = _split_one(source, directory, delete_source=delete_source,
-                              dry_run=dry_run, force=force, chunk_rows=chunk_rows,
-                              base=combined)
+                              dry_run=dry_run, force=force, merge=merge,
+                              chunk_rows=chunk_rows, base=combined)
     assert combined is not None
     return combined
 
 
-def _split_one(source, directory, *, delete_source, dry_run, force, chunk_rows, base):
+def _split_one(source, directory, *, delete_source, dry_run, force, merge, chunk_rows, base):
     result, expected, dates = _plan(source, directory, chunk_rows=chunk_rows,
                                     force=force, delete_source=delete_source)
     if base is not None:
         result.skipped_existing = list(dict.fromkeys(base.skipped_existing + result.skipped_existing))
         result.rows_read += base.rows_read
+        result.preserved_rows.update(base.preserved_rows)
     result.dates = dates
     if dry_run:
         return result
@@ -245,7 +323,14 @@ def _split_one(source, directory, *, delete_source, dry_run, force, chunk_rows, 
             if date_key in skipped:
                 continue
             final = directory / target_name(date_key)
-            os.replace(tmp_dir / f"{target_name(date_key)}{TMP_FILE_SUFFIX}", final)
+            staged = tmp_dir / f"{target_name(date_key)}{TMP_FILE_SUFFIX}"
+            # Merge runs after _validate so the incoming rows were already proven complete,
+            # and is skipped when the partition lands on the source itself (a fat archive
+            # living in the target directory is not a day of history to carry over).
+            if merge and final != source:
+                result.preserved_rows[date_key] = _merge_preserved(
+                    staged, final, out_columns, index_mode)
+            os.replace(staged, final)
             # With --force the staging file can land exactly on the source path; that
             # partition is now correct data and must never be deleted below.
             if final == source:
@@ -301,6 +386,8 @@ def main(argv=None) -> int:
     parser.add_argument("--directory", help="覆盖 {market}stockinfo 目录（副本演练用）")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--merge", action="store_true",
+                        help="按 symbol+date 覆盖：只替换本次数据涉及的标的，保留当日其余标的（隐含 --force）")
     parser.add_argument("--delete-source", action="store_true")
     parser.add_argument("--isolate", action="store_true",
                         help="守恒校验通过后把源文件改名为 .bak（存量迁移）")
@@ -308,9 +395,11 @@ def main(argv=None) -> int:
 
     directory = Path(args.directory) if args.directory else FINANCE_ROOT / f"{args.market}stockinfo"
     result = split_into_daily(directory, args.source, dry_run=args.dry_run,
-                              force=args.force, delete_source=args.delete_source)
+                              force=args.force, merge=args.merge,
+                              delete_source=args.delete_source)
     print(f"source={Path(result.source).name} rows={result.rows_read:,} "
           f"dates={result.date_count} skipped_existing={len(result.skipped_existing)} "
+          f"preserved={sum(result.preserved_rows.values()):,} "
           f"deleted_source={result.source_deleted}")
     if result.dates:
         print(f"range: {result.dates[0]} .. {result.dates[-1]}")

@@ -34,7 +34,7 @@ from finance.mcp_service.chat_submissions import ChatSubmissions, RejectedSubmis
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryOutput, IndustryCatalogOutput, IndustryCode, IndustryConstituentsOutput,
     IndustryFilter, IndustryKeyword, IndustrySource, InstrumentKind, InstrumentSearchOutput, Market, MarketScreenOutput,
-    Offset, PageSize, QueryPipeline, RowNumber, ScreenInstrument, ScreenRet, ScreenSymbols, SearchTerm,
+    Offset, PageSize, QueryPipeline, RowNumber, ScreenInstrument, ScreenRet, ScreenSymbols, SearchTerm, ValueBound,
     StrategyTableOutput, SymbolFilter, TradeDateOffset, TradeDateOutput,
 )
 from finance.utility.fileinfo import FileInfo
@@ -440,6 +440,16 @@ def market_screen(market: Market,
                   instrument: Annotated[ScreenInstrument, Field(description="stock (default) screens only industry-mapped equities, which drops the index and fund symbols the market file also carries; etf screens fund symbols; any screens the whole market file.")] = "stock",
                   ret: ScreenRet | None = None,
                   with_dividend: Annotated[bool, Field(description="Attach the trailing-12-month dividend yield percent. Cheap: it reuses the cached market-wide map.")] = True,
+                  pe_min: ValueBound = None,
+                  pe_max: ValueBound = None,
+                  close_min: ValueBound = None,
+                  close_max: ValueBound = None,
+                  total_value_min: ValueBound = None,
+                  total_value_max: ValueBound = None,
+                  dividend_yield_min: ValueBound = None,
+                  dividend_yield_max: ValueBound = None,
+                  ret_min: ValueBound = None,
+                  ret_max: ValueBound = None,
                   sort_by: Annotated[str, Field(description="Row field to rank by: close, pe, total_value, name, symbol, dividend_yield, or a requested window such as ret_20d.")] = "total_value",
                   sort_dir: Literal["asc", "desc"] = "desc",
                   max_symbols: Annotated[int, Field(ge=1, le=3000, description="Hard cap on symbols whose history is read. Results are cut to the first N in sort order and truncated=true is returned.")] = 1200,
@@ -460,7 +470,16 @@ def market_screen(market: Market,
     ret window requires asking for it in ret. Values are unadjusted closes, so an ex-dividend day
     shows up as a price drop in long windows; say so when reporting a yearly change.
     pe and total_value come from the newest daily snapshot only and may be null for older dates.
-    Read notes and truncated before concluding a screen found nothing, and use next_offset for more pages.
+    Numeric thresholds belong here, not in your own reasoning: pass pe_min/pe_max, close_min/close_max,
+    total_value_min/total_value_max, dividend_yield_min/dividend_yield_max and ret_min/ret_max to get
+    exactly the matching rows. A row whose screened value is null is excluded, since an unknown PE cannot
+    satisfy PE<30; the note says how many rows were dropped that way. Bounds are applied before max_symbols
+    truncation, so filtered_total is the true number of matches. ret_min/ret_max compare against the deepest
+    window in ret and the response echoes which column that was.
+    Call this tool ONCE per question. The client renders the result as one paginated table and fetches later
+    pages itself, so do not loop over offset to collect rows yourself - repeated calls each render a separate
+    table and the answer becomes unreadable. If a screen returns more rows than you need, tighten a bound or
+    sort rather than paging. Read notes and truncated before concluding a screen found nothing.
     The client renders rows as a table, so summarise the finding in prose instead of re-emitting a
     markdown table of the same rows.
     """
@@ -470,6 +489,10 @@ def market_screen(market: Market,
         data = run_screen(
             market, industry=industry, sector=sector, industry_kw=industry_kw, name_kw=name_kw,
             symbols=symbols, instrument=instrument, ret=ret, with_dividend=with_dividend,
+            pe_min=pe_min, pe_max=pe_max, close_min=close_min, close_max=close_max,
+            total_value_min=total_value_min, total_value_max=total_value_max,
+            dividend_yield_min=dividend_yield_min, dividend_yield_max=dividend_yield_max,
+            ret_min=ret_min, ret_max=ret_max,
             sessions=sessions, max_symbols=max_symbols, sort_by=sort_by, sort_dir=sort_dir,
             offset=offset, limit=limit, as_of=as_of,
         )
