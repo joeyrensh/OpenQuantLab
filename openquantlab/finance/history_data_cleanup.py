@@ -1,4 +1,6 @@
 import os
+import csv
+import re
 import pandas as pd
 import glob
 import tempfile
@@ -8,6 +10,82 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from finance import FINANCE_ROOT
+
+DAILY_NAME = re.compile(r"^stock_(\d{8})\.csv$")
+
+
+def _date_key_from_name(file_path) -> str:
+    """Trading date encoded in a daily file name, or "" for archive/other files."""
+    match = DAILY_NAME.match(os.path.basename(str(file_path)))
+    return match.group(1) if match else ""
+
+
+def _header_shape(file_path) -> tuple:
+    """(header cells, leading unnamed-index flag) straight from the raw first line."""
+    with open(file_path, "r", newline="", encoding="utf-8-sig") as handle:
+        header = next(csv.reader([handle.readline()]), [])
+    return header, bool(header and header[0] == "")
+
+
+def _edge_row_dates(file_path) -> set:
+    """First and last data-row dates, normalized to YYYYMMDD.
+
+    Daily files give name==content so the name alone decides. A "fat" archive is
+    written in ascending date order and its *name* is its newest row, so head+tail
+    reveals whether its content actually reaches back past the cutoff.
+    """
+    dates = set()
+    try:
+        with open(file_path, "r", newline="", encoding="utf-8", errors="ignore") as handle:
+            first = handle.readline()
+            if not first.strip():
+                return dates
+            columns = next(csv.reader([first]))
+            if "date" not in columns:
+                return dates
+            index = columns.index("date")
+            handle.seek(0)
+            for row in csv.reader(handle):
+                if row == columns:
+                    continue
+                if index < len(row):
+                    dates.add(re.sub(r"\D", "", row[index])[:8])
+                    break
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 4096))
+            for line in reversed(handle.read().splitlines()):
+                if not line.strip():
+                    continue
+                row = next(csv.reader([line]))
+                if len(row) > index and row[index]:
+                    dates.add(re.sub(r"\D", "", row[index])[:8])
+                    break
+    except (OSError, csv.Error):
+        return set()
+    return {d for d in dates if len(d) == 8}
+
+
+def _whole_day_file(file_path, name_key: str) -> bool:
+    """True when the file provably holds only the date encoded in its name."""
+    edges = _edge_row_dates(file_path)
+    return bool(edges) and edges == {name_key}
+
+
+def _write_chunk(chunk, temp_path, *, first, unnamed_index):
+    """Append one chunk while preserving the source's leading index column form.
+
+    pandas turns the unnamed leading column into an ``Unnamed: 0`` *data* column on
+    read; writing with ``index=False`` would then emit a header of
+    ``Unnamed: 0,symbol,...`` and a later reader regenerates its own index, shifting
+    every column. Keep the shape the file started with instead.
+    """
+    body = chunk.drop(columns=["Unnamed: 0"], errors="ignore")
+    if first:
+        body.to_csv(temp_path, mode="w", index=unnamed_index,
+                    index_label="" if unnamed_index else None, encoding="utf-8")
+    else:
+        body.to_csv(temp_path, mode="a", header=False, index=unnamed_index,
+                    index_label="" if unnamed_index else None, encoding="utf-8")
 
 
 def clean_stock_data_pandas_batch(
@@ -41,6 +119,20 @@ def clean_stock_data_pandas_batch(
         try:
             print(f"\n正在处理文件: {file_path}")
 
+            # 按日分片后，文件名日期即内容日期：整日过期直接删文件，整日有效直接跳过，
+            # 不再需要读写 6.8k 行去重写一个大文件。胖归档的名字比内容新，必须排除。
+            name_key = _date_key_from_name(file_path)
+            if name_key and _whole_day_file(file_path, name_key):
+                cutoff_key = cutoff_date.strftime("%Y%m%d")
+                if name_key < cutoff_key:
+                    print(f"🗑️ {os.path.basename(file_path)}: 整日早于 {delete_before_date}，删除文件")
+                    os.remove(file_path)
+                    deleted_files += 1
+                    continue
+                print(f"✅ {os.path.basename(file_path)}: 整日晚于 {delete_before_date}，无需处理")
+                processed_files += 1
+                continue
+
             # 首先检查文件是否为空
             file_size = os.path.getsize(file_path)
             if file_size == 0:
@@ -48,6 +140,12 @@ def clean_stock_data_pandas_batch(
                 os.remove(file_path)
                 deleted_files += 1
                 continue
+
+            # 记录源文件的首列形态，改写时原样保留（见 _write_chunk 说明）
+            try:
+                _, unnamed_index = _header_shape(file_path)
+            except (OSError, csv.Error):
+                unnamed_index = False
 
             # 创建临时文件
             temp_file = tempfile.NamedTemporaryFile(
@@ -89,11 +187,13 @@ def clean_stock_data_pandas_batch(
                 # 写入处理后的数据块
                 if first_chunk:
                     # 第一个块写入表头
-                    chunk_clean.to_csv(temp_path, mode="w", index=False)
+                    _write_chunk(chunk_clean, temp_path, first=True,
+                                 unnamed_index=unnamed_index)
                     first_chunk = False
                 else:
                     # 后续块追加，不写入表头
-                    chunk_clean.to_csv(temp_path, mode="a", header=False, index=False)
+                    _write_chunk(chunk_clean, temp_path, first=False,
+                                 unnamed_index=unnamed_index)
 
                 print(f"  - 已处理 {total_rows} 行，保留 {kept_rows} 行")
 
@@ -262,33 +362,48 @@ if __name__ == "__main__":
         "--chunk-size", type=int, default=10000, help="分块处理的大小，默认10000行"
     )
     parser.add_argument(
+        "--market", choices=("cn", "us", "all"), default="cn",
+        help="清理哪个市场目录（原实现硬编码 cnstockinfo）",
+    )
+    parser.add_argument(
+        "--yes", action="store_true", help="跳过交互确认，供 cron 等非交互场景使用"
+    )
+    parser.add_argument(
         "--preview", action="store_true", help="仅预览清理效果，不执行实际清理"
     )
     parser.add_argument("--stats", action="store_true", help="显示文件统计信息")
 
     args = parser.parse_args()
     file_pattern = "stock_*.csv"
-    data_dir = FINANCE_ROOT / "cnstockinfo"
-    stock_files = glob.glob(os.path.join(data_dir, file_pattern))
+    markets = ("cn", "us") if args.market == "all" else (args.market,)
 
-    # 显示文件统计信息
-    if args.stats:
-        get_file_stats(stock_files)
-        exit(0)
+    for market in markets:
+        data_dir = FINANCE_ROOT / f"{market}stockinfo"
+        stock_files = sorted(glob.glob(os.path.join(data_dir, file_pattern)))
+        print(f"\n===== [{market}] {data_dir} =====")
 
-    # 预览清理效果
-    if args.preview:
-        print("=== 预览清理效果 ===")
-        preview_clean_effect_pandas(stock_files, args.date)
-        exit(0)
+        # 显示文件统计信息
+        if args.stats:
+            get_file_stats(stock_files)
+            continue
 
-    # 执行实际清理
-    print("=== 执行实际清理 ===")
-    print(f"将删除早于 {args.date} 的数据")
-    print(f"分块大小: {args.chunk_size} 行")
+        # 预览清理效果
+        if args.preview:
+            print("=== 预览清理效果 ===")
+            preview_clean_effect_pandas(stock_files, args.date)
+            continue
 
-    user_input = input("确认执行清理操作? (y/N): ")
-    if user_input.lower() == "y":
-        clean_stock_data_pandas_batch(stock_files, args.date, args.chunk_size)
-    else:
-        print("取消清理操作")
+        # 执行实际清理
+        print("=== 执行实际清理 ===")
+        print(f"将删除早于 {args.date} 的数据")
+        print(f"分块大小: {args.chunk_size} 行")
+
+        if args.yes:
+            clean_stock_data_pandas_batch(stock_files, args.date, args.chunk_size)
+        else:
+            user_input = input("确认执行清理操作? (y/N): ")
+            if user_input.lower() == "y":
+                clean_stock_data_pandas_batch(stock_files, args.date, args.chunk_size)
+            else:
+                print("取消清理操作")
+

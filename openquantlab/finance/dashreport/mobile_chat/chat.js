@@ -38,6 +38,7 @@
   const toolFriendly = STATUS.lang === "zh" ? {
     query_table: "读取数据", get_holdings: "读取持仓", get_chart: "生成图表",
     get_performance: "计算绩效", search_instruments: "检索标的", get_stock_price: "获取报价",
+    market_screen: "筛选市场", query_strategy_data: "查询数据",
     submit_backtest: "运行回测", run_strategy_backtest: "运行回测",
     get_scheduled_strategy_status: "查看定时任务", get_cron_logs: "查看定时日志",
     list_cron_tasks: "列出定时任务", run_cron_task: "触发定时任务",
@@ -476,7 +477,7 @@
         const cell = node("td", undefined, entry);
         if (presentation) {
           if (presentation.numeric[index]) cell.classList.add("numeric");
-          if (presentation.keys[index] === "NAME") cell.classList.add("instrument-name");
+          if (String(presentation.keys[index]).toUpperCase() === "NAME") cell.classList.add("instrument-name");
           if (presentation.keys[index] === presentation.pinnedColumn) cell.classList.add("pinned-column");
           showQueryCell(cell, presentation.keys[index], value, presentation.numberFormats?.[presentation.keys[index]]);
         } else {
@@ -496,6 +497,12 @@
     ratio: new Intl.NumberFormat("en-US", {
       useGrouping: false, style: "percent", minimumFractionDigits: 2, maximumFractionDigits: 2,
     }),
+    // Market capitalisation arrives in currency units; 亿 keeps the column readable for a
+    // Chinese-speaking audience without changing the underlying value.
+    compact: {format: value => `${(Number(value) / 100000000).toFixed(2)}亿`},
+    // Already-percent numbers (returns, dividend yield): sign only, never rescaled. The
+    // existing `ratio` formatter multiplies by 100 for 0-1 inputs and must not be reused here.
+    percent_signed: {format: value => `${Number(value).toFixed(2)}%`},
   };
   const isNumeric = value => typeof value === "number"
     || typeof value === "string" && /^[-+]?\d+(?:\.\d+)?$/.test(value);
@@ -526,24 +533,43 @@
     }
   }
 
+  // market_screen rows arrive with lowercase field ids. The tool already returns a
+  // "columns" map in display order, so use that as the single source of truth and only
+  // translate the ids we have a friendly label for.
+  const SCREEN_TEXT = ["symbol", "name", "industry", "sector"];
+  const SCREEN_LABELS = {
+    symbol: "代码", name: "名称", industry: "行业", sector: "板块", close: "收盘价", pe: "PE",
+    total_value: "总市值", dividend_yield: "股息率%",
+  };
+  const screenLabel = key => SCREEN_LABELS[key] || key.replace(/^ret_(\d+)d$/, "涨幅$1日%");
+  // The tool reports per-field display hints whose names are the strategyNumberFormats keys,
+  // so the backend never has to know how the page renders. An unrecognised hint falls back
+  // to the default grouped-number column rather than a raw value.
+  const screenFormats = data => Object.fromEntries(Object.entries(data.formats || {})
+    .map(([key, hint]) => [key, strategyNumberFormats[hint] ? hint : "float"]));
+
   function showQueryTable(parent, data) {
     const rows = data.rows || [];
+    const screen = !data.table && data.columns && data.market ? data : null;
     const layout = !data.scope && tablePresentation.tables?.[data.table];
     const hidden = layout ? (layout.hidden_columns || tablePresentation.hidden_columns) : [];
     const fields = Object.keys(rows[0] || {}).filter(key => !hidden.includes(key));
-    const leading = (layout?.columns || ["SYMBOL", "NAME", "IND"]).filter(key => fields.includes(key));
+    const leading = (layout?.columns || (screen ? Object.keys(screen.columns) : ["SYMBOL", "NAME", "IND"]))
+      .filter(key => fields.includes(key));
     const keys = [...leading, ...fields.filter(key => !leading.includes(key))];
+    const textKeys = screen ? SCREEN_TEXT : ["SYMBOL", "NAME", "IND"];
     const numeric = keys.map(key => {
       if (layout?.number_formats[key]) return true;
-      return !["SYMBOL", "NAME", "IND"].includes(key) && rows.some(row => isNumeric(row[key]))
+      return !textKeys.includes(key) && rows.some(row => isNumeric(row[key]))
         && rows.every(row => row[key] == null || ["", "-"].includes(row[key]) || isNumeric(row[key]));
     });
     const headings = {"IND": "Industry", "IDX": "Idx", "SHARPE RATIO": "Sharpe",
-      "SORTINO RATIO": "Sortino", "STRATEGY CNT": "Strat Int"};
+      "SORTINO RATIO": "Sortino", "STRATEGY CNT": "Strat Int", ...SCREEN_LABELS};
     const labels = layout ? tablePresentation.labels : headings;
-    table(parent, keys.map(key => labels[key] || key), rows.map(row => keys.map(key => row[key])), {
+    table(parent, keys.map(key => (screen ? screenLabel(key) : labels[key] || key)),
+      rows.map(row => keys.map(key => row[key])), {
       keys, numeric, strategyTable: Boolean(layout), pinnedColumn: layout?.pinned_column,
-      numberFormats: layout?.number_formats,
+      numberFormats: layout?.number_formats || (screen ? screenFormats(data) : undefined),
     });
     if (rows.length && data.total != null) {
       const offset = data.offset || 0;
@@ -582,7 +608,8 @@
   }
 
   function showPagedTable(parent, tool, initial, pagination) {
-    const source = ["search_instruments", "query_strategy_data"].includes(tool) ? node("p", undefined, parent) : null;
+    const source = ["search_instruments", "query_strategy_data", "market_screen"].includes(tool)
+      ? node("p", undefined, parent) : null;
     if (source) source.className = "query-table-caption";
     const content = node("div", undefined, parent);
     let data = initial;
@@ -595,6 +622,16 @@
         source.textContent = data.as_of ? `“${data.query}” · Market data as of ${data.as_of}`
           : "No local market data are available.";
         if (!data.as_of) return;
+      } else if (tool === "market_screen") {
+        const labels = [`As of ${data.as_of}`];
+        const filters = data.filters || {};
+        for (const key of ["industry", "sector", "industry_kw", "name_kw"]) {
+          if (filters[key]) labels.push(`${key.replace("_kw", "")}=${filters[key]}`);
+        }
+        if (filters.unmapped_excluded) labels.push(`${filters.unmapped_excluded} unmapped skipped`);
+        if (data.sessions_scanned) labels.push(`${data.sessions_scanned} sessions read`);
+        if (data.truncated) labels.push(`top ${data.total} of ${data.filtered_total} matches`);
+        source.textContent = labels.filter(Boolean).join(" · ");
       } else if (source) {
         const labels = (data.industries || []).map(name =>
           data.industry_ranks?.[name] ? `#${data.industry_ranks[name]} ${name}` : name);
@@ -700,6 +737,15 @@
     }
     if (tool === "query_strategy_data") {
       const parent = card(`${viewLabels[data.view]} · ${title || "Data query"}`, false, container);
+      showPagedTable(parent, tool, data, pagination);
+      return;
+    }
+    if (tool === "market_screen") {
+      // The market is already the leading half of the title, so the instrument label must
+      // describe the product type only; "stock" in a cn screen is not another "A-share".
+      // Copy stays Chinese to match this card's Chinese column headers.
+      const instrument = {stock: "股票", etf: "ETF", any: "全部标的"}[data.instrument] || data.instrument;
+      const parent = card(`${data.market === "cn" ? "A股" : "美股"}筛选 · ${instrument}`, false, container);
       showPagedTable(parent, tool, data, pagination);
       return;
     }

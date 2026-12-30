@@ -1,7 +1,7 @@
 """Wire contracts shared by the MCP read tools and the Strategy Assistant."""
 
 from datetime import date
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 
@@ -57,6 +57,39 @@ class ComposedQueryInput(PageInput):
     limit: PageSize = 10
 
 
+# Screen aliases must precede MarketScreenInput: this module has no postponed-annotation
+# import, so pydantic resolves these names while the class body is still executing.
+ScreenInstrument = Literal["stock", "etf", "any"]
+DEFAULT_SCREEN_CANDIDATES = 1200   # keep in sync with market_screen.DEFAULT_CANDIDATES
+ScreenRet = Annotated[list[int], Field(
+    description="Trading-session return windows to compute in percent, e.g. [1, 20, 250] for 某日涨幅/近一月/近一年. "
+                "1-4 unique values, each 1..252. Omit for a snapshot-only screen, which skips every historical read.",
+)]
+ScreenSymbols = Annotated[list[str], Field(
+    description="Canonical SYMBOL values from search_instruments to restrict the screen. At most 300.",
+)]
+
+
+class MarketScreenInput(PageInput):
+    """Mirror of the market_screen tool arguments, used to re-request one page verbatim."""
+
+    market: Market
+    industry: str | None = Field(default=None, max_length=160)
+    sector: str | None = Field(default=None, max_length=160)
+    industry_kw: str | None = Field(default=None, max_length=120)
+    name_kw: str | None = Field(default=None, max_length=120)
+    symbols: ScreenSymbols | None = None
+    instrument: ScreenInstrument = "stock"
+    ret: ScreenRet | None = None
+    with_dividend: bool = True
+    sort_by: str = Field(default="total_value", max_length=32)
+    sort_dir: Literal["asc", "desc"] = "desc"
+    max_symbols: int = Field(default=DEFAULT_SCREEN_CANDIDATES, ge=1, le=3000)
+    sessions: int = Field(default=253, ge=2, le=260)
+    as_of: date | None = None
+    limit: PageSize = 25
+
+
 class InstrumentSearchInput(PageInput):
     market: Market
     query: SearchTerm
@@ -93,6 +126,26 @@ class TradeDateOutput(BaseModel):
     offset: TradeDateOffset
     as_of: date = Field(description="Calendar date used as the lookup cutoff.")
     trade_date: date = Field(description="Market trading date in YYYY-MM-DD format.")
+
+
+class MarketScreenOutput(PageOutput):
+    market: Market
+    instrument: ScreenInstrument = Field(description="Instrument universe that was screened.")
+    as_of: date = Field(description="Trading session the screen is measured at; ret windows end here.")
+    snapshot_date: date = Field(description="Date of the newest daily file actually read.")
+    universe_total: int = Field(ge=0, description="Symbols in the latest market snapshot before filtering.")
+    filtered_total: int = Field(ge=0, description="Symbols matching the filters, before max_symbols is applied.")
+    truncated: bool = Field(description="True when filtered_total exceeded max_symbols and rows were cut.")
+    sessions_scanned: int = Field(ge=0, description="Daily files read for the deepest requested window. Zero means snapshot-only.")
+    window: list[str] | None = Field(default=None, description="Oldest and newest session dates read, as YYYYMMDD.")
+    filters: dict[str, Any] = Field(default_factory=dict, description="Filters applied, echoed back for reproducibility.")
+    sort: dict[str, str] = Field(description="Applied sort field and direction.")
+    price_basis: str = Field(description="Always unadjusted close; state this when reporting long-window changes.")
+    columns: dict[str, str] = Field(description="Meaning and unit of every field present in rows.")
+    formats: dict[str, str] = Field(default_factory=dict,
+                                    description="Display hint per field: compact (currency units) or percent_signed (already a percent number).")
+    notes: list[str] = Field(default_factory=list, description="Limits hit or data missing, e.g. the market file has no pe column.")
+    rows: list[dict[str, JsonValue]] = Field(description="Screening results in applied sort order.")
 
 
 class TradeDateWindow(BaseModel):

@@ -7,7 +7,9 @@ from finance.utility.toolkit import ToolKit
 import multiprocessing
 import gc
 import datetime
+import csv
 import os
+import re
 import json
 from finance import FINANCE_ROOT
 from time import monotonic
@@ -35,8 +37,8 @@ class TickerInfo:
         file = FileInfo(trade_date, market)
         """ 获取交易日当天日数据文件 """
         self.file_day = file.get_file_path_latest
-        """ 获取截止交易日当天历史日数据文件列表（含回看到截止日的胖归档文件） """
-        self.files = file.get_relevant_history_files
+        """ 获取截止交易日当天历史日数据文件列表（按文件名日期筛选） """
+        self.files = file.get_file_list
         """ 获取行业板块文件路径 """
         self.file_industry = file.get_file_path_industry
         """ 获取截止交易日当天历史国债数据文件列表 """
@@ -506,24 +508,78 @@ class TickerInfo:
             .str.slice(0, 8)
         )
 
+    def _edge_row_dates(self, file_path):
+        """First and last data-row dates of a file (YYYYMMDD), read without pandas.
+
+        Bulk archives are appended in ascending date order, so two rows are enough
+        to tell a single-day partition apart with a "fat" multi-date archive.
+        """
+        dates = set()
+        try:
+            with open(file_path, "r", newline="", encoding="utf-8", errors="ignore") as handle:
+                first = handle.readline()
+                if not first.strip():
+                    return dates
+                columns = next(csv.reader([first]))
+                if "date" not in columns:
+                    return dates
+                index = columns.index("date")
+                handle.seek(0)
+                for row in csv.reader(handle):
+                    if row == columns:
+                        continue
+                    if index < len(row):
+                        dates.add(re.sub(r"\D", "", row[index])[:8])
+                        break
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - 4096))
+                for line in reversed(handle.read().splitlines()):
+                    if not line.strip():
+                        continue
+                    row = next(csv.reader([line]))
+                    if len(row) > index and row[index]:
+                        dates.add(re.sub(r"\D", "", row[index])[:8])
+                        break
+        except (OSError, csv.Error):
+            return set()
+        return {d for d in dates if len(d) == 8}
+
+    def _authoritative_file_dates(self):
+        """Per-file dates taken from the file names, or None if any name is unusual.
+
+        Daily partitions hold exactly the date in their name, so the (expensive)
+        full-content date enumeration can be skipped. A "fat" archive breaks that
+        assumption (its name is its *newest* row), so we only take this shortcut when
+        the directory provably holds one date per file; otherwise the caller falls
+        back to scanning contents, keeping the reader correct for both layouts.
+        """
+        dates = {}
+        for file_path in self.files:
+            match = re.match(r"^stock_(\d{8})\.csv$", os.path.basename(str(file_path)))
+            if not match or self._edge_row_dates(file_path) != {match.group(1)}:
+                return None
+            dates[file_path] = {match.group(1)}
+        return dates
+
     def _get_history_data_window(
         self, ticker_set, lookback_sessions=None, start_date=None
     ):
         """Read a date-bounded history window, regardless of file boundaries."""
-        file_dates = {}
-        all_dates = set()
-        for file_path in self.files:
-            date_keys = set()
-            date_chunks = pd.read_csv(
-                file_path,
-                usecols=["date"],
-                dtype={"date": str},
-                chunksize=100_000,
-            )
-            for chunk in date_chunks:
-                date_keys.update(set(self._history_date_key(chunk["date"])) - {""})
-            file_dates[file_path] = date_keys
-            all_dates.update(date_keys)
+        file_dates = self._authoritative_file_dates()
+        if file_dates is None:
+            file_dates = {}
+            for file_path in self.files:
+                date_keys = set()
+                date_chunks = pd.read_csv(
+                    file_path,
+                    usecols=["date"],
+                    dtype={"date": str},
+                    chunksize=100_000,
+                )
+                for chunk in date_chunks:
+                    date_keys.update(set(self._history_date_key(chunk["date"])) - {""})
+                file_dates[file_path] = date_keys
+        all_dates = set().union(*file_dates.values()) if file_dates else set()
 
         ordered_dates = sorted(all_dates)
         cutoff = getattr(self, "clean_trade_date", "")

@@ -20,7 +20,8 @@ from finance.dashreport.chat_context import (
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryInput, ComposedQueryOutput, InstrumentKind, InstrumentSearchInput,
     IndustryCatalogOutput, IndustryConstituentsInput, IndustryConstituentsOutput,
-    InstrumentSearchOutput, Market, PageSize, StrategyTableInput, StrategyTableOutput, TradeDateOutput,
+    InstrumentSearchOutput, Market, MarketScreenInput, MarketScreenOutput, PageSize, StrategyTableInput,
+    StrategyTableOutput, TradeDateOutput,
 )
 from finance.mcp_service.scheduled_runs import ScheduledTask
 from finance.utility.fileinfo import AmbiguousBacktestSymbol, FileInfo, InstrumentNotFound
@@ -44,6 +45,7 @@ READ = {
     "get_dashboard", "query_table", "get_chart", "get_backtest_chart", "get_settings", "list_views",
     "get_trade_date", "list_backtest_candidates", "get_backtest", "watch_backtest",
     "search_instruments", "query_strategy_data", "list_industries", "get_industry_constituents",
+    "market_screen",
 }
 BACKTEST = "submit_backtest"
 ANALYSIS = "submit_analysis"
@@ -70,6 +72,7 @@ PAGINATED_OUTPUTS = {
     "query_strategy_data": ComposedQueryOutput,
     "search_instruments": InstrumentSearchOutput,
     "get_industry_constituents": IndustryConstituentsOutput,
+    "market_screen": MarketScreenOutput,
 }
 OUTPUT_CONTRACTS = {**PAGINATED_OUTPUTS, "get_trade_date": TradeDateOutput, "list_industries": IndustryCatalogOutput}
 INDUSTRY_DISPLAY_PAGE = 25
@@ -265,8 +268,13 @@ class IndustryConstituentsPageRequest(IndustryConstituentsInput):
     tool: Literal["get_industry_constituents"]
 
 
+class MarketScreenPageRequest(MarketScreenInput):
+    tool: Literal["market_screen"]
+
+
 TablePageRequest = Annotated[
-    HoldingsPageRequest | InstrumentPageRequest | ComposedPageRequest | IndustryConstituentsPageRequest,
+    HoldingsPageRequest | InstrumentPageRequest | ComposedPageRequest
+    | IndustryConstituentsPageRequest | MarketScreenPageRequest,
     Field(discriminator="tool"),
 ]
 # Runtime validator for the discriminated union, so the batched restore endpoint can check

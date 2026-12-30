@@ -6,6 +6,7 @@ import csv
 import datetime
 import glob
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -18,6 +19,20 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from finance import FINANCE_ROOT
 from finance.utility.em_stock_uti_fqt import EMWebCrawlerUti
+
+FILE_DATE = re.compile(r"^stock_(\d{8})\.csv$")
+
+
+def _file_date_key(file_path: Union[str, Path]) -> str:
+    """Date encoded in a daily file name, or "" when the name is not a daily file."""
+    match = FILE_DATE.match(os.path.basename(str(file_path)))
+    return match.group(1) if match else ""
+
+
+def _normalize_row_date(value: object) -> str:
+    """8-digit key for a date cell, accepting both 2026-01-02 and 20260102 forms."""
+    digits = re.sub(r"\D", "", str(value))
+    return digits[:8] if len(digits) >= 8 else ""
 
 
 class StockDataUpdater:
@@ -40,27 +55,31 @@ class StockDataUpdater:
         self.key_cols = key_cols
         self.batch_size = batch_size
 
-        # 排除 .bk 备份文件与 _new.csv 文件
+        # 排除中断残留的 _new.csv 与 .bk 备份（glob 的 .csv 后缀已排除 .bk）
         raw_files = sorted(glob.glob(os.path.join(self.data_dir, "stock_*.csv")))
-        self.all_files = [f for f in raw_files if not f.endswith(".bk")]
+        self.all_files = [f for f in raw_files if not f.endswith("_new.csv")]
 
         # 验证关键列和更新列不重叠
         if set(key_cols) & set(update_cols):
             raise ValueError("关键列和更新列不能重叠")
 
     def get_latest_stock_file(self) -> Path:
-        """获取 data_dir 目录下修改时间最新的 stock_*.csv 文件（排除 _new 和 .bk）"""
-        files = [
-            Path(f)
-            for f in self.all_files
-            if not f.endswith("_new.csv") and not f.endswith(".bk")
-        ]
-        if not files:
+        """按**文件名日期**取最新日文件，作为默认 symbol 全集来源。
+
+        不能用 mtime：一次定向回刷会把某个旧日文件touch成"最新"，从而把 symbol
+        全集错取成那一天的清单；拆分前的胖文件同样只应按其内容日期参与。
+        """
+        dated = []
+        for name in self.all_files:
+            match = FILE_DATE.match(os.path.basename(name))
+            if match:
+                dated.append((match.group(1), Path(name)))
+        if not dated:
             raise FileNotFoundError(
-                f"未在目录 {self.data_dir} 下找到任何 stock_*.csv 文件"
+                f"未在目录 {self.data_dir} 下找到任何 stock_YYYYMMDD.csv 文件"
             )
-        latest_file = max(files, key=lambda f: f.stat().st_mtime)
-        print(f"📌 自动从最新数据文件提取 Symbol 列表: {latest_file.name}")
+        date_key, latest_file = max(dated, key=lambda item: item[0])
+        print(f"📌 自动从最新日文件提取 Symbol 列表: {latest_file.name} (日期 {date_key})")
         return latest_file
 
     def get_etf_market_code(self, symbol: str) -> str:
@@ -254,21 +273,61 @@ class StockDataUpdater:
         new_df = new_df.drop_duplicates(subset=self.key_cols, keep="last")
         return new_df.set_index(self.key_cols)[self.update_cols].to_dict("index")
 
+    def _row_date_keys(self, file_path: str) -> Set[str]:
+        """All distinct content dates of a file, normalized to YYYYMMDD.
+
+        Used only for files whose *name* falls outside the backfill window, which is
+        just the legacy bulk archive. A full date-column scan (not a head+tail guess)
+        keeps the pre-filter correct even if a file is not written in date order.
+        """
+        dates: Set[str] = set()
+        try:
+            for chunk in pd.read_csv(file_path, usecols=["date"], dtype=str,
+                                     chunksize=100_000, keep_default_na=False):
+                dates.update(
+                    d for d in (_normalize_row_date(v) for v in chunk["date"]) if len(d) == 8
+                )
+        except Exception:
+            return set()
+        return dates
+
+    def _should_process(self, file_path: str, wanted: Set[str]) -> bool:
+        """Decide by file name first, falling back to content only when needed."""
+        name_key = _file_date_key(file_path)
+        if name_key and name_key in wanted:
+            return True
+        if not name_key:
+            return True  # not a daily file: let the existing date scan decide
+        return bool(self._row_date_keys(file_path) & wanted)
+
     def process_files(self, new_data_dict: Dict):
         """处理所有历史数据文件，逐个替换更新并生成 _new.csv"""
-        for file_path in tqdm(self.all_files, desc="回刷历史 CSV 文件中"):
-            if file_path.endswith("_new.csv") or file_path.endswith(".bk"):
-                continue
+        wanted = {d for d in map(_normalize_row_date, (key[1] for key in new_data_dict))
+                  if len(d) == 8}
+        candidates = [
+            f for f in self.all_files if not f.endswith("_new.csv") and not f.endswith(".bk")
+        ]
+        selected = []
+        for file_path in candidates:
+            if not wanted or self._should_process(file_path, wanted):
+                selected.append(file_path)
+        skipped = len(candidates) - len(selected)
+        if skipped:
+            print(f"⏭️ 依据文件名日期跳过 {skipped} 个不在回刷窗口({len(wanted)}天)内的文件")
 
+        for file_path in tqdm(selected, desc="回刷历史 CSV 文件中"):
             base_name = os.path.basename(file_path)
             new_file_path = os.path.join(
                 self.data_dir, base_name.replace(".csv", "_new.csv")
             )
 
-            self._process_single_file(file_path, new_file_path, new_data_dict)
+            self._process_single_file(
+                file_path, new_file_path, new_data_dict, _file_date_key(file_path)
+            )
 
     def _process_single_file(
-        self, input_path: str, output_path: str, new_data_dict: Dict
+        self, input_path: str, output_path: str, new_data_dict: Dict,
+        name_date_key: str = "",
     ):
         with open(input_path, "r", encoding="utf-8") as f:
             reader = csv.reader(f)
@@ -280,8 +339,13 @@ class StockDataUpdater:
 
         existing_keys = set()
         file_dates = set()
+        # A daily partition holds exactly one trading date, so pass 1 only needs the
+        # key columns. Keep the *raw* date strings: new_data_dict is keyed by the
+        # values as written in the CSV, and a normalized key would silently turn
+        # every update into an append.
+        fast_probe = len(name_date_key) == 8
 
-        for chunk in self._read_csv_in_chunks(input_path):
+        for chunk in self._read_csv_in_chunks(input_path, only_keys=fast_probe):
             if chunk is None or chunk.empty:
                 continue
             keys = set(
@@ -324,6 +388,8 @@ class StockDataUpdater:
             mode="w", delete=False, suffix=".csv", newline="", encoding="utf-8"
         )
         temp_path = temp_file.name
+        # 中间态一律不带索引列：无名索引由收尾的 _sort_and_save 依 raw_header 统一重建，
+        # 在此写出反而会产生 ",Unnamed: 0," 双索引列。
         try:
             is_first_chunk = True
             for chunk in self._read_csv_in_chunks(input_path):
@@ -357,7 +423,16 @@ class StockDataUpdater:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
-    def _read_csv_in_chunks(self, file_path: str):
+    def _read_csv_in_chunks(self, file_path: str, only_keys: bool = False):
+        # 只取键列时无需（也不能）再按位置指定无名索引列：usecols 会重排列序，
+        # index_col=0 会把 symbol 误当成索引，导致后续按列名取值全部错位。
+        if only_keys:
+            return pd.read_csv(
+                file_path,
+                chunksize=self.batch_size,
+                usecols=list(self.key_cols),
+                dtype={col: str for col in self.key_cols},
+            )
         return pd.read_csv(
             file_path,
             chunksize=self.batch_size,

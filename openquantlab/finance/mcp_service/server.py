@@ -33,9 +33,9 @@ from finance import FINANCE_ROOT
 from finance.mcp_service.chat_submissions import ChatSubmissions, RejectedSubmission, canonical_json
 from finance.mcp_service.schemas.strategy_reads import (
     ComposedQueryOutput, IndustryCatalogOutput, IndustryCode, IndustryConstituentsOutput,
-    IndustryFilter, IndustryKeyword, IndustrySource, InstrumentKind, InstrumentSearchOutput, Market, Offset,
-    PageSize, QueryPipeline, RowNumber, SearchTerm, StrategyTableOutput, SymbolFilter, TradeDateOffset,
-    TradeDateOutput,
+    IndustryFilter, IndustryKeyword, IndustrySource, InstrumentKind, InstrumentSearchOutput, Market, MarketScreenOutput,
+    Offset, PageSize, QueryPipeline, RowNumber, ScreenInstrument, ScreenRet, ScreenSymbols, SearchTerm,
+    StrategyTableOutput, SymbolFilter, TradeDateOffset, TradeDateOutput,
 )
 from finance.utility.fileinfo import FileInfo
 from finance.utility.app_config import get_positive_config_int
@@ -428,6 +428,54 @@ def search_instruments(market: Market, query: SearchTerm, kind: InstrumentKind =
         "total": len(matches), "offset": offset,
         "next_offset": offset + limit if offset + limit < len(matches) else None,
     })
+
+
+@public_tool()
+def market_screen(market: Market,
+                  industry: Annotated[str | None, Field(description="Exact industry name from list_industries. Prefer this: it bounds the scan to one industry instead of the whole market.")] = None,
+                  sector: Annotated[str | None, Field(description="Exact sector name from list_industries.")] = None,
+                  industry_kw: Annotated[str | None, Field(description="Case-insensitive substring across industry and sector names, for a loose match.")] = None,
+                  name_kw: Annotated[str | None, Field(description="Case-insensitive substring of the security name, e.g. 银行 or Bank.")] = None,
+                  symbols: ScreenSymbols | None = None,
+                  instrument: Annotated[ScreenInstrument, Field(description="stock (default) screens only industry-mapped equities, which drops the index and fund symbols the market file also carries; etf screens fund symbols; any screens the whole market file.")] = "stock",
+                  ret: ScreenRet | None = None,
+                  with_dividend: Annotated[bool, Field(description="Attach the trailing-12-month dividend yield percent. Cheap: it reuses the cached market-wide map.")] = True,
+                  sort_by: Annotated[str, Field(description="Row field to rank by: close, pe, total_value, name, symbol, dividend_yield, or a requested window such as ret_20d.")] = "total_value",
+                  sort_dir: Literal["asc", "desc"] = "desc",
+                  max_symbols: Annotated[int, Field(ge=1, le=3000, description="Hard cap on symbols whose history is read. Results are cut to the first N in sort order and truncated=true is returned.")] = 1200,
+                  sessions: Annotated[int, Field(ge=2, le=260, description="Maximum daily files to consider. Only the deepest ret+1 files are actually read.")] = 253,
+                  as_of: Annotated[date | None, Field(description="Screen at this calendar date instead of the newest stored session. Returns null values for windows beyond the stored history.")] = None,
+                  offset: Offset = 0, limit: PageSize = 50) -> MarketScreenOutput:
+    """Screen the whole market on industry, name, latest close, price change, latest PE and dividend yield.
+
+    Combines free-form filters with optional trading-session returns and paginates the result.
+    ret is what costs I/O: [1] is 某日涨幅, [20] about a month, [250] about a year. Omit ret for a
+    snapshot-only screen (industry, name, close, pe, total_value, dividend_yield), which reads no
+    history at all and is the cheapest call. When ret is set the scan reads only the newest
+    max(ret)+1 daily files, and only for at most max_symbols candidates, so narrow first with
+    industry, sector, symbols, name_kw or instrument, then widen.
+    The market file also carries indices and fund symbols; instrument="stock" (the default) keeps
+    industry-mapped equities, so a capitalisation-ranked screen does not fill up with index rows.
+    sort_by accepts any row field including a requested ret value such as "ret_20d"; sorting by a
+    ret window requires asking for it in ret. Values are unadjusted closes, so an ex-dividend day
+    shows up as a price drop in long windows; say so when reporting a yearly change.
+    pe and total_value come from the newest daily snapshot only and may be null for older dates.
+    Read notes and truncated before concluding a screen found nothing, and use next_offset for more pages.
+    The client renders rows as a table, so summarise the finding in prose instead of re-emitting a
+    markdown table of the same rows.
+    """
+    from finance.utility.market_screen import ScreenError, market_screen as run_screen
+
+    try:
+        data = run_screen(
+            market, industry=industry, sector=sector, industry_kw=industry_kw, name_kw=name_kw,
+            symbols=symbols, instrument=instrument, ret=ret, with_dividend=with_dividend,
+            sessions=sessions, max_symbols=max_symbols, sort_by=sort_by, sort_dir=sort_dir,
+            offset=offset, limit=limit, as_of=as_of,
+        )
+    except ScreenError as exc:
+        raise ToolError(str(exc)) from None
+    return MarketScreenOutput.model_validate(data)
 
 
 @public_tool()
