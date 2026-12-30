@@ -500,6 +500,130 @@ def test_screen_page_rejects_unknown_arguments():
         TABLE_PAGE_ADAPTER.validate_python({"tool": "market_screen", "market": "cn", "bogus": 1})
 
 
+def write_dated_day(directory: Path, day: str, rows) -> None:
+    """Like write_day but the date COLUMN is ISO (2025-01-08), as production stores it.
+
+    The adjustment engine merges daily bars with the actions feed on the literal date string,
+    so a compact date here would silently match nothing and hide the behaviour under test.
+    """
+    iso = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    lines = [HEADER_PE]
+    for index, (symbol, close) in enumerate(rows):
+        lines.append(f"{index},{symbol},名称{symbol},1.0,{close},1.0,1.0,100,1000000.0,10.0,{iso}")
+    (directory / f"stock_{day}.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_actions(directory: Path, market: str, rows, *, bom: bool = False) -> None:
+    """rows: [(symbol, iso_date, dividend, split_ratio)]"""
+    text = "symbol,date,dividend,split_ratio\n" + "".join(
+        f"{symbol},{day},{dividend},{ratio}\n" for symbol, day, dividend, ratio in rows)
+    (directory / f"{market}_stock_actions_history.csv").write_text(
+        ("\ufeff" + text) if bom else text, encoding="utf-8")
+
+
+SIX = ["20250110", "20250109", "20250108", "20250107", "20250106", "20250103"]  # newest first
+
+
+def build_actions_case(directory: Path, events) -> None:
+    """SH1000 10..15, SH1001 10..15, ETF510300 4..9, oldest -> newest."""
+    for offset, day in enumerate(reversed(SIX)):
+        write_dated_day(directory, day, [
+            ("SH1000", 10.0 + offset), ("SH1001", 10.0 + offset), ("ETF510300", 4.0 + offset),
+        ])
+    write_actions(directory, "cn", events)
+
+
+def test_dividend_is_adjusted_not_read_as_a_crash(market_dir):
+    """0107 close 12 with a 0.7 dividend on 0108 -> adjusted 11.3, so 3-session gain is 32.74%.
+
+    The unadjusted ratio would report 25.00%, i.e. it silently books the payout as a loss.
+    """
+    build_actions_case(market_dir, [("SH1000", "2025-01-08", 0.7, 1.0)])
+
+    row = next(r for r in screen("cn", ret=[3], sessions=6, limit=10)["rows"] if r["symbol"] == "SH1000")
+
+    assert row["ret_3d"] == 32.74
+    assert row["ret_3d"] != 25.0
+
+
+def test_split_is_halved_on_the_older_side(market_dir):
+    """A 2:1 split on 0108 pulls 0107's 12 down to 6, turning +25% into +150%."""
+    build_actions_case(market_dir, [("SH1001", "2025-01-08", 0.0, 2.0)])
+
+    row = next(r for r in screen("cn", ret=[3], sessions=6, limit=10)["rows"] if r["symbol"] == "SH1001")
+
+    assert row["ret_3d"] == 150.0
+
+
+def test_etf_split_lands_on_the_next_session(market_dir):
+    """CN ETF events take effect T+1, so the ex-date bar itself stays unadjusted.
+
+    Index 2 is 0108, the event day: the stock rule would leave it at 7 (+28.57%) while the
+    ETF rule moves the split to 0109 and halves it to 3.5 (+157.14%).
+    """
+    build_actions_case(market_dir, [("ETF510300", "2025-01-08", 0.0, 2.0)])
+
+    etf = next(r for r in screen("cn", ret=[2], sessions=6, limit=10)["rows"] if r["symbol"] == "ETF510300")
+    stock = next(r for r in screen("cn", ret=[2], sessions=6, limit=10)["rows"] if r["symbol"] == "SH1001")
+
+    assert etf["ret_2d"] == 157.14
+    assert stock["ret_2d"] == 15.38          # SH1001 has no event here: 15 / 13 - 1
+
+
+def test_returns_equal_the_backtest_adjustment_engine(market_dir, monkeypatch):
+    """The screen's ret must match TickerInfo.get_history_data_fqt on identical files.
+
+    This is the guard against someone re-introducing a raw-close ratio for the sake of speed:
+    the authoritative engine is the reference, not a hand-written expectation.
+    """
+    from finance.utility import fileinfo, tickerinfo
+    from finance.utility.tickerinfo import TickerInfo
+
+    events = [("SH1000", "2025-01-08", 0.7, 1.0), ("SH1001", "2025-01-08", 0.0, 2.0),
+              ("ETF510300", "2025-01-08", 0.0, 2.0)]
+    build_actions_case(market_dir, events)
+    monkeypatch.setattr(fileinfo, "FINANCE_ROOT", market_dir.parent)
+    monkeypatch.setattr(tickerinfo, "FINANCE_ROOT", market_dir.parent)
+
+    bars = TickerInfo("20250110", "cn").get_history_data_fqt(
+        target_symbols=["SH1000", "SH1001", "ETF510300"])
+    bars = bars.sort_values(["symbol", "date"])
+    expected = {}
+    for symbol, group in bars.groupby("symbol"):
+        closes = list(group["close"].astype(float))
+        for period in (2, 3):
+            if len(closes) > period:
+                expected[(symbol, period)] = round((closes[-1] / closes[-1 - period] - 1) * 100, 2)
+
+    rows = {row["symbol"]: row for row in screen("cn", ret=[2, 3], sessions=6, limit=10)["rows"]}
+    for (symbol, period), value in expected.items():
+        assert rows[symbol][f"ret_{period}d"] == value, f"{symbol} ret_{period}d"
+
+
+def test_missing_actions_file_falls_back_and_says_so(market_dir):
+    """No dividend feed: keep the screen usable, but never hide the口径 change silently."""
+    build_actions_case(market_dir, [])
+    (market_dir / "cn_stock_actions_history.csv").unlink(missing_ok=True)
+
+    result = screen("cn", ret=[3], sessions=6, limit=10)
+
+    row = next(r for r in result["rows"] if r["symbol"] == "SH1000")
+    assert row["ret_3d"] == 25.0                     # raw ratio
+    assert any("raw closes" in note for note in result["notes"])
+
+
+def test_bom_prefixed_actions_file_still_applies(market_dir):
+    """Production's us_stock_actions_history.csv starts with a UTF-8 BOM."""
+    for offset, day in enumerate(reversed(SIX)):
+        write_dated_day(market_dir, day, [("SH1000", 10.0 + offset)])
+    (market_dir / "cn_stock_actions_history.csv").write_text(
+        "\ufeffsymbol,date,dividend,split_ratio\nSH1000,2025-01-08,0.7,1.0\n", encoding="utf-8")
+
+    row = next(r for r in screen("cn", ret=[3], sessions=6, limit=10)["rows"] if r["symbol"] == "SH1000")
+
+    assert row["ret_3d"] == 32.74
+
+
 def test_screen_output_contract_covers_every_returned_field(market_dir):
     """A field the core returns but the schema omits is silently dropped by MCP validation."""
     from finance.mcp_service.schemas.strategy_reads import MarketScreenOutput

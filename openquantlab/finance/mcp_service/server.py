@@ -472,8 +472,9 @@ def market_screen(market: Market,
     The market file also carries indices and fund symbols; instrument="stock" (the default) keeps
     industry-mapped equities, so a capitalisation-ranked screen does not fill up with index rows.
     sort_by accepts any row field including a requested ret value such as "ret_20d"; sorting by a
-    ret window requires asking for it in ret. Values are unadjusted closes, so an ex-dividend day
-    shows up as a price drop in long windows; say so when reporting a yearly change.
+    ret window requires asking for it in ret. ret is forward-adjusted (前复权), matching the backtest
+    chain and TickerInfo.get_history_data_fqt, so a dividend or split no longer reads as a price drop;
+    close/pe/total_value are the newest snapshot's raw values, identical to adjusted on that day.
     pe and total_value come from the newest daily snapshot only and may be null for older dates.
     Numeric thresholds belong here, not in your own reasoning: pass pe_min/pe_max, close_min/close_max,
     total_value_min/total_value_max, dividend_yield_min/dividend_yield_max and ret_min/ret_max to get

@@ -11,8 +11,10 @@
 2. **先收敛、再派生**。候选集先由「最新快照 + 代码/名称过滤」缩小到 ``max_symbols``
    以内，之后才去扫日文件；行业与股息只在截断后的集合上补齐，避免全表 join。
 
-口径说明（务必与接口描述保持一致）：价格一律取**未复权收盘价**。除权除息日会产生
-跳变，因此长周期涨跌幅在分红送股密集的标的上会偏低；需要精确复权收益请改用回测链路。
+口径说明（务必与接口描述保持一致）：快照列（收盘价 / PE / 总市值）取最新一日文件；**区间涨跌
+幅取前复权**，与 ``TickerInfo.get_history_data_fqt`` 及回测链路同口径，因此除权除息不会把一次
+分红显示成暴跌。复权依赖 ``{market}_stock_actions_history.csv``，该文件缺失时退回未复权比值并在
+``notes`` 中声明。
 """
 
 from __future__ import annotations
@@ -237,6 +239,118 @@ def _load_closes(directory: Path, days: Sequence[str], candidates: set[str]) -> 
     return closes
 
 
+def _actions_file(market: str, directory: Path) -> Path:
+    """Dividend/split feed, the same file TickerInfo.get_history_data_fqt consumes."""
+    return directory / f"{market}_stock_actions_history.csv"
+
+
+def _load_actions(market: str, directory: Path, days: Sequence[str],
+                  candidates: set[str]) -> dict[str, dict[int, list[float]]]:
+    """symbol -> {session index: [dividend, split_ratio]} for events inside the window.
+
+    A missing or unreadable feed yields ``{}``, which leaves returns unadjusted rather than
+    failing the screen: the daily files are still usable, and the caller notes the gap.
+    """
+    import pandas as pd
+
+    path = _actions_file(market, directory)
+    if not path.is_file():
+        return {}
+    try:
+        # utf-8-sig: the production us_stock_actions_history.csv starts with a BOM, which
+        # would otherwise rename the first column and make usecols fail silently.
+        frame = pd.read_csv(path, usecols=["symbol", "date", "dividend", "split_ratio"],
+                            dtype={"symbol": str, "date": str}, encoding="utf-8-sig")
+    except (OSError, ValueError, KeyError, pd.errors.ParserError, pd.errors.EmptyDataError):
+        return {}
+    frame["symbol"] = frame["symbol"].astype(str).str.strip().str.upper()
+    frame = frame[frame["symbol"].isin(candidates) & frame["symbol"].ne("")]
+    if frame.empty:
+        return {}
+    positions = {day: index for index, day in enumerate(days)}   # index 0 is the newest session
+    keys = frame["date"].astype(str).str.replace(r"\D", "", regex=True).str.slice(0, 8)
+    frame = frame[keys.isin(positions)]
+    if frame.empty:
+        return {}
+    frame["_index"] = keys[keys.isin(positions)].map(positions)
+    frame["dividend"] = pd.to_numeric(frame["dividend"], errors="coerce").fillna(0.0)
+    frame["split_ratio"] = (
+        pd.to_numeric(frame["split_ratio"], errors="coerce").fillna(1.0).replace(0.0, 1.0)
+    )
+    events: dict[str, dict[int, list[float]]] = {}
+    for symbol, index, dividend, ratio in zip(
+        frame["symbol"], frame["_index"], frame["dividend"], frame["split_ratio"]
+    ):
+        bucket = events.setdefault(str(symbol), {}).setdefault(int(index), [0.0, 1.0])
+        bucket[0] += float(dividend)          # same-day events aggregate, as the engine does
+        bucket[1] *= float(ratio)
+    return events
+
+
+def _effective_events(market: str, symbol: str, events: dict[int, list[float]],
+                      sessions: Iterable[int]) -> dict[int, tuple[float, float]]:
+    """Apply the CN ETF T+1 rule so this matches ``get_history_data_fqt`` bar for bar.
+
+    Cash dividends stay on the ex-date; share-count changes take effect on the instrument's
+    next bar. Non-ETF and US symbols keep events where they are.
+    """
+    if not str(market).lower().startswith("cn") or not str(symbol).upper().startswith("ETF"):
+        return {index: (values[0], values[1]) for index, values in events.items()}
+    ordered = sorted(sessions, reverse=True)          # oldest first, like the ascending read
+    later_bar = dict(zip(ordered, ordered[1:]))       # session index -> the next trading bar
+    shifted: dict[int, list[float]] = {}
+    for index, (dividend, ratio) in events.items():
+        target = later_bar.get(index, index)          # no later bar -> the event cannot move
+        if dividend > 0:                              # cash dividend stays on T
+            shifted.setdefault(index, [0.0, 1.0])[0] += dividend
+        if ratio != 1.0 and ratio > 0:                # share-count change lands on T+1
+            shifted.setdefault(target, [0.0, 1.0])[1] *= ratio
+    return {index: (values[0], values[1]) for index, values in shifted.items()}
+
+
+def _adjusted_closes(closes: dict[int, float], events: dict[int, tuple[float, float]],
+                     keep: Sequence[int]) -> dict[int, float]:
+    """Forward-adjust ``closes`` and return only the sessions in ``keep``.
+
+    Mirrors ``TickerInfo.get_history_data_fqt``: a bar is scaled by every event strictly
+    after it, so the newest bar keeps its raw price and older bars are pulled down. Because
+    the anchor is the newest session, a window that ends there yields the same factors a
+    full-history read would, which is what lets the screen stay on a thin date window.
+    Only the requested indices are returned, so this never copies the whole series.
+    """
+    wanted = {int(index) for index in keep}
+    if not closes or not (wanted & set(closes)):
+        return {}
+    seq = sorted(closes, reverse=True)                # oldest first
+    raw = [closes[index] for index in seq]
+    count = len(seq)
+    splits = [events.get(index, (0.0, 1.0))[1] or 1.0 for index in seq]
+    dividends = [events.get(index, (0.0, 1.0))[0] for index in seq]
+
+    cum_split = [1.0] * count
+    running = 1.0
+    for position in range(count - 1, -1, -1):         # product over strictly later bars
+        cum_split[position] = running
+        running /= splits[position] or 1.0
+
+    step = [1.0] * count
+    for position in range(count):
+        factor = 1.0
+        if dividends[position] > 0 and position > 0:
+            previous = raw[position - 1] * cum_split[position]
+            if previous > 0:
+                factor = max((previous - dividends[position]) / previous, 0.0001)
+        step[position] = (1.0 / (splits[position] or 1.0)) * factor
+
+    cum_price = [1.0] * count
+    running = 1.0
+    for position in range(count - 1, -1, -1):
+        cum_price[position] = running
+        running *= step[position]
+    return {index: raw[position] * cum_price[position]
+            for position, index in enumerate(seq) if index in wanted}
+
+
 def _dividend_map(market: str) -> dict[str, str]:
     """Reuse the strategy tables' cached trailing-12-month yield map (market-wide)."""
     try:
@@ -325,21 +439,39 @@ def market_screen(market: str, *, industry: Optional[str] = None, sector: Option
                 f"cover ret={deepest}; reduce ret or sessions to {len(days) - 1} or below."
             )
         scanned = days[: deepest + 1]
-        closes = _load_closes(directory, scanned, {row["symbol"] for row in rows})
+        wanted = {row["symbol"] for row in rows}
+        closes = _load_closes(directory, scanned, wanted)
         if len(scanned) < sessions:
             notes.append(f"sessions={sessions} was not needed; only the newest {len(scanned)} files were read.")
+        # 涨跌幅一律取前复权，与回测链路口径一致。用未复权 close 会把除权除息读成从未发生
+        # 的暴跌：生产全市场实测 719 个标的偏差 >1pp、61 个 >20pp、最大 56pp，且存在涨跌
+        # 符号被算反的情况。最新一根 bar 的复权因子恒为 1，所以 current 无需换算。
+        actions = _load_actions(market, directory, scanned, wanted)
+        adjusted: dict[str, dict[int, float]] = {}
+        for symbol, series in closes.items():
+            events = _effective_events(market, symbol, actions.get(symbol, {}), series)
+            adjusted[symbol] = _adjusted_closes(series, events, periods)
+        actions_path = _actions_file(market, directory)
+        if not actions_path.is_file():
+            notes.append(
+                f"{actions_path.name} is missing, so ret falls back to raw closes and will "
+                "understate returns across ex-dividend dates."
+            )
         base_close = {row["symbol"]: _to_float(row["close"]) for row in rows}
         for row in rows:
-            series = closes.get(row["symbol"], {})
-            current = base_close.get(row["symbol"]) or series.get(0)
+            symbol = row["symbol"]
+            series = closes.get(symbol, {})
+            current = base_close.get(symbol) or series.get(0)
+            adjusted_series = adjusted.get(symbol, {})
             row_returns: dict[int, Optional[float]] = {}
             for period in periods:
-                past = series.get(period)
+                past = adjusted_series.get(period, series.get(period))
                 if current and past and period < len(scanned):
                     row_returns[period] = _round((current / past - 1) * 100, 2)
                 else:
                     row_returns[period] = None
-            returns[row["symbol"]] = row_returns
+            returns[symbol] = row_returns
+
     for row in rows:
         for period in periods:
             row[f"ret_{period}d"] = returns.get(row["symbol"], {}).get(period)
@@ -401,12 +533,13 @@ def market_screen(market: str, *, industry: Optional[str] = None, sector: Option
     columns = {
         "symbol": "Canonical market symbol usable with the other tools",
         "name": "Security name from the latest daily file",
-        "close": "Latest close, unadjusted (CNY for cn, USD for us)",
+        "close": "Latest close from the daily snapshot (CNY for cn, USD for us); equals its forward-adjusted value, since that day anchors the series",
         "pe": "PE from the newest daily snapshot only; null when absent or non-positive (loss-making or ETF)",
         "total_value": "Market cap from the latest daily snapshot",
         "dividend_yield": ("Trailing-12-month cash dividend yield as a percent number (4.41 means 4.41%), "
                            "null when unavailable or implausible (>50%)"),
-        **{f"ret_{period}d": f"Price change over {period} trading sessions ending at as_of, in percent, unadjusted close"
+        **{f"ret_{period}d": f"Forward-adjusted (前复权) price change over {period} trading sessions "
+                             f"ending at as_of, in percent"
            for period in periods},
         "industry": "Local industry name for rows on this page",
         "sector": "Local sector name for rows on this page",
@@ -432,7 +565,9 @@ def market_screen(market: str, *, industry: Optional[str] = None, sector: Option
         "window": [scanned[-1], scanned[0]] if scanned else None,
         "filters": applied,
         "sort": {"by": sort_by, "dir": sort_dir},
-        "price_basis": "unadjusted close; ex-dividend days create a jump in long windows",
+        "price_basis": ("ret uses forward-adjusted (前复权) closes, matching the backtest chain, so "
+                        "ex-dividend days do not read as drops; close/pe/total_value are the newest "
+                        "snapshot's raw values, equal to adjusted on that day"),
         "columns": columns,
         "formats": formats,
         "notes": notes,

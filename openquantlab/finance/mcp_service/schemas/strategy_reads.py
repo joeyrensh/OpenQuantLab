@@ -156,7 +156,7 @@ class MarketScreenOutput(PageOutput):
     window: list[str] | None = Field(default=None, description="Oldest and newest session dates read, as YYYYMMDD.")
     filters: dict[str, Any] = Field(default_factory=dict, description="Filters applied, echoed back for reproducibility.")
     sort: dict[str, str] = Field(description="Applied sort field and direction.")
-    price_basis: str = Field(description="Always unadjusted close; state this when reporting long-window changes.")
+    price_basis: str = Field(description="Price basis of the figures: ret columns are forward-adjusted (前复权); snapshot columns are the newest day's raw values.")
     columns: dict[str, str] = Field(description="Meaning and unit of every field present in rows.")
     formats: dict[str, str] = Field(default_factory=dict,
                                     description="Display hint per field: compact (currency units) or percent_signed (already a percent number).")
