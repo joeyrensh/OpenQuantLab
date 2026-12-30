@@ -370,7 +370,11 @@ def query_table(view: StrategyView, table: StrategyTable = "detail",
     Dynamic views only support detail. Use list_views for the page and table IDs.
     Set row_number (1-based) to fetch one specific position row in existing order.
     Use query_strategy_data for aggregation or ranking, and search_instruments for market-wide name/code lookup.
-    Use next_offset to fetch another page with the same filters.
+    Call this tool ONCE per question. The client renders the result as one paginated table and fetches
+    later pages itself, so do not loop over offset to collect the whole list - repeated calls each render a
+    separate table of the same rows. Filter with symbol/industry, or use row_number, when you need a subset.
+    The client already shows the rows, so summarise findings in prose instead of re-emitting a markdown
+    table of the same data.
     """
     if row_number is not None:
         offset = row_number - 1
@@ -391,7 +395,8 @@ def query_strategy_data(query: QueryPipeline, offset: Offset = 0,
     then sort the generated COUNT descending. Use the field catalog in list_views for field IDs.
     Use recent_trade_days on a date field to match the latest N sessions through the source strategy snapshot.
     Pass artifact_id of a prior query_result to refine that saved list with additional filter/sort/top steps.
-    Top N and counts run on unpaginated data. Use next_offset for the next page of the final result.
+    Top N and counts run on unpaginated data. Call this tool ONCE per question: the client renders one
+    paginated table and fetches later pages itself, so do not loop over offset to collect rows yourself.
     """
     if artifact_id:
         return CallToolResult(

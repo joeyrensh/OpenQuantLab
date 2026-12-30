@@ -296,26 +296,73 @@ def stream_events(produce, terminal, session_claims):
     })
 
 
+# Arguments that only choose which slice of the same result to show. A model paging by hand
+# varies these and nothing else, so cards differing only here are the very same table.
+_PAGINATION_ARGS = ("offset", "limit")
+
+
+def _table_signature(tool, args: dict) -> str:
+    """Identity of a paginated table, ignoring the slice being displayed."""
+    return json.dumps(
+        {"tool": tool,
+         "args": {key: value for key, value in args.items() if key not in _PAGINATION_ARGS}},
+        sort_keys=True, default=str)
+
+
+def _page_coverage(args: dict) -> tuple[int, int]:
+    """Rank pages so the widest wins, then the earliest, as the card to keep."""
+    def whole(key: str) -> int:
+        try:
+            return int(args.get(key, INDUSTRY_DISPLAY_PAGE))
+        except (TypeError, ValueError):
+            return INDUSTRY_DISPLAY_PAGE
+    return (max(whole("limit"), 1), -max(whole("offset"), 0))
+
+
 def merge_table_card(timeline_items: list, table_cards: dict, card: dict) -> None:
     """Append ``card`` unless an equivalent table card is already shown.
 
-    Cards are equivalent when the tool and every argument except ``offset`` match - exactly
-    what a model paging by hand produces. Stacking one table per call makes the answer
-    unreadable, and the client fetches later pages itself, so the earliest offset wins. The
-    rows still reach the model as data; only the presentation is deduplicated.
+    Cards are equivalent when the tool and every non-pagination argument match. Stacking one
+    table per page makes the answer unreadable, and the client pages a card itself, so the
+    widest page is kept. Rows still reach the model as data; only presentation is deduped.
     """
     page_args = card.get("args") or {}
-    signature = json.dumps(
-        {"tool": card.get("tool"),
-         "args": {key: value for key, value in page_args.items() if key != "offset"}},
-        sort_keys=True, default=str)
+    signature = _table_signature(card.get("tool"), page_args)
     if signature in table_cards:
         slot = table_cards[signature]
-        if (page_args.get("offset") or 0) < (timeline_items[slot]["args"].get("offset") or 0):
+        shown = timeline_items[slot].get("args") or {}
+        if _page_coverage(page_args) >= _page_coverage(shown):
             timeline_items[slot] = card
         return
     table_cards[signature] = len(timeline_items)
     timeline_items.append(card)
+
+
+def collapse_repeated_tables(outputs: list) -> list:
+    """Return ``outputs`` with extra pages of an already-shown table dropped.
+
+    ``merge_table_card`` only dedupes the persisted timeline, so a hand-paged model still
+    rendered one card per page in the live response. This applies the same rule to what the
+    client draws. Nothing is hidden from the model: each call's rows were already sent back
+    as that round's tool observation, before this filtering.
+    """
+    kept: list = []
+    slots: dict[str, int] = {}
+    for out in outputs:
+        page_args = out.get("pagination")
+        if not page_args:
+            kept.append(out)
+            continue
+        signature = _table_signature(out.get("tool"), page_args)
+        slot = slots.get(signature)
+        if slot is None:
+            slots[signature] = len(kept)
+            kept.append(out)
+
+        elif _page_coverage(page_args) >= _page_coverage(kept[slot].get("pagination") or {}):
+            kept[slot] = out
+    return kept
+
 
 
 def register_mobile_chat(server, session_claims):
@@ -1069,27 +1116,9 @@ def register_mobile_chat(server, session_claims):
                                 else "No confirmation card was generated yet; specify the target symbols or range to retry."
                             )
 
-                        # 2. 合并/去重完全相同的 query_table 输出，减少重叠表格
-                        deduped_outputs = []
-                        seen_table_sigs = set()
-                        for out in collected_outputs:
-                            if out.get("tool") == "query_table":
-                                d = out.get("data") or {}
-                                sig = (
-                                    d.get("view"),
-                                    d.get("table"),
-                                    d.get("offset"),
-                                    d.get("next_offset"),
-                                    d.get("total"),
-                                    tuple(
-                                        (r.get("SYMBOL"), r.get("IDX"))
-                                        for r in (d.get("rows") or [])
-                                    ),
-                                )
-                                if sig in seen_table_sigs:
-                                    continue
-                                seen_table_sigs.add(sig)
-                            deduped_outputs.append(out)
+                        # 2. Collapse extra pages of the same table into the one card shown.
+                        deduped_outputs = collapse_repeated_tables(collected_outputs)
+
 
                         conversation.clarification = None
                         if industry_groups and not reply:
@@ -1284,7 +1313,7 @@ def register_mobile_chat(server, session_claims):
                         )
                         return {
                             "reply": turn.text[:600],
-                            "results": collected_outputs,
+                            "results": collapse_repeated_tables(collected_outputs),
                             "watches": collected_watches,
                             "scheduled_watches": collected_scheduled_watches,
                             "streamed_charts": streamed_charts,
@@ -1296,7 +1325,7 @@ def register_mobile_chat(server, session_claims):
                                              items=timeline_items)
                     return {
                         "reply": "",
-                        "results": collected_outputs,
+                        "results": collapse_repeated_tables(collected_outputs),
                         "watches": collected_watches,
                         "scheduled_watches": collected_scheduled_watches,
                         "streamed_charts": streamed_charts,
