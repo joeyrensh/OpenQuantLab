@@ -540,7 +540,7 @@
 @media (max-width: 550px) {
 
   #page-content {
-    --dash-chart-aspect-ratio: 1.37;
+    --dash-chart-aspect-ratio: 1.17;
   }
 
   #page-content .annual-return-layout {
