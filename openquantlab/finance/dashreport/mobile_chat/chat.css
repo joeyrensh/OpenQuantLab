@@ -355,7 +355,9 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
   #chat .intro { font-size: .8125rem; }
   .message summary, .chart-card > a { font-size: .8125rem; }
   .message pre { font-size: .8rem; }
-  .chart-card iframe { aspect-ratio: 1.6; }
+  /* Mirrors the widget's narrow ratio (1.6) divided by its chat height scale (1.21), applied before
+     the iframe reports its real height so the card does not shrink then jump. */
+  .chart-card iframe { aspect-ratio: 1.3223; }
   .message .query-table { max-height: 20rem; }
   .query-table :is(td, th) { padding: .28rem .45rem; }
   .query-table td.instrument-name { min-width: 7.5rem; max-width: 9rem; white-space: normal; overflow-wrap: anywhere; }

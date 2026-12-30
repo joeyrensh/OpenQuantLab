@@ -531,6 +531,8 @@ const CHART_LAYOUT_PROFILES = {
   annual_return: {
     ratio: narrow => (narrow ? 1.6 : 2.6),
     mobileMinHeight: 265,
+    // Kept at its current height on purpose; every other chat chart grows on narrow viewports.
+    mobileChatHeightScale: () => 1,
     mobileMargin: narrow => ({
       l: narrow ? 26 : 32,
       r: narrow ? 27 : 34,
@@ -556,6 +558,13 @@ function getChartLayoutProfile(kind) {
   return CHART_LAYOUT_PROFILES[kind] || CHART_LAYOUT_PROFILES.default;
 }
 
+/* Narrow chat (<=NARROW_BREAKPOINT) gives every chart extra height so the plot is readable on a
+   phone. Only the canvas grows: margins, font size, padding and the wide-screen ratios are untouched,
+   so the cards stay as compact as they are now. A profile opts out by declaring its own scale --
+   annual_return keeps its current height. */
+const CHAT_NARROW_HEIGHT_SCALE = 1.21;
+const defaultMobileChatHeightScale = narrow => (narrow ? CHAT_NARROW_HEIGHT_SCALE : 1);
+
 /* ==========================================================================
    4. Runtime Environment & State (运行环境初始化与状态)
    ========================================================================== */
@@ -578,6 +587,7 @@ if (mobileChat) {
 
 let activeFigure;
 let renderedWidth = 0;
+let renderedNarrow = null;
 let resizeFrame = 0;
 let rendering = Promise.resolve();
 
@@ -771,6 +781,7 @@ async function refreshTheme() {
   if (profile.themeRequiresReact) {
     await Plotly.react(chart, activeFigure.data, activeFigure.layout, getPlotlyConfig(activeFigure, kind));
     renderedWidth = 0;
+    renderedNarrow = null;
     await applyChatTheme();
     await applyChatLineWidth();
     await resizeChart();
@@ -1223,14 +1234,19 @@ async function resizeChart() {
   const kind = presentation.dataset.responsiveChart;
   if (!kind) return;
   const width = Math.round(presentation.getBoundingClientRect().width);
-  if (!width || width === renderedWidth) return;
-
   const narrow = width <= NARROW_BREAKPOINT;
+  if (!width || (width === renderedWidth && narrow === renderedNarrow)) return;
+
   const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
   const fontSize = COMMON_LAYOUT_CONFIG.fontSize(width, narrow, rootFontSize, mobileChat);
   const profile = getChartLayoutProfile(kind);
   const ratio = profile.ratio(narrow);
-  const height = Math.max(COMMON_LAYOUT_CONFIG.minHeight, Math.round(width / ratio));
+  const baseHeight = Math.max(COMMON_LAYOUT_CONFIG.minHeight, Math.round(width / ratio));
+  // The canvas grows by CHAT_NARROW_HEIGHT_SCALE for narrow chat on every profile except
+  // annual_return, which declares a scale of 1. Margins, font size and padding are left alone so the
+  // cards stay just as compact as they are now.
+  const heightScale = mobileChat && narrow ? (profile.mobileChatHeightScale || defaultMobileChatHeightScale)(true) : 1;
+  const height = Math.round(baseHeight * heightScale);
 
   const layout = {
     autosize: false,
@@ -1247,7 +1263,7 @@ async function resizeChart() {
 
   if (mobileChat) {
     if (profile.outsideAxisTicks) {
-      layout.height = Math.max(profile.mobileMinHeight, height);
+      layout.height = Math.max(profile.mobileMinHeight * heightScale, height);
       layout.margin = profile.mobileMargin(narrow);
       Object.assign(layout, COMMON_LAYOUT_CONFIG.mobileLegend, {"legend.y": profile.mobileLegendY});
       for (const key of Object.keys(activeFigure.layout)) {
@@ -1261,7 +1277,7 @@ async function resizeChart() {
       }
     } else if (profile.hidePlotlyLegendInMobile) {
       layout.showlegend = false;
-      layout.height = profile.mobileHeight(width, narrow);
+      layout.height = Math.round(profile.mobileHeight(width, narrow) * heightScale);
       layout.margin = profile.mobileMargin(narrow);
       const domains = profile.yDomains(Boolean(activeFigure.layout?.yaxis2));
       layout["yaxis.domain"] = domains.yaxis;
@@ -1310,6 +1326,7 @@ async function resizeChart() {
     await Plotly.restyle(chart, {"textfont.size": sizes}, labelTraces);
   }
   renderedWidth = width;
+  renderedNarrow = narrow;
 }
 
 function fitChart() {
@@ -1364,6 +1381,7 @@ function update(result) {
   }
   pendingRelayoutEvent = null;
   renderedWidth = 0;
+  renderedNarrow = null;
 
   if (kind) {
     presentation.dataset.responsiveChart = kind;
