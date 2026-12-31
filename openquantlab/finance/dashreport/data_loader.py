@@ -105,7 +105,7 @@ class ReportDataLoader:
             "OPEN DATE": ("date", "format"),
             "TOTAL VALUE": ("float",),
             "PE": ("float",),
-            "DIVIDEND": ("text",),
+            "DIVIDEND": ("percent_signed",),
             "ERP": ("float",),
             "SHARPE RATIO": ("float",),
             "SORTINO RATIO": ("float",),
@@ -137,7 +137,7 @@ class ReportDataLoader:
             "IDX": ("int",),
             "TOTAL VALUE": ("float",),
             "PE": ("float",),
-            "DIVIDEND": ("text",),
+            "DIVIDEND": ("percent_signed",),
             "ERP": ("float",),
             "BASE": ("float",),
             "ADJBASE": ("float",),
@@ -158,11 +158,11 @@ class ReportDataLoader:
         "detail_short": DETAIL_SHORT_SCHEMA, "cn_etf": CNETF_SCHEMA,
     }
 
-    # Dividend yield (TTM) cache: base market -> (mtime signature, {symbol: "x.xx%"}).
+    # Dividend yield (TTM) cache: base market -> (mtime signature, {symbol: percent number}).
     # Keyed by the actions file + latest snapshot file mtimes so a data refresh invalidates it.
     # Uses its own lock: _load_dataset holds _dataset_cache_lock while the loaders run, and the
     # loaders call dividend_yield_map, so reusing that (non-reentrant) lock would deadlock.
-    _dividend_cache: Dict[str, Tuple[tuple, Dict[str, str]]] = {}
+    _dividend_cache: Dict[str, Tuple[tuple, Dict[str, float]]] = {}
     _dividend_cache_lock = Lock()
 
     @staticmethod
@@ -171,13 +171,18 @@ class ReportDataLoader:
         return "us" if str(prefix).startswith("us") else "cn"
 
     @classmethod
-    def dividend_yield_map(cls, prefix: str) -> Dict[str, str]:
-        """Trailing-12-month cash dividend per share / latest close, as ``"x.xx%"``.
+    def dividend_yield_map(cls, prefix: str) -> Dict[str, float]:
+        """Trailing-12-month cash dividend per share / latest close, as a percent number.
+
+        ``4.41`` means 4.41%. The value is deliberately numeric: the strategy tables are read
+        by MCP with ``copy_data=False``, so a pre-formatted ``"4.41%"`` string would make the
+        column unfilterable and sort it lexicographically. The ``percent_signed`` column
+        format adds the ``%`` at display time.
 
         Reads the corporate-actions snapshot (``{m}_stock_actions_history.csv`` -- the
         un-suffixed base file is the latest, matching the backtest loader) and the newest
         daily market file for the current price. A symbol with no trailing dividend, no
-        price, or any read failure is simply absent, so callers render it as ``"-"``.
+        price, or any read failure is simply absent, so it renders as ``"-"``.
         """
         base = cls._base_market(prefix)
         info_dir = FINANCE_ROOT / f"{base}stockinfo"
@@ -218,7 +223,7 @@ class ReportDataLoader:
         return latest
 
     @staticmethod
-    def _compute_dividend_yield_map(actions_path, snapshot_path) -> Dict[str, str]:
+    def _compute_dividend_yield_map(actions_path, snapshot_path) -> Dict[str, float]:
         try:
             snapshot = pd.read_csv(snapshot_path, usecols=["symbol", "close"], dtype={"symbol": str})
         except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
@@ -257,23 +262,33 @@ class ReportDataLoader:
             return {}
         per_share = actions.groupby("symbol")["dividend"].sum()
 
-        yields: Dict[str, str] = {}
+        # Stored as a plain percent number (4.41 means 4.41%). Formatting is the presentation
+        # layer's job: MCP query_table/query_strategy_data read this same frame with
+        # copy_data=False, and a "4.41%" string there makes the column unfilterable
+        # (pd.to_numeric -> all NaN -> the mask is empty) and sorted lexicographically
+        # ("10.00%" before "9.00%").
+        yields: Dict[str, float] = {}
         for symbol, amount in per_share.items():
             price = close.get(symbol)
             if price is None or pd.isna(price) or price <= 0 or amount <= 0:
                 continue
-            yields[symbol] = f"{amount / float(price) * 100:.2f}%"
+            yields[symbol] = round(amount / float(price) * 100, 2)
         return yields
 
     @staticmethod
     def _attach_dividend(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
-        """Add a string ``DIVIDEND`` column ("x.xx%" or "-") keyed on SYMBOL."""
+        """Add a numeric ``DIVIDEND`` column in percent units (4.41 means 4.41%), NaN when absent.
+
+        Kept numeric on purpose so the shared frame stays filterable and sortable for MCP.
+        The table schema declares ``("percent_signed",)``, which renders "x.xx%" and "-" for
+        missing values in Dash and hands the same hint to the chat client.
+        """
         if "SYMBOL" not in df.columns:
-            df["DIVIDEND"] = "-"
+            df["DIVIDEND"] = float("nan")
             return df
         yields = ReportDataLoader.dividend_yield_map(prefix)
         normalized = df["SYMBOL"].astype(str).str.strip().str.upper()
-        df["DIVIDEND"] = normalized.map(yields).fillna("-")
+        df["DIVIDEND"] = pd.to_numeric(normalized.map(yields), errors="coerce")
         return df
 
     @staticmethod

@@ -855,11 +855,16 @@ class BacktestPage:
             cols = [v for k, v in rename_map.items() if v in df.columns]
             market = data.get("market", "cn")
             # Trailing-12-month dividend yield (latest close), consistent with the strategy
-            # tables; symbols with no trailing dividend render as "-". Inserted right after P/E.
+            # tables. Inserted right after P/E.
             dividend_map = ReportDataLoader.dividend_yield_map(market)
+            # Numeric percent value (4.41 == 4.41%), NaN when absent: this frame feeds both the
+            # table and the query engine, and the percent_signed format below renders "x.xx%"/"-".
             df["DIVIDEND"] = (
-                df["SYMBOL"].astype(str).str.strip().str.upper().map(dividend_map).fillna("-")
-                if "SYMBOL" in df.columns else "-"
+                pd.to_numeric(
+                    df["SYMBOL"].astype(str).str.strip().str.upper().map(dividend_map),
+                    errors="coerce",
+                )
+                if "SYMBOL" in df.columns else float("nan")
             )
             if "PE" in cols:
                 cols.insert(cols.index("PE") + 1, "DIVIDEND")
@@ -874,7 +879,7 @@ class BacktestPage:
                 "VOLUME": ("float",),
                 "INDUSTRY": ("text",),
                 "PE": ("float",),
-                "DIVIDEND": ("text",),
+                "DIVIDEND": ("percent_signed",),
                 "TYPE": ("text", "format"),
             }
             stock_list = data.get("s", [])

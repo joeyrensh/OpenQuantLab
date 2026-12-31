@@ -32,7 +32,7 @@ def market_dir(tmp_path: Path, monkeypatch) -> Path:
     directory = tmp_path / "cnstockinfo"
     directory.mkdir()
     monkeypatch.setattr(ms, "FINANCE_ROOT", tmp_path)
-    monkeypatch.setattr(ms, "_dividend_map", lambda market: {"SH1000": "3.00%", "SH1001": "-"})
+    monkeypatch.setattr(ms, "_dividend_map", lambda market: {"SH1000": 3.0, "SH1001": None})
     return directory
 
 

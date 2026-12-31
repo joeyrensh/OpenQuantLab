@@ -70,7 +70,7 @@ def strategy_table_presentation():
                 if table == "cn_etf" else sorted(TABLE_HIDDEN_COLUMNS),
                 "number_formats": {
                     column: format_spec[0] for column, format_spec in schema["formats"].items()
-                    if format_spec[0] in ("int", "float", "ratio")
+                    if format_spec[0] in ("int", "float", "ratio", "percent_signed")
                 },
             }
             for table, schema in ReportDataLoader.TABLE_SCHEMAS.items()

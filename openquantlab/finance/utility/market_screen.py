@@ -65,11 +65,11 @@ def _to_float(value: Any) -> Optional[float]:
 
 
 def _to_percent(value: Any) -> Optional[float]:
-    """Parse the strategy tables' percent strings ("4.91%", "-") into a plain number.
+    """Normalise a percent figure ("4.91%", 4.91, "-") into a plain number.
 
-    The shared dividend map renders yields as percent strings; screens need them numeric
-    so the model can filter without re-parsing. A percent sign is dropped, never divided
-    out, because the string already carries the percent unit.
+    The shared dividend map now stores numbers (4.91 means 4.91%), so the string branch is
+    tolerance for cached or third-party values rather than the normal path. A percent sign is
+    dropped, never divided out, because the value already carries the percent unit.
 
     Values outside 0..MAX_YIELD are dropped rather than returned: the actions feed contains
     stale or mis-scaled rows, which on us micro-caps produce yields in the tens of thousands
@@ -351,8 +351,8 @@ def _adjusted_closes(closes: dict[int, float], events: dict[int, tuple[float, fl
             for position, index in enumerate(seq) if index in wanted}
 
 
-def _dividend_map(market: str) -> dict[str, str]:
-    """Reuse the strategy tables' cached trailing-12-month yield map (market-wide)."""
+def _dividend_map(market: str) -> dict[str, float]:
+    """Reuse the strategy tables' cached trailing-12-month yield map (market-wide, percent numbers)."""
     try:
         from finance.dashreport.data_loader import ReportDataLoader
 

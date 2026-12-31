@@ -1396,7 +1396,7 @@ def _planned_strategy_context(
                             f"- {row.get('SYMBOL', '')} | name={row.get('NAME', '')} "
                             f"| industry={row.get('IND', '')} "
                             f"| PE={row.get('PE', '') or 'unknown'} "
-                            f"| DIVIDEND_YIELD={row.get('DIVIDEND', '') or 'unknown'} "
+                            f"| DIVIDEND_YIELD={_fmt_percent_value(row.get('DIVIDEND'))} "
                             f"| OPEN_DATE={row.get('OPEN DATE', 'unknown')} "
                             f"| PNL={_fmt_number(row.get('PNL'))} "
                             f"| PNL_RATIO={_fmt_pct(row.get('PNL RATIO'))} "
@@ -1764,6 +1764,16 @@ def _fmt_pct(value):
 def _fmt_number(value):
     number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
     return "n/a" if pd.isna(number) else f"{number:,.2f}"
+
+
+def _fmt_percent_value(value):
+    """Render a value already expressed in percent units (DIVIDEND 4.41 -> "4.41%").
+
+    ``_fmt_pct`` must not be reused here: it rescales a 0-1 ratio by 100, which would turn a
+    4.41% yield into 441.00%.
+    """
+    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    return "unknown" if pd.isna(number) else f"{number:.2f}%"
 
 
 def _context_limit(top_n, total):

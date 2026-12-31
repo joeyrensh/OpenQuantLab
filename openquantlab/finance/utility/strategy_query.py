@@ -176,7 +176,7 @@ def query_field_catalog():
         "CLOSE": "Latest market closing price",
         "MARKET CAP": "Market capitalization from the latest market snapshot",
         "PE": "Price-to-earnings ratio",
-        "DIVIDEND": "Trailing-12-month cash dividend yield as a percent string (e.g. 3.25%); '-' when unavailable",
+        "DIVIDEND": "Trailing-12-month cash dividend yield as a percent number (4.41 means 4.41%); null when the stock has no trailing payout. Numeric, so filter it directly (e.g. DIVIDEND > 3)",
         "HELD": "Whether this security is held by the referenced strategy",
         "PNL": "Strategy profit or loss amount for the position",
         "PROFIT": "Industry strategy profit or loss amount",

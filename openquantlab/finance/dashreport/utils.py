@@ -690,7 +690,7 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
             "presentation": (
                 None
                 if col in cols_format
-                and cols_format[col][0] in ("ratio", "float", "int", "text")
+                and cols_format[col][0] in ("ratio", "float", "int", "text", "percent_signed")
                 else "markdown"
             ),
         }
@@ -732,13 +732,29 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
         else:
             return value
 
+    # Computed once: the NaN shortcut below runs before percent_signed formatting, so it needs
+    # to know which columns must still render "-" rather than blank.
+    percent_signed_columns = {key for key, spec in cols_format.items() if spec[0] == "percent_signed"}
+
     for row in data:
         for key in list(row.keys()):
             if pd.api.types.is_scalar(row[key]) and pd.isna(row[key]):
-                row[key] = None
+                # A missing dividend is "no trailing payout", which reads as "-" in this product.
+                # Other numeric columns keep blanking to None, so this stays opt-in per format.
+                row[key] = "-" if key in percent_signed_columns else None
                 continue
             if key.endswith("_o"):
                 continue  # 跳过副本列
+
+            if key in percent_signed_columns:
+                # 帧里存数值（MCP 才能按数值过滤/排序），到呈现层才转成 "x.xx%"。
+                # 缺值转 "-"，所以该列仍是 text 类型：numeric 列的 NaN 会被渲染成空白。
+                val = row[key]
+                try:
+                    row[key] = "-" if val is None or val == "" else f"{float(val):.2f}%"
+                except (TypeError, ValueError):
+                    row[key] = str(val)
+                continue
 
             if key in cols_format and cols_format[key][0] in ("ratio", "float", "int"):
                 try:
@@ -874,16 +890,17 @@ def make_dash_format_table(df, cols_format, market, trade_date, table_name):
         for col in columns
         if col["type"] == "numeric"
     ]
-    # DIVIDEND stays a text column so a stock with no payout can render "-" (a numeric/ratio
-    # column would blank NaN), but it still shows numeric values, so put the whole column on the
-    # number font (including the "-") to match the other numeric columns.
-    if any(col["id"] == "DIVIDEND" for col in columns):
-        numeric_cell_styles.append({
-            "if": {"column_id": "DIVIDEND"},
-            "fontFamily": "var(--font-family-number)",
-            "fontWeight": "var(--font-weight-number)",
-            "textAlign": "right",
-        })
+    # percent_signed columns (DIVIDEND) stay text so a stock with no payout can render "-"
+    # (a numeric/ratio column would blank NaN), but they still show numeric values, so put the
+    # whole column on the number font (including the "-") to match the other numeric columns.
+    for column_id in [key for key, spec in cols_format.items() if spec[0] == "percent_signed"]:
+        if any(col["id"] == column_id for col in columns):
+            numeric_cell_styles.append({
+                "if": {"column_id": column_id},
+                "fontFamily": "var(--font-family-number)",
+                "fontWeight": "var(--font-weight-number)",
+                "textAlign": "right",
+            })
     style_data_conditional = numeric_cell_styles + style_data_conditional
 
     style_header_conditional = []

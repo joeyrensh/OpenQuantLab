@@ -1,8 +1,10 @@
 """Tests for the trailing-12-month dividend yield map used by the strategy tables.
 
-The yield is cash dividends per share in the trailing year divided by the latest close,
-formatted as a percent string; anything missing renders as absent (callers show "-").
-These use synthetic snapshot/actions files so the math is checked without live data.
+The yield is cash dividends per share in the trailing year divided by the latest close, stored
+as a percent NUMBER (3.0 means 3.00%) so the strategy tables stay filterable and numerically
+sortable; anything missing is simply absent, and the percent_signed column format renders "x.xx%"
+or "-" at display time. These use synthetic snapshot/actions files so the math is checked
+without live data.
 """
 
 from pathlib import Path
@@ -30,8 +32,8 @@ class DividendYieldMapTest(TestCase):
                 "DDD,2026-03-01,1.0,1.0\n"     # not in snapshot -> absent
             )
             yields = ReportDataLoader._compute_dividend_yield_map(root / "actions.csv", root / "stock_20260601.csv")
-            self.assertEqual(yields.get("AAA"), "3.00%")
-            self.assertEqual(yields.get("BBB"), "2.00%")
+            self.assertEqual(yields.get("AAA"), 3.0)   # 3.0 per share / 100.0 close, in percent
+            self.assertEqual(yields.get("BBB"), 2.0)
             self.assertNotIn("CCC", yields)   # missing price
             self.assertNotIn("DDD", yields)   # missing price
 

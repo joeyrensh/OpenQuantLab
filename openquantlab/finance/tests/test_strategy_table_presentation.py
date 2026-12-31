@@ -46,15 +46,16 @@ class StrategyTablePresentationTest(TestCase):
     def test_dividend_column_position_and_default(self):
         with TemporaryDirectory() as directory, patch.object(ReportDataLoader, "DATA_PATH", Path(directory)):
             root = Path(directory)
-            # Unknown symbols (no trailing dividend / not in the market snapshot) render as "-".
+            # Unknown symbols have no trailing dividend, so the map omits them and the frame
+            # holds NaN: storage stays numeric and "-" is produced by the presentation layer.
             pd.DataFrame([{"SYMBOL": "ZZZNOTREAL", "NAME": "X", "PE": 10}]).to_csv(
                 root / "cn_stockdetail.csv"
             )
             detail = ReportDataLoader.load("cn", ("detail",))["detail"]
             cols = detail["columns"]
             self.assertEqual(cols[cols.index("PE") + 1], "DIVIDEND")
-            self.assertEqual(detail["df"].at[0, "DIVIDEND"], "-")
-            self.assertEqual(detail["formats"]["DIVIDEND"], ("text",))
+            self.assertTrue(pd.isna(detail["df"].at[0, "DIVIDEND"]))
+            self.assertEqual(detail["formats"]["DIVIDEND"], ("percent_signed",))
 
             pd.DataFrame([{"SYMBOL": "ZZZNOTREAL", "NAME": "X", "PE": 10}]).to_csv(
                 root / "cn_stockdetail_short.csv"
@@ -68,6 +69,99 @@ class StrategyTablePresentationTest(TestCase):
             etf = ReportDataLoader.load("cn", ("cn_etf",))["cn_etf"]
             ecol = etf["columns"]
             self.assertEqual(ecol[ecol.index("TOTAL VALUE") + 1], "DIVIDEND")
+
+    def test_dividend_filters_and_sorts_numerically_for_query_clients(self):
+        """Why DIVIDEND must not be stored as "4.41%".
+
+        A percent string makes pd.to_numeric return all-NaN, so `DIVIDEND > 3` matched nothing
+        at all (silently, not an error) and sorting fell back to lexicographic order, which puts
+        10.00% below 9.00%. Dash must still show the percent and "-" for a stock with no payout.
+        """
+        with TemporaryDirectory() as directory, patch.object(ReportDataLoader, "DATA_PATH", Path(directory)):
+            pd.DataFrame([
+                {"SYMBOL": "AAA", "NAME": "A", "PE": 10},
+                {"SYMBOL": "BBB", "NAME": "B", "PE": 11},
+                {"SYMBOL": "CCC", "NAME": "C", "PE": 12},
+                {"SYMBOL": "DDD", "NAME": "D", "PE": 13},
+            ]).to_csv(Path(directory) / "cn_stockdetail.csv")
+            # DDD has no trailing payout, so it is absent from the map: the cell must show "-".
+            yields = {"AAA": 4.41, "BBB": 10.0, "CCC": 9.0}
+            with patch.object(ReportDataLoader, "dividend_yield_map", classmethod(lambda cls, prefix: yields)):
+                detail = ReportDataLoader.load("cn", ("detail",))["detail"]
+                frame = detail["df"]
+                self.assertTrue(pd.api.types.is_numeric_dtype(frame["DIVIDEND"]))
+
+                with (
+                    patch("finance.dashreport.utils.get_cn_specific_trade_date", return_value="20261214"),
+                    patch("finance.dashreport.utils.ToolKit.score_and_select_symbols",
+                          return_value=([], defaultdict(dict))),
+                ):
+                    component = make_dash_format_table(frame.copy(), detail["formats"], "cn", "2026-12-18", "detail")
+                    grid = component.children[1].children[0]
+                    self.assertEqual([row["DIVIDEND"] for row in grid.data],
+                                     ["4.41%", "10.00%", "9.00%", "-"])
+
+                query = StrategyQuery(view="cn", steps=[
+                    {"op": "table", "table": "detail", "view": None},
+                    {"op": "filter", "field": "DIVIDEND", "operator": "gt", "value": 3},
+                    {"op": "sort", "field": "DIVIDEND", "direction": "desc"},
+                ])
+                result = execute_strategy_query(
+                    query, tables=TABLES, get_dashboard=lambda _: {"as_of": None}, offset=0, limit=10,
+                )
+                self.assertEqual([row["DIVIDEND"] for row in result["rows"]], [10.0, 9.0, 4.41])
+
+    def test_missing_dividend_row_is_absent_not_zero(self):
+        """A stock with no trailing payout must stay null, not become 0%, which would sort last."""
+        with TemporaryDirectory() as directory, patch.object(ReportDataLoader, "DATA_PATH", Path(directory)):
+            pd.DataFrame([
+                {"SYMBOL": "AAA", "NAME": "A", "PE": 10},
+                {"SYMBOL": "ZZZ", "NAME": "Z", "PE": 11},
+            ]).to_csv(Path(directory) / "cn_stockdetail.csv")
+            with patch.object(ReportDataLoader, "dividend_yield_map",
+                              classmethod(lambda cls, prefix: {"AAA": 5.0})):
+                frame = ReportDataLoader.load("cn", ("detail",))["detail"]["df"]
+                self.assertTrue(pd.isna(frame.loc[frame["SYMBOL"] == "ZZZ", "DIVIDEND"].iloc[0]))
+
+                query = StrategyQuery(view="cn", steps=[
+                    {"op": "table", "table": "detail", "view": None},
+                    {"op": "filter", "field": "DIVIDEND", "operator": "gt", "value": 3},
+                ])
+                result = execute_strategy_query(
+                    query, tables=TABLES, get_dashboard=lambda _: {"as_of": None}, offset=0, limit=10,
+                )
+                self.assertEqual([row["SYMBOL"] for row in result["rows"]], ["AAA"])
+
+    def test_etf_table_shows_dash_for_missing_dividend(self):
+        """The ETF Position Holding table is where the blank "-" regression was reported.
+
+        cn_etf inherits its formats from DETAIL_SCHEMA (only IND/PE/ERP are excluded), so this
+        guards the derived schema too, not just the one that was edited directly.
+        """
+        with TemporaryDirectory() as directory, patch.object(ReportDataLoader, "DATA_PATH", Path(directory)):
+            pd.DataFrame([
+                {"SYMBOL": "ETF510300", "NAME": "沪深300ETF", "TOTAL VALUE": 2775.4},
+                {"SYMBOL": "ETF159530", "NAME": "机器人ETF", "TOTAL VALUE": 229.3},
+            ]).to_csv(Path(directory) / "cnetf.csv")
+            with patch.object(ReportDataLoader, "dividend_yield_map",
+                              classmethod(lambda cls, prefix: {"ETF510300": 3.02})):
+                etf = ReportDataLoader.load("cn", ("cn_etf",))["cn_etf"]
+                self.assertEqual(etf["formats"]["DIVIDEND"], ("percent_signed",))
+
+                with (
+                    patch("finance.dashreport.utils.get_cn_specific_trade_date", return_value="20261214"),
+                    patch("finance.dashreport.utils.ToolKit.score_and_select_symbols",
+                          return_value=([], defaultdict(dict))),
+                ):
+                    component = make_dash_format_table(
+                        etf["df"].copy(), etf["formats"], "cn", "2026-12-18", "cn_etf")
+                    grid = component.children[1].children[0]
+                    # SYMBOL is rewritten into a quote link for display, so key on the SYMBOL_o
+                    # copy make_dash_format_table keeps for callbacks/highlighting.
+                    cells = {row["SYMBOL_o"]: row["DIVIDEND"] for row in grid.data}
+                    self.assertEqual(cells["ETF510300"], "3.02%")
+                    self.assertEqual(cells["ETF159530"], "-")
+                    self.assertEqual([row["DIVIDEND"] for row in grid.data], ["3.02%", "-"])
 
     def test_dash_and_chat_share_labels_column_order_and_pinning(self):
         state_dir = self.enterContext(TemporaryDirectory())
