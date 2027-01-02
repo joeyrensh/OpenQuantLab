@@ -249,7 +249,24 @@ def submit_chat_confirmation(submission_id: ChatSubmissionId, action: ChatAction
         except (ValueError, ToolError) as exc:
             raise RejectedSubmission(str(exc)) from None
         if action == "submit_backtest" and result.get("status") == "busy":
-            raise RejectedSubmission("Backtest capacity is full. Wait for a running backtest to finish.")
+            from finance.dashreport.backtest_tasks import backtest_capacity_detail
+            identity = IDENTITY.get()
+            capacity = backtest_capacity_detail(identity.owner)
+            if capacity["pool_active"] >= capacity["global_backtest"]:
+                raise RejectedSubmission(
+                    f"The backtest pool is full ({capacity['global_backtest']} concurrent runs). "
+                    "Wait for an active backtest to finish."
+                )
+            if capacity["account_active"] >= capacity["per_account"]:
+                raise RejectedSubmission(
+                    f"This account already has {capacity['account_active']} task(s) running "
+                    f"(limit {capacity['per_account']}, shared with AI analysis and backtests). "
+                    "Wait for one to finish."
+                )
+            raise RejectedSubmission(
+                "This tab already has a backtest running or that backtest is still reserving resources. "
+                "Wait for it to finish."
+            )
         return result
 
     try:
@@ -621,9 +638,19 @@ def submit_backtest(market: Literal["cn", "us"] | None = None,
             raise ValueError("start_date must not be after trade_date")
     normalized = FileInfo.resolve_backtest_symbols(market, symbols)
     with LOCK:
-        if not JOBS.slots["cron"].acquire(blocking=False):
-            raise ValueError("An MCP cron job is running; retry after it finishes")
-        JOBS.slots["cron"].release()
+        cron_running = running_cron_process_count()
+        cron_slot_available = JOBS.slots["cron"].acquire(blocking=False)
+        if cron_slot_available:
+            JOBS.slots["cron"].release()
+        if cron_running or not cron_slot_available:
+            cron_limit = JOBS.capacities["cron"]
+            active_scheduled = max(cron_running, 1 if not cron_slot_available else 0)
+            raise ValueError(
+                f"Scheduled-job concurrency is limiting this backtest: "
+                f"{active_scheduled}/{cron_limit} scheduled job(s) are active "
+                "(scheduled jobs and backtests are mutually exclusive). "
+                "Wait for the scheduled job(s) to finish."
+            )
         configuration = ops.backtest_configuration(parameter_overrides)
         identity = IDENTITY.get()
         # A backtest submitted over MCP counts against the same account quota the
@@ -925,13 +952,18 @@ def run_cron_task(name: str, args: dict[str, Any] | None = None, dry_run: bool =
 
     with LOCK:
         if backtest_is_running():
-            raise ValueError("A backtest is already running; retry when it finishes")
+            raise ValueError(
+                "Scheduled-job concurrency is limiting this request: "
+                "1 or more backtests are already running "
+                "(scheduled jobs and backtests are mutually exclusive). "
+                "Wait for the backtest(s) to finish."
+            )
         running = running_cron_process_count()
         limit = JOBS.capacities["cron"]
         if running >= limit:
             raise ValueError(
-                "Maximum concurrent scheduled jobs "
-                f"({limit}) are already running; retry when one finishes"
+                f"Scheduled-job pool is full ({running}/{limit} concurrent jobs). "
+                "Wait for one scheduled job to finish."
             )
         return {**JOBS.start("cron", identity.owner, execute), **preview}
 

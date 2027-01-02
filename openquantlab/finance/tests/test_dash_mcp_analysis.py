@@ -103,6 +103,19 @@ class JobConcurrencyConfigTest(TestCase):
             ),
             "Backtest capacity is full.",
         )
+        self.assertEqual(
+            gateway_readable_error(
+                "Error executing tool submit_chat_confirmation: "
+                "Scheduled-job concurrency is limiting this backtest: "
+                "2/2 scheduled job(s) are active "
+                "(scheduled jobs and backtests are mutually exclusive). "
+                "Wait for the scheduled job(s) to finish."
+            ),
+            "Scheduled-job concurrency is limiting this backtest: "
+            "2/2 scheduled job(s) are active "
+            "(scheduled jobs and backtests are mutually exclusive). "
+            "Wait for the scheduled job(s) to finish.",
+        )
         self.assertEqual(gateway_readable_error(None), "")
 
     def test_planner_concurrency_comes_from_the_shared_task_section(self):
