@@ -872,16 +872,23 @@ async def watch_scheduled_strategy_log(task: ScheduledTask, ctx: Context, stream
 
 
 def cron_is_running() -> bool:
+    return running_cron_process_count() > 0
+
+
+def running_cron_process_count() -> int:
+    """Count OS cron processes that match an existing Finance cron entry."""
     import psutil
 
     known = {str(FINANCE_ROOT / relative) for relative, _ in ops.CRON.values()}
+    count = 0
     for process in psutil.process_iter(("cmdline",)):
         try:
-            if known.intersection(process.info["cmdline"] or ()):
-                return True
+            cmdline = process.info["cmdline"] or ()
+            if known.intersection(cmdline):
+                count += 1
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    return False
+    return count
 
 
 def backtest_is_running() -> bool:
@@ -917,8 +924,15 @@ def run_cron_task(name: str, args: dict[str, Any] | None = None, dry_run: bool =
         return {"exit_code": result.returncode, **preview}
 
     with LOCK:
-        if cron_is_running() or backtest_is_running():
-            raise ValueError("A stock batch or backtest is already running; retry when it finishes")
+        if backtest_is_running():
+            raise ValueError("A backtest is already running; retry when it finishes")
+        running = running_cron_process_count()
+        limit = JOBS.capacities["cron"]
+        if running >= limit:
+            raise ValueError(
+                "Maximum concurrent scheduled jobs "
+                f"({limit}) are already running; retry when one finishes"
+            )
         return {**JOBS.start("cron", identity.owner, execute), **preview}
 
 

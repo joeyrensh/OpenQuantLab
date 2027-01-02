@@ -246,6 +246,36 @@ class JobConcurrencyConfigTest(TestCase):
                 jobs.executor.shutdown(wait=True)
                 self.assertEqual(jobs.get(first["job_id"], "admin")["status"], "done")
 
+    def test_two_cron_jobs_run_concurrently_and_third_is_bounded(self):
+        with TemporaryDirectory() as tmp:
+            jobs = Jobs(
+                Path(tmp) / "jobs",
+                capacities={"analysis": 4, "cron": 2},
+                quota=None,
+            )
+            started = threading.Barrier(3, timeout=5)
+            release = threading.Event()
+
+            def blocking_cron(_job_id, _progress):
+                started.wait()
+                release.wait(timeout=5)
+                return {"status": "ok"}
+
+            first = jobs.start("cron", "admin", blocking_cron)
+            second = jobs.start("cron", "admin", blocking_cron)
+            started.wait()
+
+            with self.assertRaisesRegex(
+                ValueError,
+                r"Maximum concurrent cron jobs \(2\)",
+            ):
+                jobs.start("cron", "admin", blocking_cron)
+
+            release.set()
+            jobs.executor.shutdown(wait=True)
+            self.assertEqual(jobs.get(first["job_id"], "admin")["status"], "done")
+            self.assertEqual(jobs.get(second["job_id"], "admin")["status"], "done")
+
 
 class DashMCPStreamingAnalysisTest(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

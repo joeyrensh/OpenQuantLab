@@ -3,18 +3,19 @@
     "added": "2026-05-15T00:00:00.000000",
     "failures": 0,
     "protocol": "http",
-    "success_count": 0,
-    "latency_ms": null,
-    "last_checked": null,
-    "last_success": null
+    "success_count": 1,
+    "latency_ms": 3957,
+    "last_checked": "2027-01-02T16:06:26.279082",
+    "last_success": "2027-01-02T16:06:26.279082",
+    "source": null
   },
   "http://61.52.131.172:8443": {
     "added": "2026-05-15T00:00:00.000000",
-    "failures": 1,
+    "failures": 2,
     "protocol": "http",
     "success_count": 0,
-    "latency_ms": 2626,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 2149,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
@@ -47,26 +48,17 @@
   },
   "http://112.111.13.253:7890": {
     "added": "2026-06-13T07:50:32.944432",
-    "failures": 3,
+    "failures": 4,
     "protocol": "http",
     "success_count": 0,
-    "latency_ms": 88,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 89,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
   "http://47.111.175.196:7897": {
     "added": "2026-06-13T07:50:32.944436",
     "failures": 52,
-    "protocol": "http",
-    "success_count": 0,
-    "latency_ms": null,
-    "last_checked": null,
-    "last_success": null
-  },
-  "http://116.198.224.150:9000": {
-    "added": "2026-06-30T07:39:09.308186",
-    "failures": 51,
     "protocol": "http",
     "success_count": 0,
     "latency_ms": null,
@@ -120,26 +112,17 @@
   },
   "http://123.57.213.24:3539": {
     "added": "2026-07-30T07:40:11.859343",
-    "failures": 2,
+    "failures": 3,
     "protocol": "http",
     "success_count": 0,
-    "latency_ms": 2013,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 3827,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
   "http://47.121.139.13:3128": {
     "added": "2026-08-17T07:39:18.486418",
     "failures": 59,
-    "protocol": "http",
-    "success_count": 0,
-    "latency_ms": null,
-    "last_checked": null,
-    "last_success": null
-  },
-  "http://47.108.143.209:7890": {
-    "added": "2026-08-20T07:40:52.994189",
-    "failures": 8,
     "protocol": "http",
     "success_count": 0,
     "latency_ms": null,
@@ -248,30 +231,30 @@
   "socks5://221.229.214.145:20203": {
     "protocol": "socks5",
     "added": "2026-09-29T07:58:41.818145",
-    "failures": 2,
+    "failures": 3,
     "success_count": 0,
-    "latency_ms": 77,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 3650,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
   "socks5://221.229.214.145:20204": {
     "protocol": "socks5",
     "added": "2026-09-29T07:58:41.818190",
-    "failures": 1,
+    "failures": 2,
     "success_count": 0,
-    "latency_ms": 77,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 112,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
   "socks5://221.229.214.145:20200": {
     "protocol": "socks5",
     "added": "2026-09-29T07:58:41.818200",
-    "failures": 1,
+    "failures": 2,
     "success_count": 0,
-    "latency_ms": 80,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 105,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
@@ -350,20 +333,20 @@
   "socks5://221.229.214.145:20202": {
     "protocol": "socks5",
     "added": "2026-10-07T08:00:09.680492",
-    "failures": 3,
+    "failures": 4,
     "success_count": 0,
-    "latency_ms": 74,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 106,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
   "socks5://221.229.214.145:20201": {
     "protocol": "socks5",
     "added": "2026-10-07T08:00:09.680496",
-    "failures": 1,
+    "failures": 2,
     "success_count": 0,
-    "latency_ms": 80,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 104,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
@@ -376,22 +359,13 @@
     "last_checked": null,
     "last_success": null
   },
-  "socks5://180.125.38.37:8989": {
-    "protocol": "socks5",
-    "added": "2026-10-10T07:56:46.997406",
-    "failures": 85,
-    "success_count": 0,
-    "latency_ms": null,
-    "last_checked": null,
-    "last_success": null
-  },
   "http://218.59.194.94:15010": {
     "protocol": "http",
     "added": "2026-10-12T07:56:01.723628",
-    "failures": 4,
+    "failures": 5,
     "success_count": 0,
-    "latency_ms": 1312,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 875,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
@@ -416,10 +390,10 @@
   "http://47.95.216.216:9001": {
     "protocol": "http",
     "added": "2026-10-16T08:05:06.484032",
-    "failures": 4,
+    "failures": 5,
     "success_count": 0,
-    "latency_ms": 130,
-    "last_checked": "2027-01-02T15:48:15.757735",
+    "latency_ms": 122,
+    "last_checked": "2027-01-02T16:06:26.279082",
     "last_success": null,
     "source": null
   },
@@ -652,10 +626,10 @@
     "protocol": "http",
     "added": "2026-10-30T08:04:55.243562",
     "failures": 0,
-    "success_count": 1,
-    "latency_ms": 1589,
-    "last_checked": "2027-01-02T15:48:15.757735",
-    "last_success": "2027-01-02T15:48:15.757735",
+    "success_count": 2,
+    "latency_ms": 2285,
+    "last_checked": "2027-01-02T16:06:26.279082",
+    "last_success": "2027-01-02T16:06:26.279082",
     "source": null
   },
   "http://1.14.102.153:7890": {
@@ -936,26 +910,6 @@
     "latency_ms": null,
     "last_checked": null,
     "last_success": null
-  },
-  "socks5://117.185.82.54:8118": {
-    "protocol": "socks5",
-    "added": "2026-12-24T07:34:02.023737",
-    "failures": 6,
-    "success_count": 0,
-    "latency_ms": 66,
-    "last_checked": "2027-01-02T15:48:15.757735",
-    "last_success": null,
-    "source": null
-  },
-  "socks5://59.37.168.32:2000": {
-    "protocol": "socks5",
-    "added": "2026-12-24T07:34:02.023768",
-    "failures": 6,
-    "success_count": 0,
-    "latency_ms": 91,
-    "last_checked": "2027-01-02T15:48:15.757735",
-    "last_success": null,
-    "source": null
   },
   "http://59.66.29.237:7899": {
     "protocol": "http",
