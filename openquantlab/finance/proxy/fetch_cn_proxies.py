@@ -13,11 +13,11 @@ from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
-import random
 import re
 import sys
 import time
 import uuid
+import ipaddress
 from curl_cffi.requests import AsyncSession
 from lxml import html
 import requests
@@ -33,19 +33,7 @@ COOKIE_DIR = Path(__file__).parent.parent
 PROXIES_USED_TXT = COOKIE_DIR / "utility/proxy.txt"
 REQUEST_TIMEOUT = 5  # 抓取代理时的超时
 MAX_FAILURES = 100
-
-
-def parse_cookie_string():
-    cookie_file = COOKIE_DIR / "utility/eastmoney_cookie.json"
-    if cookie_file.exists():
-        with open(cookie_file, "r", encoding="utf-8") as f:
-            cookie_data = json.load(f)
-            print("已加载 JSON cookie 信息")
-            return cookie_data
-    return {}
-
-
-cookies = parse_cookie_string()
+GEO_LOCATION_CACHE = {}
 
 
 def load_config():
@@ -62,6 +50,8 @@ def load_proxy_pool():
 
         migrated_pool = {}
         for key, info in data.items():
+            if not isinstance(info, dict):
+                info = {}
             # 如果是历史数据（不带协议前缀）
             if "://" not in key:
                 new_key = f"http://{key}"
@@ -72,6 +62,12 @@ def load_proxy_pool():
                 if "protocol" not in info:
                     info["protocol"] = key.split("://")[0]
                 migrated_pool[key] = info
+
+            info.setdefault("failures", 0)
+            info.setdefault("success_count", 0)
+            info.setdefault("latency_ms", None)
+            info.setdefault("last_checked", None)
+            info.setdefault("last_success", None)
 
         return migrated_pool
     return {}
@@ -133,6 +129,48 @@ def sync_valid_proxies():
         f.write(original_content)
 
     print(f"已成功将 {len(new_proxies)} 个新代理同步到 {PROXIES_USED_TXT} 的开头")
+
+
+def normalize_proxy_candidates(proxies):
+    """校验代理格式并过滤私网、保留地址、无效端口。"""
+    result = []
+    seen = set()
+    for proxy in proxies:
+        if not isinstance(proxy, str):
+            continue
+        proxy = proxy.strip()
+        match = re.fullmatch(r"(https?|socks5)://([^:/\s]+):(\d{1,5})", proxy)
+        if not match:
+            continue
+        protocol, host, port_text = match.groups()
+        port = int(port_text)
+        if port < 1 or port > 65535:
+            continue
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if address.is_private or address.is_loopback or address.is_link_local or address.is_reserved:
+            continue
+        normalized = f"{protocol}://{host}:{port}"
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
+
+
+def proxy_pool_priority(pool):
+    """优先复测成功率高、最近使用成功且失败次数少的代理。"""
+    return sorted(
+        pool.items(),
+        key=lambda item: (
+            item[1].get("failures", 0),
+            -item[1].get("success_count", 0),
+            -(time.mktime(datetime.fromisoformat(item[1]["last_success"]).timetuple())
+              if item[1].get("last_success") else 0),
+            item[0],
+        ),
+    )
 
 
 # ========== 代理抓取逻辑 ==========
@@ -387,13 +425,20 @@ async def check_baidu_via_proxy(proxy_url, timeout):
                 proxies={"http": proxy_url, "https": proxy_url},
                 timeout=timeout,
             )
-            return resp.status_code == 200
-    except Exception:
-        return False
+            return (resp.status_code == 200), ("http_status" if resp.status_code != 200 else None)
+    except asyncio.TimeoutError:
+        return False, "timeout"
+    except Exception as exc:
+        message = str(exc).lower()
+        if "timed out" in message or "timeout" in message:
+            return False, "timeout"
+        return False, "protocol"
 
 
 async def check_ip_location(ip, timeout):
     """通过 ip-api 判断 IP 是否在中国大陆（直连不走代理）"""
+    if ip in GEO_LOCATION_CACHE:
+        return GEO_LOCATION_CACHE[ip]
     for _ in range(2):
         try:
             async with AsyncSession(impersonate="chrome120", verify=False) as session:
@@ -403,11 +448,19 @@ async def check_ip_location(ip, timeout):
                 if resp.status_code == 200:
                     data = resp.json()
                     if data.get("country_code") == "CN":
-                        return True
+                        result = (True, None)
+                        GEO_LOCATION_CACHE[ip] = result
+                        return result
+                    result = (False, "not_cn")
+                    GEO_LOCATION_CACHE[ip] = result
+                    return result
             await asyncio.sleep(0.5)
-        except Exception:
+        except Exception as exc:
+            message = str(exc).lower()
+            if "timed out" in message or "timeout" in message:
+                continue
             await asyncio.sleep(0.5)
-    return False
+    return False, "geo_lookup_failed"
 
 
 async def check_eastmoney_via_proxy(proxy_url, timeout):
@@ -429,18 +482,26 @@ async def check_eastmoney_via_proxy(proxy_url, timeout):
                 params=params,
                 headers=headers,
                 proxies={"http": proxy_url, "https": proxy_url},
-                cookies=cookies,
                 timeout=timeout,
             )
             if resp.status_code == 200:
                 if resp.text.strip().startswith("<"):
-                    return False
-                data = resp.json()
+                    return False, "eastmoney_non_json"
+                try:
+                    data = resp.json()
+                except Exception:
+                    return False, "eastmoney_non_json"
                 if data.get("data") and data["data"].get("total", 0) >= 1000:
-                    return True
-        return False
-    except Exception:
-        return False
+                    return True, None
+                return False, "eastmoney_response"
+        return False, "eastmoney_http_status"
+    except asyncio.TimeoutError:
+        return False, "timeout"
+    except Exception as exc:
+        message = str(exc).lower()
+        if "timed out" in message or "timeout" in message:
+            return False, "timeout"
+        return False, "eastmoney_error"
 
 
 async def test_single_proxy(proxy_url, timeout):
@@ -451,64 +512,77 @@ async def test_single_proxy(proxy_url, timeout):
     ip = raw_host.split(":")[0]
 
     # 1. 百度访问测试
-    if not await check_baidu_via_proxy(proxy_url, timeout):
-        return proxy_url, False, time.time() - start
+    baidu_ok, baidu_reason = await check_baidu_via_proxy(proxy_url, timeout)
+    if not baidu_ok:
+        return proxy_url, False, time.time() - start, baidu_reason
 
     # 2. IP 地理位置校验
-    if not await check_ip_location(ip, timeout):
-        return proxy_url, False, time.time() - start
+    location_ok, location_reason = await check_ip_location(ip, timeout)
+    if not location_ok:
+        return proxy_url, False, time.time() - start, location_reason
 
     # 3. 东方财富 API 测试
-    if await check_eastmoney_via_proxy(proxy_url, timeout):
-        return proxy_url, True, time.time() - start
+    eastmoney_ok, eastmoney_reason = await check_eastmoney_via_proxy(proxy_url, timeout)
+    if eastmoney_ok:
+        return proxy_url, True, time.time() - start, "success"
     else:
-        return proxy_url, False, time.time() - start
+        return proxy_url, False, time.time() - start, eastmoney_reason
 
 
 async def test_proxies_async(proxies, target, timeout, workers):
-    """异步并发测试代理，返回有效的代理列表"""
+    """异步并发测试代理，返回有效代理和实际完成的测试结果。"""
     valid = []
+    outcomes = {}
     tested = 0
+    skipped = 0
     total = len(proxies)
     start_time = time.time()
     semaphore = asyncio.Semaphore(workers)
+    stop_requested = asyncio.Event()
 
     async def test_with_semaphore(proxy_url):
-        nonlocal tested, valid
+        nonlocal tested, valid, skipped
         async with semaphore:
-            proxy_url, passed, elapsed = await test_single_proxy(proxy_url, timeout)
+            if stop_requested.is_set():
+                skipped += 1
+                return proxy_url, None, 0, "not_tested"
+
+            proxy_url, passed, elapsed, reason = await test_single_proxy(proxy_url, timeout)
             tested += 1
             if passed:
                 valid.append(proxy_url)
+                if len(valid) >= target:
+                    stop_requested.set()
+            outcomes[proxy_url] = {
+                "passed": passed,
+                "elapsed": elapsed,
+                "reason": reason,
+            }
 
             if tested % 10 == 0 or tested == total:
-                percent = int(100 * tested / total) if total else 0
+                completed = tested + skipped
+                percent = int(100 * completed / total) if total else 0
                 bar_length = 40
-                filled = int(bar_length * tested / total) if total else 0
+                filled = int(bar_length * completed / total) if total else 0
                 bar = "█" * filled + "░" * (bar_length - filled)
                 sys.stdout.write(
-                    f"\r   [{bar}] {tested}/{total} ({percent}%) | 通过：{len(valid)} |"
+                    f"\r   [{bar}] {completed}/{total} ({percent}%) | 通过：{len(valid)} |"
                     f" 耗时：{time.time() - start_time:.1f}s"
                 )
                 sys.stdout.flush()
 
-            return proxy_url, passed, elapsed
+            return proxy_url, passed, elapsed, reason
 
     tasks = [asyncio.create_task(test_with_semaphore(p)) for p in proxies]
 
     try:
         for coro in asyncio.as_completed(tasks):
             await coro
-            if len(valid) >= target:
-                break
     finally:
-        for t in tasks:
-            if not t.done():
-                t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     print()
-    return valid
+    return valid, outcomes
 
 
 # ========== 主函数 ==========
@@ -532,42 +606,79 @@ def main():
     print("🇨🇳 中国大陆代理获取与测试（HTTP/SOCKS5 混合异步版 v6.1）")
     print("=" * 60)
 
-    def merge_proxies(pool, new_proxies):
-        existing = set(pool.keys())
-        unique_new = set(new_proxies) - existing
-        return list(unique_new | existing)
-
     config = load_config()
     pool = load_proxy_pool()
+    sources = config.get("sources", {})
+    maintenance = config.get("maintenance", {})
+    max_failures = maintenance.get("max_failures", MAX_FAILURES)
 
     print(f"\n[步骤 1] 加载现有代理池：{len(pool)} 个")
 
     print(f"\n[步骤 2] 获取代理...")
-    all_proxies = []
-    all_proxies.extend(fetch_zdaye(args.max_pages))
-    all_proxies.extend(fetch_3366net_proxies(args.max_pages))
-    all_proxies.extend(fetch_66daili_proxies())
-    all_proxies.extend(fetch_89ip_proxies())
-    all_proxies.extend(fetch_kuaidaili_proxies(args.max_pages))
-    all_proxies.extend(fetch_openproxylist())
-    all_proxies.extend(fetch_geonode())
-    all_proxies.extend(fetch_proxifly())
-    all_proxies = merge_proxies(pool, all_proxies)
+    source_results = {}
+    zdaye_pages = sources.get("zdaye", {}).get("params", {}).get("max_pages", args.max_pages)
+    ip3366_pages = sources.get("ip3366", {}).get("params", {}).get("max_pages", args.max_pages)
+    kuaidaili_pages = sources.get("kuaidaili", {}).get("params", {}).get("max_pages", args.max_pages)
+    d66_num = sources.get("66daili", {}).get("params", {}).get("num", 100)
+    ip89_num = sources.get("89ip", {}).get("params", {}).get("num", 500)
+    geonode_limit = sources.get("geonode", {}).get("params", {}).get("limit", 500)
 
-    all_proxies = list(set(all_proxies))
+    source_fetchers = [
+        ("zdaye", lambda: fetch_zdaye(zdaye_pages)),
+        ("ip3366", lambda: fetch_3366net_proxies(ip3366_pages)),
+        ("66daili", lambda: fetch_66daili_proxies(d66_num)),
+        ("89ip", lambda: fetch_89ip_proxies(ip89_num)),
+        ("kuaidaili", lambda: fetch_kuaidaili_proxies(kuaidaili_pages)),
+        ("openproxylist", fetch_openproxylist),
+        ("geonode", lambda: fetch_geonode(geonode_limit)),
+        ("proxifly", fetch_proxifly),
+    ]
+
+    all_proxies = []
+    for source_name, fetcher in source_fetchers:
+        if sources and not sources.get(source_name, {}).get("enabled", True):
+            print(f"   跳过已禁用源：{source_name}")
+            continue
+        candidates = fetcher()
+        source_results[source_name] = normalize_proxy_candidates(candidates)
+        all_proxies.extend(source_results[source_name])
+
+    proxy_source = {}
+    for source_name, candidates in source_results.items():
+        for proxy in candidates:
+            proxy_source.setdefault(proxy, source_name)
+
+    all_proxies = normalize_proxy_candidates(all_proxies)
+    for source_name, candidates in source_results.items():
+        print(f"   {source_name}: {len(candidates)} 个有效候选")
+    existing_priority = [proxy for proxy, _ in proxy_pool_priority(pool)]
+    existing_set = set(existing_priority)
+    all_proxies = existing_priority + [
+        proxy for proxy in all_proxies if proxy not in existing_set
+    ]
     print(f"   总计去重后候选代理：{len(all_proxies)} 个")
 
     print(f"\n[步骤 3] 测试代理（目标：{args.target} 个，并发数：{args.workers}）...")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    valid_proxies = loop.run_until_complete(
+    valid_proxies, outcomes = loop.run_until_complete(
         test_proxies_async(all_proxies, args.target, args.timeout, args.workers)
     )
     loop.close()
 
     print(f"\n   测试完成：通过 {len(valid_proxies)} 个")
+    reason_counts = {}
+    for outcome in outcomes.values():
+        reason = outcome.get("reason", "unknown")
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    if reason_counts:
+        reason_summary = "，".join(
+            f"{reason}: {count}" for reason, count in sorted(reason_counts.items())
+        )
+        print(f"   测试结果：{reason_summary}")
 
     print(f"\n[步骤 4] 更新代理池...")
+    now = datetime.now().isoformat()
     for p in valid_proxies:
         proto = p.split("://")[0]
         if p not in pool:
@@ -575,16 +686,38 @@ def main():
                 "protocol": proto,
                 "added": datetime.now().isoformat(),
                 "failures": 0,
+                "success_count": 1,
+                "latency_ms": None,
+                "last_checked": now,
+                "last_success": now,
+                "source": proxy_source.get(p),
             }
         else:
             pool[p]["failures"] = 0
             pool[p]["protocol"] = proto
+        outcome = outcomes.get(p, {})
+        elapsed = outcome.get("elapsed", 0)
+        pool[p]["latency_ms"] = round(elapsed * 1000)
+        pool[p]["last_checked"] = now
+        pool[p]["last_success"] = now
+        pool[p]["success_count"] = pool[p].get("success_count", 0) + 1
+        pool[p]["source"] = pool[p].get("source") or proxy_source.get(p)
 
-    for p in list(pool.keys()):
-        if p not in valid_proxies:
-            pool[p]["failures"] = pool[p].get("failures", 0) + 1
-            if pool[p]["failures"] >= MAX_FAILURES:
-                del pool[p]
+    unknown_failure_reasons = {"timeout", "geo_lookup_failed"}
+    for p, outcome in outcomes.items():
+        if outcome.get("passed") or p in valid_proxies:
+            continue
+        reason = outcome.get("reason")
+        if reason in unknown_failure_reasons:
+            continue
+        if p not in pool:
+            continue
+        pool[p]["failures"] = pool[p].get("failures", 0) + 1
+        pool[p]["last_checked"] = now
+        pool[p]["latency_ms"] = round(outcome.get("elapsed", 0) * 1000)
+        pool[p]["source"] = pool[p].get("source") or proxy_source.get(p)
+        if pool[p]["failures"] >= max_failures:
+            del pool[p]
 
     count = save_proxy_pool(pool)
     print(f"\n{'=' * 60}")
