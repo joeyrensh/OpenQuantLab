@@ -162,6 +162,15 @@ class JobConcurrencyConfigTest(TestCase):
             self.assertEqual(jobs.get(first["job_id"], "admin")["status"], "done")
             self.assertEqual(jobs.get(second["job_id"], "admin")["status"], "done")
 
+    def test_mobile_chat_kline_slider_moves_below_volume_only(self):
+        html = (Path("mcp_service/chart.html").read_text(encoding="utf-8"))
+        self.assertIn("sliderThicknessMobile: 0.045", html)
+        self.assertIn('"xaxis.rangeslider.visible": true', html)
+        self.assertIn('"xaxis2.rangeslider.visible": false', html)
+        self.assertNotIn("transform: translateY(", html)
+        self.assertIn('plot.style.visibility = "hidden"', html)
+        self.assertNotIn('patch["margin.b"]', html)
+
     def test_account_ceiling_refuses_before_the_global_one(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

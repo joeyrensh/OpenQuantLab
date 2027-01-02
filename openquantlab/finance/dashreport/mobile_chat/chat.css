@@ -228,7 +228,7 @@ td, th { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(-
 .cron-feedback:empty { display: none; }
 .chart-card { padding: .65rem 0; }
 .chart-card > :is(h2, a, details) { margin-inline: .65rem; }
-.chart-card > a { display: inline-block; margin-top: .25rem; font-size: .875rem; color: var(--muted); }
+.chart-card > a { display: inline-block; margin-top: 0; font-size: .875rem; color: var(--muted); }
 .chart-card iframe {
   display: block;
   width: 100%;

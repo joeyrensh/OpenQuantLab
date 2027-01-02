@@ -314,6 +314,7 @@ html[data-mobile-chat] body,
   opacity: var(--rangeslider-mask-opacity, 0.25);
 }
 
+
 #presentation[data-mobile-chat][data-responsive-chart="kline"] .plotly .hoverlayer text {
   /* Dash's 0.1rem offset is 1px with that root size. */
   font-size: calc(var(--plot-font-size) - 1px) !important;
@@ -499,7 +500,7 @@ const CHART_CAPABILITIES = {
   kline: {
     sliderZoom: true,
     dragmode: false,
-    sliderThicknessMobile: 0.1,
+    sliderThicknessMobile: 0.045,
     sliderThicknessDesktop: 0.15,
     traceTypes: ["candlestick", "ohlc"]
   }
@@ -791,8 +792,8 @@ async function refreshTheme() {
     if (kind === "strategy") renderStrategyLegend(activeFigure, kind);
   }
   if (hasSliderZoom(activeFigure)) {
-    hideRangesliderClones();
-    syncRangesliderHandleAlignment();
+    hideRangesliderClones(mobileChat);
+    if (!mobileChat) syncRangesliderHandleAlignment();
   }
 }
 
@@ -915,9 +916,14 @@ function syncRangesliderHandleAlignment() {
   syncSide(maxHandle, ".rangeslider-grabber-max", "max");
 }
 
-function hideRangesliderClones() {
+function hideRangesliderClones(hideRangeplot = false) {
   const plot = chart.querySelector(".rangeslider-rangeplot");
   if (!plot) return;
+  if (hideRangeplot) {
+    plot.style.visibility = "hidden";
+    plot.style.pointerEvents = "none";
+    return;
+  }
   plot.querySelectorAll(".overplot, .layer-subplot, .gridlayer, .zerolinelayer").forEach(el => {
     el.style.display = "none";
   });
@@ -956,7 +962,10 @@ function hasXAxisRelayoutChange(eventData) {
   const hasRangeChange =
     eventData["xaxis.range"] !== undefined ||
     eventData["xaxis.range[0]"] !== undefined ||
-    eventData["xaxis.range[1]"] !== undefined;
+    eventData["xaxis.range[1]"] !== undefined ||
+    eventData["xaxis2.range"] !== undefined ||
+    eventData["xaxis2.range[0]"] !== undefined ||
+    eventData["xaxis2.range[1]"] !== undefined;
   if (hasRangeChange) return true;
   // 仅当明确携带 xaxis.autorange === true 且包含其他非 y/fixedrange 联动键时才视为 X 轴复位
   const onlyYOrAutoLoop = keys.every(k =>
@@ -987,7 +996,13 @@ async function syncYAxisOnZoom(eventData) {
 
   const xr = (eventData?.["xaxis.range[0]"] !== undefined && eventData?.["xaxis.range[1]"] !== undefined)
     ? [eventData["xaxis.range[0]"], eventData["xaxis.range[1]"]]
-    : (Array.isArray(eventData?.["xaxis.range"]) ? eventData["xaxis.range"] : chart.layout?.xaxis?.range);
+    : (eventData?.["xaxis2.range[0]"] !== undefined && eventData?.["xaxis2.range[1]"] !== undefined)
+      ? [eventData["xaxis2.range[0]"], eventData["xaxis2.range[1]"]]
+      : (Array.isArray(eventData?.["xaxis.range"])
+        ? eventData["xaxis.range"]
+        : (Array.isArray(eventData?.["xaxis2.range"])
+          ? eventData["xaxis2.range"]
+          : (chart.layout?.xaxis2?.range || chart.layout?.xaxis?.range)));
   if (!Array.isArray(xr) || xr.length !== 2) return;
 
   const t0 = toMs(xr[0]);
@@ -1052,8 +1067,11 @@ async function enableTimeRangeZoom(figure) {
   const patch = {
     dragmode: cap.dragmode ?? false,
     "xaxis.rangeslider.visible": true,
-    "xaxis.rangeslider.thickness": mobileChat ? (cap.sliderThicknessMobile ?? 0.065) : (cap.sliderThicknessDesktop ?? 0.06),
-    "xaxis.rangeslider.bgcolor": "rgba(0,0,0,0)"
+    "xaxis.rangeslider.thickness": mobileChat
+      ? (cap.sliderThicknessMobile ?? 0.045)
+      : (cap.sliderThicknessDesktop ?? 0.06),
+    "xaxis.rangeslider.bgcolor": "rgba(0,0,0,0)",
+    "xaxis2.rangeslider.visible": false
   };
 
   if (bounds) {
@@ -1073,8 +1091,10 @@ async function enableTimeRangeZoom(figure) {
   } finally {
     syncingYAxis = false;
   }
-  hideRangesliderClones();
-  syncRangesliderHandleAlignment();
+  if (hasSliderZoom(activeFigure)) {
+    hideRangesliderClones(mobileChat);
+    if (!mobileChat) syncRangesliderHandleAlignment();
+  }
   buildTraceBoundsCache();
 
   if (!chart.dataset.rangeSliderHooked) {
@@ -1304,8 +1324,8 @@ async function resizeChart() {
     syncingYAxis = false;
   }
   if (hasSliderZoom(activeFigure)) {
-    hideRangesliderClones();
-    syncRangesliderHandleAlignment();
+    hideRangesliderClones(mobileChat);
+    if (!mobileChat) syncRangesliderHandleAlignment();
   }
 
   const hoverTraces = [];
