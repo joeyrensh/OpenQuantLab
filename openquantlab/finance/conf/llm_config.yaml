@@ -11,7 +11,7 @@ tasks:
   # Shared by the Dash app and the Strategy Assistant chat. Both read this same
   # section, so an account's quota and the server-wide ceiling stay consistent
   # across every entry point. Backtests and AI analysis share one per-account
-  # quota; scheduled task reruns are superadmin only and strictly serial.
+  # quota; scheduled task reruns are superadmin only and limited by cron_concurrency.
   # On a small-memory server, lower global_concurrency and global_backtest_concurrency.
   per_account_concurrency: 2
   global_concurrency: 4

@@ -173,14 +173,19 @@ Dash 与 Strategy Assistant 读取 `finance/conf/llm_config.yaml` 中同一个 `
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
 | `per_account_concurrency` | 2 | 单账号同时运行的回测与 AI 分析总数 |
-| `global_concurrency` | 6 | MCP 内 AI 分析的全局上限，超出排队的部分继续等待 |
+| `global_concurrency` | 6 | MCP 内 AI 分析的全局并发上限 |
 | `global_backtest_concurrency` | 2 | 全服务器同时运行的回测数 |
-| `cron_concurrency` | 1 | 调度任务重跑上限，仅超级管理员，串行执行 |
+| `cron_concurrency` | 1 | 手动调度任务的全局并发上限，仅超级管理员可运行 |
 | `planner_slots` | 2 | Strategy Assistant 同时规划的消息数，内存紧张时可下调 |
 
-超过额度时 Dash 卡片和聊天都会返回具体原因；未配置模型密钥或额度耗尽只让该次分析或
-该条回复失败，页面访问、登录与浏览不受影响。LLM 配置异常不会让 Dash 的提交回测路径
-失败，回测仍走原有本地实现而不经过 MCP。修改这些值后需重启 Dash 与 MCP 生效。
+表中“默认”是配置缺省时使用的值；本项目当前 `llm_config.yaml` 配置为每账号 2、
+AI 分析 4、回测 2、调度任务 2、规划 2。
+
+超过账号配额或全局任务并发上限时，新提交会被拒绝，Dash 卡片和聊天会返回具体原因，
+不会排队等待已有任务完成。Strategy Assistant 的规划请求超过 `planner_slots` 时会等待空位。
+未配置模型密钥或额度耗尽只让该次分析或该条回复失败，页面访问、登录与浏览不受影响。
+LLM 配置异常不会让 Dash 的提交回测路径失败，回测仍走原有本地实现而不经过 MCP。
+修改这些值后需重启 Dash 与 MCP 生效。
 
 账号配额依赖两个进程读写**同一个**账号库（root 部署默认
 `/var/lib/openquantlab-dash/auth.sqlite3`）。若 Dash 设置了 `OPENQUANT_DASH_AUTH_DB`，
