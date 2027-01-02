@@ -1015,7 +1015,7 @@
     // data lazily (viewport) and in a single batched request (throttled globally).
     const items = turn.items || [];
     if (!items.length) return;
-    const slots = items.map(() => node("div", undefined, parent));
+    const slots = items.map(() => node("div", undefined, messages));
     const run = () => loadRoundItems(turn, slots, items);
     if (typeof IntersectionObserver !== "function") { restoreAcquire(run); return; }
     const observer = new IntersectionObserver((entries, self) => {

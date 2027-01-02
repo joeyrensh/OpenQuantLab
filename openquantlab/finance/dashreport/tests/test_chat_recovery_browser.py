@@ -48,6 +48,7 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         self.settings_receipt_on_reload = False
         self.job_list_calls = 0
         self.failed_status_requests = 0
+        self.timeline_entries = None
         self.reply = {"reply": "Result for this conversation."}
         self.context = self.browser.new_context()
         self.addCleanup(self.context.close)
@@ -98,8 +99,18 @@ class TestChatRecoveryBrowser(unittest.TestCase):
                 "submissions": self.submissions,
             })
         elif path == PREFIX + "/conversation":
-            preview = self.previews.get(self.session["identity"] if self.session else None)
-            route.fulfill(json={"confirmation": preview} if preview else {})
+            if self.timeline_entries is not None:
+                route.fulfill(json={"entries": self.timeline_entries, "turns": []})
+            else:
+                preview = self.previews.get(self.session["identity"] if self.session else None)
+                route.fulfill(json={"confirmation": preview} if preview else {})
+        elif path == PREFIX + "/conversation/data":
+            body = route.request.post_data_json
+            route.fulfill(json={"results": [{
+                "index": index, "ok": True, "tool": "get_chart",
+                "data": {"view": "us", "kind": "annual_return",
+                         "view_url": "http://127.0.0.1:8123/charts/" + "d" * 32},
+            } for index, _ in enumerate(body["items"])]})
         elif path.startswith(PREFIX + "/jobs/"):
             if self.failed_status_requests:
                 self.failed_status_requests -= 1
@@ -209,6 +220,30 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         expect(self.page.get_by_text(original, exact=True)).to_be_visible()
         self.assertEqual(2, len(self.messages))
         self.assertEqual([], self.confirm_calls)
+
+    def test_restored_chart_is_not_nested_inside_the_round_card(self):
+        self.timeline_entries = [{
+            "kind": "qa", "user": "Show annual returns.", "assistant": "Here is the chart.",
+            "items": [{"tool": "get_chart", "type": "chart", "title": "Annual Return",
+                       "view": "us", "kind": "annual_return"}],
+        }]
+
+        self.open_chat()
+
+        self.page.locator("#messages > article.message").last.scroll_into_view_if_needed()
+        chart = self.page.locator(".chart-card")
+        expect(chart).to_be_visible(timeout=2000)
+        self.assertEqual(
+            chart.evaluate("""element => {
+                let ancestor = element.parentElement;
+                while (ancestor && ancestor.id !== "messages") {
+                    if (ancestor.matches("article.message")) return ancestor.className;
+                    ancestor = ancestor.parentElement;
+                }
+                return null;
+            }"""),
+            None,
+        )
 
     def test_reload_restores_filtered_table_and_its_stock_reference(self):
         original = "查询美股动态持仓第一只股票"
