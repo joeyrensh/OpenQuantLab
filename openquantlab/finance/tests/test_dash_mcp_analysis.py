@@ -162,7 +162,7 @@ class JobConcurrencyConfigTest(TestCase):
             self.assertEqual(jobs.get(first["job_id"], "admin")["status"], "done")
             self.assertEqual(jobs.get(second["job_id"], "admin")["status"], "done")
 
-    def test_chart_rendering_serializes_concurrent_requests(self):
+    def test_chart_rendering_bounds_concurrent_requests(self):
         import concurrent.futures
         import json
         from types import SimpleNamespace
@@ -182,14 +182,17 @@ class JobConcurrencyConfigTest(TestCase):
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload))
 
         with patch.object(charts.subprocess, "run", side_effect=run):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 results = list(pool.map(lambda args: charts.render_in_worker(*args), [
                     ("backtest", "annual_return", "a" * 32, None, None, "light", None),
                     ("backtest", "kline", "a" * 32, "INTC", None, "light", None),
+                    ("backtest", "annual_return", "a" * 32, None, None, "dark", None),
+                    ("backtest", "kline", "a" * 32, "MSFT", None, "dark", None),
                 ]))
 
-        self.assertEqual(active["maximum"], 1)
-        self.assertEqual(len(results), 2)
+        self.assertEqual(active["maximum"],
+                         app_config.get_config_int("charts", "render_concurrency", 2, maximum=4))
+        self.assertEqual(len(results), 4)
 
     def test_mobile_chat_kline_slider_moves_below_volume_only(self):
         html = (Path("mcp_service/chart.html").read_text(encoding="utf-8"))

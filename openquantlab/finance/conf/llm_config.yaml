@@ -26,6 +26,10 @@ mcp:
   analysis_concurrency: 2
   cron_concurrency: 2
 
+charts:
+  # Simultaneous chart-render subprocesses; keep bounded for memory-heavy figures.
+  render_concurrency: 2
+
 providers:
   token_plan_qwen37:
     api_type: responses
@@ -164,6 +168,8 @@ features:
     max_clarification_additions: 4
     turn_summary_snippet: 300
     stream_queue_size: 32
+    # Parallel tool calls when rebuilding one restored conversation round.
+    restore_item_concurrency: 4
     mcp_connect_timeout_seconds: 5
     mcp_write_timeout_seconds: 10
     mcp_pool_timeout_seconds: 5

@@ -164,12 +164,26 @@ class ChartArtifacts:
             return None
 
 
-_RENDER_SLOT = threading.Lock()
+_RENDER_SLOTS = None
+_RENDER_SLOTS_LOCK = threading.Lock()
+
+
+def _render_slots():
+    global _RENDER_SLOTS
+    if _RENDER_SLOTS is None:
+        with _RENDER_SLOTS_LOCK:
+            if _RENDER_SLOTS is None:
+                from finance.utility.app_config import get_config_int
+
+                _RENDER_SLOTS = threading.BoundedSemaphore(
+                    get_config_int("charts", "render_concurrency", 2, maximum=4)
+                )
+    return _RENDER_SLOTS
 
 
 def render_in_worker(*arguments):
-    """Serialize chart workers instead of dropping concurrent Chat/Dash requests."""
-    with _RENDER_SLOT:
+    """Bound chart worker concurrency so parallel Chat/Dash requests are not serialized."""
+    with _render_slots():
         completed = subprocess.run(
             [sys.executable, str(Path(__file__).resolve())],
             input=json.dumps(arguments), text=True, stdout=subprocess.PIPE,

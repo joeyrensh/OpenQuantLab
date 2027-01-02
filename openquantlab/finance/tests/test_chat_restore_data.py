@@ -65,6 +65,37 @@ class RestoreDataTest(TestCase):
         self.assertEqual(self.connects, 1)
         self.assertEqual([name for name, _ in self.calls], ["get_chart", "query_table"])
 
+    def test_items_run_concurrently_and_results_keep_input_order(self):
+        import asyncio
+
+        active = 0
+        maximum = 0
+
+        async def call(_session, name, arguments=None, **kwargs):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            await asyncio.sleep((4 - arguments["offset"]) * 0.005)
+            active -= 1
+            return {"offset": arguments["offset"]}
+
+        self.enterContext(patch.object(gateway, "call_tool", call))
+        items = [
+            {"type": "table", "tool": "query_table",
+             "args": {"view": "us", "table": "detail", "offset": index}}
+            for index in range(5)
+        ]
+
+        reply = self.post(items)
+
+        self.assertEqual(reply.status_code, 200, reply.text)
+        results = reply.json()["results"]
+        self.assertEqual([item["index"] for item in results], list(range(5)))
+        self.assertEqual([item["data"]["offset"] for item in results], list(range(5)))
+        self.assertGreater(maximum, 1)
+        self.assertLessEqual(maximum, gateway.RESTORE_ITEM_CONCURRENCY)
+        self.assertEqual(self.connects, 1)
+
     def test_per_item_isolation(self):
         items = [
             {"type": "chart", "view": "us", "kind": "annual_return"},

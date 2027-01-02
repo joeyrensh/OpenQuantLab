@@ -71,6 +71,9 @@ LOG_WATCH_BUFFER_CHARACTERS = get_feature_int("mobile_chat", "log_watch_buffer_c
 MAX_CLARIFICATION_ADDITIONS = get_feature_int("mobile_chat", "max_clarification_additions", 4)
 TURN_SUMMARY_SNIPPET = get_feature_int("mobile_chat", "turn_summary_snippet", 300, maximum=1500)
 STREAM_QUEUE_SIZE = get_feature_int("mobile_chat", "stream_queue_size", 32)
+RESTORE_ITEM_CONCURRENCY = get_feature_int(
+    "mobile_chat", "restore_item_concurrency", 4, maximum=24,
+)
 MCP_CONNECT_TIMEOUT_SECONDS = get_feature_int("mobile_chat", "mcp_connect_timeout_seconds", 5)
 MCP_WRITE_TIMEOUT_SECONDS = get_feature_int("mobile_chat", "mcp_write_timeout_seconds", 10)
 MCP_POOL_TIMEOUT_SECONDS = get_feature_int("mobile_chat", "mcp_pool_timeout_seconds", 5)
@@ -619,9 +622,9 @@ def register_mobile_chat(server, session_claims):
         # item. Each item is validated exactly like the standalone /table-page and /charts
         # routes; a stale or invalid reference fails only that item, never the whole round.
         role, owner = authorize(request, post=True)
-        results = []
-        async with connect_mcp(role, owner) as session:
-            for index, item in enumerate(body.items):
+
+        async def restore_item(session, semaphore, index, item):
+            async with semaphore:
                 kind = item.get("type")
                 try:
                     if kind == "chart":
@@ -631,19 +634,25 @@ def register_mobile_chat(server, session_claims):
                             not chart.run_id or tracked_job(role, owner, chart.run_id).kind != "backtest"):
                             raise HTTPException(422, "Choose a backtest from this session.")
                         data = await call_tool(session, "get_chart", chart.model_dump(exclude_none=True))
-                        results.append({"index": index, "ok": True, "tool": "get_chart", "data": data})
-                    elif kind == "table":
+                        return {"index": index, "ok": True, "tool": "get_chart", "data": data}
+                    if kind == "table":
                         page = TABLE_PAGE_ADAPTER.validate_python(
                             {**(item.get("args") or {}), "tool": item.get("tool")})
                         data = await call_tool(session, page.tool, page.model_dump(exclude={"tool"}))
-                        results.append({"index": index, "ok": True, "tool": page.tool, "data": data})
-                    else:
-                        results.append({"index": index, "ok": False, "error": "unknown item type"})
+                        return {"index": index, "ok": True, "tool": page.tool, "data": data}
+                    return {"index": index, "ok": False, "error": "unknown item type"}
                 except HTTPException as exc:
-                    results.append({"index": index, "ok": False, "error": str(exc.detail)})
+                    return {"index": index, "ok": False, "error": str(exc.detail)}
                 except Exception as exc:
                     LOG.warning("Chat restore item failed: %s", type(exc).__name__)
-                    results.append({"index": index, "ok": False, "error": type(exc).__name__})
+                    return {"index": index, "ok": False, "error": type(exc).__name__}
+
+        async with connect_mcp(role, owner) as session:
+            semaphore = asyncio.Semaphore(RESTORE_ITEM_CONCURRENCY)
+            results = await asyncio.gather(*(
+                restore_item(session, semaphore, index, item)
+                for index, item in enumerate(body.items)
+            ))
         return JSONResponse({"results": results}, headers={"Cache-Control": "no-store"})
 
     @server.post(PREFIX + "/messages")
