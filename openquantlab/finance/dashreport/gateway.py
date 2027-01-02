@@ -618,7 +618,7 @@ def register_mobile_chat(server, session_claims):
     @server.post(PREFIX + "/conversation/data")
     async def restore_data(request: Request, body: RestoreDataRequest):
         # Rebuild one restored round's tables/charts inside a SINGLE MCP session, so a page
-        # refresh costs one request + one connection per visible round instead of one per
+        # refresh costs one request + one connection per requested round instead of one per
         # item. Each item is validated exactly like the standalone /table-page and /charts
         # routes; a stale or invalid reference fails only that item, never the whole round.
         role, owner = authorize(request, post=True)

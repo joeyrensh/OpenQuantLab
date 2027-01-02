@@ -49,6 +49,7 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         self.job_list_calls = 0
         self.failed_status_requests = 0
         self.timeline_entries = None
+        self.restore_calls = []
         self.reply = {"reply": "Result for this conversation."}
         self.context = self.browser.new_context()
         self.addCleanup(self.context.close)
@@ -106,11 +107,22 @@ class TestChatRecoveryBrowser(unittest.TestCase):
                 route.fulfill(json={"confirmation": preview} if preview else {})
         elif path == PREFIX + "/conversation/data":
             body = route.request.post_data_json
-            route.fulfill(json={"results": [{
-                "index": index, "ok": True, "tool": "get_chart",
-                "data": {"view": "us", "kind": "annual_return",
-                         "view_url": "http://127.0.0.1:8123/charts/" + "d" * 32},
-            } for index, _ in enumerate(body["items"])]})
+            self.restore_calls.append(body["items"])
+            results = []
+            for index, item in enumerate(body["items"]):
+                if item["type"] == "chart":
+                    results.append({
+                        "index": index, "ok": True, "tool": "get_chart",
+                        "data": {"view": "us", "kind": "annual_return",
+                                 "view_url": "http://127.0.0.1:8123/charts/" + "d" * 32},
+                    })
+                else:
+                    results.append({
+                        "index": index, "ok": True, "tool": item["tool"],
+                        "data": {"view": "us_dynamic", "title": "Holdings",
+                                 "rows": [{"SYMBOL": "NVDA", "NAME": "NVIDIA"}], "total": 1},
+                    })
+            route.fulfill(json={"results": results})
         elif path.startswith(PREFIX + "/jobs/"):
             if self.failed_status_requests:
                 self.failed_status_requests -= 1
@@ -221,16 +233,27 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         self.assertEqual(2, len(self.messages))
         self.assertEqual([], self.confirm_calls)
 
-    def test_restored_chart_is_not_nested_inside_the_round_card(self):
+    def test_restored_charts_and_holdings_wait_for_explicit_load(self):
         self.timeline_entries = [{
             "kind": "qa", "user": "Show annual returns.", "assistant": "Here is the chart.",
-            "items": [{"tool": "get_chart", "type": "chart", "title": "Annual Return",
-                       "view": "us", "kind": "annual_return"}],
+            "items": [
+                {"tool": "get_chart", "type": "chart", "title": "Annual Return",
+                 "view": "us", "kind": "annual_return"},
+                {"tool": "query_table", "type": "table", "title": "Holdings",
+                 "args": {"view": "us_dynamic", "table": "detail", "limit": 10, "offset": 0}},
+            ],
         }]
 
         self.open_chat()
 
         self.page.locator("#messages > article.message").last.scroll_into_view_if_needed()
+        expect(self.page.get_by_role("button", name="Load charts", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("button", name="Load holdings", exact=True)).to_be_visible()
+        expect(self.page.locator(".chart-card")).to_have_count(0)
+        expect(self.page.get_by_role("cell", name="NVDA", exact=True)).to_have_count(0)
+        self.assertEqual([], self.restore_calls)
+
+        self.page.get_by_role("button", name="Load charts", exact=True).click()
         chart = self.page.locator(".chart-card")
         expect(chart).to_be_visible(timeout=2000)
         self.assertEqual(
@@ -244,6 +267,13 @@ class TestChatRecoveryBrowser(unittest.TestCase):
             }"""),
             None,
         )
+        self.assertEqual(1, len(self.restore_calls))
+        self.assertEqual("chart", self.restore_calls[0][0]["type"])
+
+        self.page.get_by_role("button", name="Load holdings", exact=True).click()
+        expect(self.page.get_by_role("cell", name="NVDA", exact=True)).to_be_visible(timeout=2000)
+        self.assertEqual(2, len(self.restore_calls))
+        self.assertEqual("table", self.restore_calls[1][0]["type"])
 
     def test_reload_restores_filtered_table_and_its_stock_reference(self):
         original = "查询美股动态持仓第一只股票"

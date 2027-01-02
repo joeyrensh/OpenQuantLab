@@ -928,8 +928,10 @@
       const parent = card(turn.heading || "Result");
       turnHeadings.set(turn, parent.querySelector("h2"));
       if (turn.reply) node("p", turn.reply, parent);
-      if (turn.items?.length) replayDisplayItems(turn, parent);
-      for (const result of turn.results || []) showResult(result);
+      const deferredResults = replayDisplayItems(turn, parent);
+      for (const [index, result] of (turn.results || []).entries()) {
+        if (!deferredResults.has(index)) showResult(result);
+      }
       if (turn.omittedResults) node("p", "Some results were too large to restore.", parent);
       if (turn.selection) showInstrumentSelection(turn.selection);
       // Stamp every top-level card this round produced (including tables and charts, which
@@ -944,11 +946,8 @@
 
   // Restore performance: rebuilt rounds re-request their tables/charts. Doing that eagerly
   // for every round on load is what makes a refresh stutter (a burst of requests, one MCP
-  // session each, plus every chart iframe booting at once). Instead we reserve slots
-  // synchronously (so order never changes) and fetch a round's items in ONE batched request
-  // only when that round scrolls near the viewport, with a global in-flight cap. Any failure
-  // falls back to the previous per-item path, so behaviour degrades to the old, known-good one.
-  const restoreObservers = new Set();
+  // session each, plus every chart iframe booting at once). Instead, restored items wait for
+  // an explicit click and are fetched in ONE batched request, with a global in-flight cap.
   const restoreQueue = [];
   let restoreInFlight = 0;
   const RESTORE_CONCURRENCY = 3;
@@ -965,8 +964,6 @@
   }
 
   function resetRestoreScheduler() {
-    for (const observer of restoreObservers) observer.disconnect();
-    restoreObservers.clear();
     restoreQueue.length = 0;
     restoreInFlight = 0;
   }
@@ -1000,7 +997,11 @@
       results.forEach((result, index) => applyRestoredItem(slots[index], items[index], result));
     } catch (error) {
       if (signal.aborted) return;
-      if ([401, 403, 404].includes(error.status)) return;
+      if ([401, 403, 404].includes(error.status)) {
+        items.forEach((item, index) =>
+          card(`${item.title || "Result"} · no longer available`, false, slots[index]));
+        return;
+      }
       // Fallback to the previous per-item behavior (each request still throttled).
       items.forEach((item, index) => restoreAcquire(() => {
         fillDisplayItem(slots[index], item).finally(restoreRelease);
@@ -1011,21 +1012,56 @@
   }
 
   function replayDisplayItems(turn, parent) {
-    // Reserve a slot per item synchronously so ordering is stable, then load the round's
-    // data lazily (viewport) and in a single batched request (throttled globally).
     const items = turn.items || [];
-    if (!items.length) return;
-    const slots = items.map(() => node("div", undefined, messages));
-    const run = () => loadRoundItems(turn, slots, items);
-    if (typeof IntersectionObserver !== "function") { restoreAcquire(run); return; }
-    const observer = new IntersectionObserver((entries, self) => {
-      if (!entries.some(entry => entry.isIntersecting)) return;
-      self.disconnect();
-      restoreObservers.delete(observer);
-      restoreAcquire(run);
-    }, {rootMargin: "240px 0px"});
-    restoreObservers.add(observer);
-    observer.observe(parent);
+    const results = turn.results || [];
+    const groups = {chart: [], table: []};
+    const consumedItems = new Set();
+    const deferredResults = new Set();
+
+    items.forEach(item => {
+      groups[item.tool === "get_chart" ? "chart" : "table"].push({item});
+    });
+    results.forEach((result, resultIndex) => {
+      const match = items.findIndex((item, itemIndex) =>
+        !consumedItems.has(itemIndex) && item.tool === result.tool);
+      if (match >= 0) {
+        consumedItems.add(match);
+        deferredResults.add(resultIndex);
+        return;
+      }
+      const category = result.tool === "get_chart" ? "chart"
+        : result.tool === "query_table" ? "table" : null;
+      if (category) {
+        groups[category].push({result});
+        deferredResults.add(resultIndex);
+      }
+    });
+
+    for (const category of ["chart", "table"]) {
+      const entries = groups[category];
+      if (!entries.length) continue;
+      const holdings = category === "table" &&
+        entries.every(entry => (entry.item || entry.result).tool === "query_table");
+      const title = category === "chart" ? "Charts" : holdings ? "Holdings" : "Tables";
+      const action = card(title, false, parent.parentElement || messages);
+      const slots = entries.map(() => node("div", undefined, messages));
+      const remoteEntries = entries.map((entry, index) => ({...entry, slot: slots[index]}))
+        .filter(entry => entry.item);
+      const cachedEntries = entries.map((entry, index) => ({...entry, slot: slots[index]}))
+        .filter(entry => entry.result);
+      const button = node("button", category === "chart" ? "Load charts"
+        : holdings ? "Load holdings" : "Load tables", action);
+      button.type = "button";
+      button.addEventListener("click", () => {
+        action.remove();
+        for (const entry of cachedEntries) showResult(entry.result, entry.slot);
+        if (remoteEntries.length) {
+          restoreAcquire(() => loadRoundItems(turn, remoteEntries.map(entry => entry.slot),
+            remoteEntries.map(entry => entry.item)));
+        }
+      }, {once: true});
+    }
+    return deferredResults;
   }
 
   async function fillDisplayItem(slot, item) {
@@ -1044,7 +1080,6 @@
       }
     } catch (error) {
       if (signal.aborted) return;
-      if ([401, 403, 404].includes(error.status)) return;
       card(`${item.title || "Result"} · no longer available`, false, slot);
     }
   }

@@ -308,7 +308,7 @@ class RestoreDataRequest(BaseModel):
 
     Each item is ``{"type": "chart", ...ChartRenderRequest fields}`` or
     ``{"type": "table", "tool": ..., "args": {...}}``. The gateway rebuilds them inside a
-    single MCP session so a page refresh costs one request + one connection per visible
+    single MCP session so a page refresh costs one request + one connection per requested
     round instead of one per item. Capped to keep a single request bounded.
     """
     model_config = ConfigDict(extra="forbid")
