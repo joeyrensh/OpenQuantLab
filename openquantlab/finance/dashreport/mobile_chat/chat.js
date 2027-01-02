@@ -882,7 +882,7 @@
       list_analysis_presets: "AI analysis presets", list_backtest_candidates: "Backtest candidates"};
     const heading = tool === "query_table" && data.title
       ? `${data.view_title || viewLabels[data.view]} · ${data.title}` : titles[tool] || "Results";
-    const parent = card(heading);
+    const parent = card(heading, false, container);
     if (tool === "query_table") {
       showPagedTable(parent, tool, data, pagination);
     } else {

@@ -275,6 +275,38 @@ class TestChatRecoveryBrowser(unittest.TestCase):
         self.assertEqual(2, len(self.restore_calls))
         self.assertEqual("table", self.restore_calls[1][0]["type"])
 
+    def test_restored_holdings_stay_before_later_backtest(self):
+        self.timeline_entries = [
+            {"kind": "qa", "user": "Get holdings.", "assistant": "Here are the holdings.",
+             "at": 100, "items": [
+                 {"tool": "query_table", "type": "table", "title": "Holdings",
+                  "args": {"view": "us_dynamic", "table": "detail", "limit": 10, "offset": 0}},
+             ]},
+            {"kind": "task", "task_kind": "backtest", "job_id": COMPLETED_JOB,
+             "status": "done", "at": 200},
+        ]
+        self.jobs[COMPLETED_JOB] = {
+            "kind": "backtest", "status": "done", "market": "us",
+            "symbols": ["INTC"], "date": "2026-12-14",
+        }
+
+        self.open_chat()
+        expect(self.page.get_by_role("heading", name="Task progress")).to_be_visible()
+        self.page.get_by_role("button", name="Load holdings", exact=True).click()
+        holdings = self.page.get_by_role("heading", name="US Dynamic · Holdings", exact=True)
+        expect(holdings).to_be_visible(timeout=2000)
+        order = self.page.locator("#messages").evaluate("""messages => {
+            function topLevel(element) {
+                while (element.parentElement !== messages) element = element.parentElement;
+                return [...messages.children].indexOf(element);
+            }
+            const headings = [...messages.querySelectorAll("h2")];
+            const holdings = headings.find(element => element.textContent === "US Dynamic · Holdings");
+            const backtest = headings.find(element => element.textContent === "Task progress");
+            return [topLevel(holdings), topLevel(backtest)];
+        }""")
+        self.assertLess(order[0], order[1])
+
     def test_reload_restores_filtered_table_and_its_stock_reference(self):
         original = "查询美股动态持仓第一只股票"
         self.reply = {
