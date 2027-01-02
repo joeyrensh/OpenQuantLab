@@ -175,7 +175,7 @@ Dash 与 Strategy Assistant 读取 `finance/conf/llm_config.yaml` 中同一个 `
 | `per_account_concurrency` | 2 | 单账号同时运行的回测与 AI 分析总数 |
 | `global_concurrency` | 6 | MCP 内 AI 分析的全局并发上限 |
 | `global_backtest_concurrency` | 2 | 全服务器同时运行的回测数 |
-| `cron_concurrency` | 1 | 手动调度任务的全局并发上限，仅超级管理员可运行 |
+| `cron_concurrency` | 2 | 手动调度任务的全局并发上限，仅超级管理员可运行 |
 | `planner_slots` | 2 | Strategy Assistant 同时规划的消息数，内存紧张时可下调 |
 
 表中“默认”是配置缺省时使用的值；本项目当前 `llm_config.yaml` 配置为每账号 2、
