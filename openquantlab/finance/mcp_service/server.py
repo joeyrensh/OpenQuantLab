@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from threading import Lock
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
@@ -49,7 +50,7 @@ from finance.utility.task_stream import (
 )
 from charts import ChartArtifacts, render_in_worker
 from jobs import Jobs
-from scheduled_runs import ScheduledRunStatus, ScheduledTask, follow_scheduled_log, scheduled_run_status
+from scheduled_runs import LOG_NAMES, ScheduledRunStatus, ScheduledTask, follow_scheduled_log, scheduled_run_status
 import operations as ops
 
 STATE = Path(os.getenv("OPENQUANT_MCP_STATE", "/var/lib/openquantlab-mcp"))
@@ -924,6 +925,45 @@ def backtest_is_running() -> bool:
     return any_backtest_running()
 
 
+def execute_cron_process(job_id: str, name: str, command: list[str], progress) -> dict[str, Any]:
+    """Run a cron rerun while mirroring output into its fixed scheduled log."""
+    progress(f"Started {name}")
+    environment = os.environ.copy()
+    pybin = str(Path(command[0]).parent)
+    environment["PATH"] = pybin + os.pathsep + environment.get("PATH", "")
+    job_log = JOBS.directory / f"{job_id}.log"
+    fixed_log = FINANCE_ROOT / LOG_NAMES[name]
+    fixed_log.parent.mkdir(parents=True, exist_ok=True)
+    offset = 0
+    with fixed_log.open("wb", buffering=0) as scheduled_output, \
+         job_log.open("wb", buffering=0) as job_output:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=scheduled_output,
+            stderr=subprocess.STDOUT,
+            cwd=Path(command[2]).parent,
+            env=environment,
+        )
+        with fixed_log.open("rb", buffering=0) as scheduled_reader:
+            while process.poll() is None:
+                scheduled_reader.seek(offset)
+                chunk = scheduled_reader.read()
+                if chunk:
+                    job_output.write(chunk)
+                    job_output.flush()
+                    offset += len(chunk)
+                time.sleep(0.1)
+            scheduled_reader.seek(offset)
+            chunk = scheduled_reader.read()
+            if chunk:
+                job_output.write(chunk)
+                job_output.flush()
+    if process.returncode:
+        raise ValueError(f"{name} exited with status {process.returncode}; see the server job log")
+    return {"exit_code": process.returncode}
+
+
 @admin_server.tool(annotations=WRITE)
 @refusals_visible
 def run_cron_task(name: str, args: dict[str, Any] | None = None, dry_run: bool = False) -> dict[str, Any]:
@@ -937,18 +977,8 @@ def run_cron_task(name: str, args: dict[str, Any] | None = None, dry_run: bool =
         return {"status": "preview", **preview}
 
     def execute(job_id, progress):
-        progress(f"Started {name}")
-        environment = os.environ.copy()
-        pybin = str(Path(command[0]).parent)
-        environment["PATH"] = pybin + os.pathsep + environment.get("PATH", "")
-        with (JOBS.directory / f"{job_id}.log").open("wb") as log:
-            result = subprocess.run(
-                command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                cwd=Path(command[2]).parent, env=environment, check=False,
-            )
-        if result.returncode:
-            raise ValueError(f"{name} exited with status {result.returncode}; see the server job log")
-        return {"exit_code": result.returncode, **preview}
+        result = execute_cron_process(job_id, name, command, progress)
+        return {**result, **preview}
 
     with LOCK:
         if backtest_is_running():

@@ -289,6 +289,43 @@ class JobConcurrencyConfigTest(TestCase):
             self.assertEqual(jobs.get(first["job_id"], "admin")["status"], "done")
             self.assertEqual(jobs.get(second["job_id"], "admin")["status"], "done")
 
+    def test_cron_rerun_mirrors_output_to_fixed_and_job_logs(self):
+        from types import SimpleNamespace
+        from finance.mcp_service import server
+
+        class FakeProcess:
+            returncode = 0
+
+            def __init__(self, *args, **kwargs):
+                kwargs["stdout"].write(b"scheduled output\n")
+
+            def poll(self):
+                return 0
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = SimpleNamespace(directory=root / "jobs")
+            jobs.directory.mkdir()
+            with patch.object(server, "FINANCE_ROOT", root), \
+                 patch.object(server, "JOBS", jobs), \
+                 patch.object(server.subprocess, "Popen", FakeProcess):
+                result = server.execute_cron_process(
+                    "a" * 32,
+                    "cn_proxy",
+                    ["python", "-u", str(root / "proxy/fetch_cn_proxies.py")],
+                    lambda _message: None,
+                )
+
+            self.assertEqual(result["exit_code"], 0)
+            self.assertEqual(
+                (root / "proxy/cn_proxy.log").read_text(encoding="utf-8"),
+                "scheduled output\n",
+            )
+            self.assertEqual(
+                (jobs.directory / ("a" * 32 + ".log")).read_text(encoding="utf-8"),
+                "scheduled output\n",
+            )
+
 
 class DashMCPStreamingAnalysisTest(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
