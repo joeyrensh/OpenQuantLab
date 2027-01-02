@@ -164,13 +164,12 @@ class ChartArtifacts:
             return None
 
 
-_RENDER_SLOT = threading.BoundedSemaphore(1)
+_RENDER_SLOT = threading.Lock()
 
 
 def render_in_worker(*arguments):
-    if not _RENDER_SLOT.acquire(blocking=False):
-        raise ValueError("Another chart is rendering; retry shortly")
-    try:
+    """Serialize chart workers instead of dropping concurrent Chat/Dash requests."""
+    with _RENDER_SLOT:
         completed = subprocess.run(
             [sys.executable, str(Path(__file__).resolve())],
             input=json.dumps(arguments), text=True, stdout=subprocess.PIPE,
@@ -182,8 +181,6 @@ def render_in_worker(*arguments):
         if "error" in outcome:
             raise ValueError(outcome["error"])
         return outcome["figure"], outcome["as_of"]
-    finally:
-        _RENDER_SLOT.release()
 
 
 if __name__ == "__main__":

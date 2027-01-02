@@ -162,6 +162,35 @@ class JobConcurrencyConfigTest(TestCase):
             self.assertEqual(jobs.get(first["job_id"], "admin")["status"], "done")
             self.assertEqual(jobs.get(second["job_id"], "admin")["status"], "done")
 
+    def test_chart_rendering_serializes_concurrent_requests(self):
+        import concurrent.futures
+        import json
+        from types import SimpleNamespace
+        import mcp_service.charts as charts
+
+        active = {"count": 0, "maximum": 0}
+        calls = threading.Lock()
+
+        def run(*_args, **_kwargs):
+            with calls:
+                active["count"] += 1
+                active["maximum"] = max(active["maximum"], active["count"])
+            time.sleep(0.05)
+            with calls:
+                active["count"] -= 1
+            payload = {"figure": {"data": [], "layout": {}}, "as_of": "2027-01-02"}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+
+        with patch.object(charts.subprocess, "run", side_effect=run):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda args: charts.render_in_worker(*args), [
+                    ("backtest", "annual_return", "a" * 32, None, None, "light", None),
+                    ("backtest", "kline", "a" * 32, "INTC", None, "light", None),
+                ]))
+
+        self.assertEqual(active["maximum"], 1)
+        self.assertEqual(len(results), 2)
+
     def test_mobile_chat_kline_slider_moves_below_volume_only(self):
         html = (Path("mcp_service/chart.html").read_text(encoding="utf-8"))
         self.assertIn("sliderThicknessMobile: 0.045", html)
